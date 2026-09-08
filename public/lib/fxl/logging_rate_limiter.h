@@ -7,10 +7,11 @@
 #ifndef LIB_FXL_LOGGING_RATE_LIMITER_H_
 #define LIB_FXL_LOGGING_RATE_LIMITER_H_
 
-#include "lib/fxl/logging.h"
-#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <mutex>
+
+#include "lib/fxl/logging.h"
 
 namespace fxl {
 
@@ -56,11 +57,19 @@ class LogRateLimiter {
 
 }  // namespace fxl
 
+// The limiter is per call site, so its name carries the line number: two uses
+// in one scope would otherwise be a redefinition. A double-underscore name is
+// reserved to the implementation, so the pasted name has none.
+#define FXL_LOG_RATELIMITER_JOIN(a, b) a##b
+#define FXL_LOG_RATELIMITER_NAME(line) FXL_LOG_RATELIMITER_JOIN(fxl_log_rate_limiter_, line)
+
+// Note this expands to a declaration followed by an expression rather than to a
+// single statement, so a branch around it needs braces.
 #define FXL_LOG_RATELIMITED(severity) \
-  static ::fxl::LogRateLimiter __log_rate_limiter; \
+  static ::fxl::LogRateLimiter FXL_LOG_RATELIMITER_NAME(__LINE__); \
   FXL_LAZY_STREAM( \
     FXL_LOG_STREAM(severity), \
-    __log_rate_limiter.AllowLog() \
+    FXL_LOG_IS_ON(severity) && FXL_LOG_RATELIMITER_NAME(__LINE__).AllowLog() \
   )
 
 #define FXL_LOG_ERR_RATELIMITED() \

@@ -1,0 +1,28 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+
+import("//build/rust/rustc_library.gni")
+
+async_utils_deps = [
+  "//third_party/rust_crates:futures",
+  "//third_party/rust_crates:slab",
+]
+
+rustc_library("async_utils") {
+  edition = "2018"
+  with_unit_tests = true
+  sources = [
+    "src/lib.rs",
+    "src/traits.rs",
+  ]
+  deps = async_utils_deps
+  test_deps = [
+    "//garnet/lib/rust/crates/fuchsia_async:fuchsia_async",
+  ]
+}
+
+group("async_utils_validation") {
+  testonly = true
+  deps = [
+    ":async_utils",
+  ]
+}

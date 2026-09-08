@@ -1,0 +1,191 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+#
+# Modern FIDL libraries (F6 .fidl, Track A import) generated at build time
+# via modern_fidl(), replacing the checked-in generated/ snapshots.
+
+import("//build/fidl/modern_fidl.gni")
+
+# zx (zircon/vdso): fidlc-only dep; fidlgen_rust maps zx -> fuchsia_zircon.
+modern_fidl("zx") {
+  sources = [
+    "zx/alias_workarounds.fidl",
+    "zx/bti.fidl",
+    "zx/cache.fidl",
+    "zx/channel.fidl",
+    "zx/clock.fidl",
+    "zx/cprng.fidl",
+    "zx/debug.fidl",
+    "zx/debuglog.fidl",
+    "zx/event.fidl",
+    "zx/eventpair.fidl",
+    "zx/exception.fidl",
+    "zx/fifo.fidl",
+    "zx/framebuffer.fidl",
+    "zx/futex.fidl",
+    "zx/guest.fidl",
+    "zx/handle.fidl",
+    "zx/interrupt.fidl",
+    "zx/iommu.fidl",
+    "zx/ioports.fidl",
+    "zx/job.fidl",
+    "zx/ktrace.fidl",
+    "zx/misc.fidl",
+    "zx/msi.fidl",
+    "zx/mtrace.fidl",
+    "zx/object.fidl",
+    "zx/pager.fidl",
+    "zx/pc.fidl",
+    "zx/pci.fidl",
+    "zx/pmt.fidl",
+    "zx/port.fidl",
+    "zx/process.fidl",
+    "zx/profile.fidl",
+    "zx/resource.fidl",
+    "zx/rights.fidl",
+    "zx/smc.fidl",
+    "zx/socket.fidl",
+    "zx/stream.fidl",
+    "zx/syscall.fidl",
+    "zx/system.fidl",
+    "zx/task.fidl",
+    "zx/thread.fidl",
+    "zx/timer.fidl",
+    "zx/vcpu.fidl",
+    "zx/vmar.fidl",
+    "zx/vmo.fidl",
+    "zx/zx_common.fidl",
+    "zx/zx_syscall.fidl",
+  ]
+}
+
+modern_fidl("fuchsia.mem") {
+  sources = [
+    "fuchsia.mem/buffer.fidl",
+    "fuchsia.mem/range.fidl",
+  ]
+  public_deps = [
+    ":zx",
+  ]
+}
+
+modern_fidl("fuchsia.io2") {
+  sources = [
+    "fuchsia.io2/connection-info.fidl",
+    "fuchsia.io2/connection-options.fidl",
+    "fuchsia.io2/connector.fidl",
+    "fuchsia.io2/debuglog.fidl",
+    "fuchsia.io2/deprecated.fidl",
+    "fuchsia.io2/directory-entry.fidl",
+    "fuchsia.io2/directory-iterator.fidl",
+    "fuchsia.io2/directory-watcher.fidl",
+    "fuchsia.io2/directory.fidl",
+    "fuchsia.io2/file.fidl",
+    "fuchsia.io2/inotify.fidl",
+    "fuchsia.io2/io2.fidl",
+    "fuchsia.io2/locking.fidl",
+    "fuchsia.io2/memory.fidl",
+    "fuchsia.io2/node-attributes.fidl",
+    "fuchsia.io2/node.fidl",
+    "fuchsia.io2/pipe.fidl",
+    "fuchsia.io2/posix-socket.fidl",
+    "fuchsia.io2/rights-abilities.fidl",
+  ]
+  public_deps = [
+    ":zx",
+    ":fuchsia.mem",
+  ]
+}
+
+modern_fidl("fuchsia.io") {
+  sources = [
+    "fuchsia.io/connection-info.fidl",
+    "fuchsia.io/connection-options.fidl",
+    "fuchsia.io/directory.fidl",
+    "fuchsia.io/file.fidl",
+    "fuchsia.io/node-attributes.fidl",
+    "fuchsia.io/node.fidl",
+    "fuchsia.io/rights-abilities.fidl",
+  ]
+  public_deps = [
+    ":zx",
+    ":fuchsia.io2",
+    ":fuchsia.mem",
+  ]
+}
+
+modern_fidl("fuchsia.io.admin") {
+  sources = [
+    "fuchsia.io.admin/directory_admin.fidl",
+  ]
+  public_deps = [
+    ":zx",
+    ":fuchsia.io",
+    ":fuchsia.io2",
+  ]
+}
+
+modern_fidl("fuchsia.fs") {
+  sources = [
+    "fuchsia.fs/admin.fidl",
+    "fuchsia.fs/query.fidl",
+  ]
+  public_deps = [
+    ":zx",
+    ":fuchsia.io2",
+    ":fuchsia.io",
+    ":fuchsia.mem",
+  ]
+}
+
+modern_fidl("test.placeholders") {
+  testonly = true
+  sources = [
+    "test.placeholders/placeholders.test.fidl",
+  ]
+}
+
+# TODO(OT-143): fuchsia.fxfs arrives with the fxfs Rust crate, and
+# fuchsia.virtualization / fuchsia.virtualization.hardware with the virtio
+# device work. Their .fidl sources are not in this tree yet.
+
+# Build-check aggregate of the build-time modern FIDL bindings, so a single
+# ninja target covers every generated rlib. zx is a fidlc-only dependency that
+# maps to the fuchsia_zircon crate, so it contributes no rlib and is not listed.
+group("modern_fidl_io_tests") {
+  testonly = true
+  deps = [
+    ":fidl_fuchsia_fs",
+    ":fidl_fuchsia_io",
+    ":fidl_fuchsia_io2",
+    ":fidl_fuchsia_io_admin",
+    ":fidl_fuchsia_mem",
+    ":fidl_test_placeholders",
+  ]
+}
+
+# Smoke targets exercising the modern_fidl() pipeline: a single library, and a
+# two-library pair that covers public_deps / .libraries dependency threading.
+modern_fidl("fidl.test.modernsmoke") {
+  testonly = true
+  sources = [ "modern_fidl_smoke.fidl" ]
+}
+
+modern_fidl("smoke.base") {
+  testonly = true
+  sources = [ "modern_fidl_smoke_base.fidl" ]
+}
+
+modern_fidl("smoke.user") {
+  testonly = true
+  sources = [ "modern_fidl_smoke_user.fidl" ]
+  public_deps = [ ":smoke.base" ]
+}
+
+group("modern_fidl_tools") {
+  testonly = true
+  deps = [
+    ":fidl_fidl_test_modernsmoke",
+    ":fidl_smoke_user",
+    ":modern_fidl_io_tests",
+  ]
+}

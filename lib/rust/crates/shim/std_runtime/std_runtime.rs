@@ -112,10 +112,16 @@ pub struct ModernZxInfoProcess {
     reserved1: u32,
 }
 
+// This must mirror `zx_info_process_t` as this tree's kernel defines it in
+// //zircon/system/public/zircon/syscalls/object.h, where the return code is a
+// 32-bit `int` rather than the `int64_t` modern Fuchsia uses.  Widening it here
+// would make the three flag bytes read as the return code's high bits, and the
+// modern std turns a return code that does not fit in an i32 into
+// `ExitStatus::code() == None`.
 #[repr(C)]
 #[derive(Default)]
 pub struct LegacyZxInfoProcess {
-    return_code: i64,
+    return_code: i32,
     started: bool,
     exited: bool,
     debugger_attached: bool,
@@ -311,7 +317,7 @@ pub unsafe extern "C" fn __wrap_zx_object_get_info(
     }
 
     *(buffer as *mut ModernZxInfoProcess) = ModernZxInfoProcess {
-        return_code: legacy.return_code,
+        return_code: legacy.return_code as i64,
         start_time: 0,
         flags,
         reserved1: 0,

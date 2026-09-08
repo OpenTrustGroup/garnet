@@ -40,41 +40,49 @@ SandboxMetadata::SandboxMetadata() = default;
 SandboxMetadata::~SandboxMetadata() = default;
 
 bool SandboxMetadata::Parse(const std::string& data) {
-  dev_.clear();
-  features_.clear();
-
   rapidjson::Document document;
   document.Parse(data);
   if (!document.IsObject())
     return false;
+  return Parse(document);
+}
 
-  auto dev = document.FindMember(kDev);
-  if (dev != document.MemberEnd()) {
+bool SandboxMetadata::Parse(const rapidjson::Value& sandbox_value) {
+  dev_.clear();
+  features_.clear();
+
+  // FindMember() asserts that the value is an object, so callers that hold a
+  // value parsed elsewhere must not be able to trip that assert.
+  if (!sandbox_value.IsObject())
+    return false;
+
+  auto dev = sandbox_value.FindMember(kDev);
+  if (dev != sandbox_value.MemberEnd()) {
     if (!CopyArrayToVector(dev->value, &dev_))
       return false;
   }
 
-  auto system = document.FindMember(kSystem);
-  if (system != document.MemberEnd()) {
+  auto system = sandbox_value.FindMember(kSystem);
+  if (system != sandbox_value.MemberEnd()) {
     if (!CopyArrayToVector(system->value, &system_))
       return false;
   }
 
-  auto pkgfs = document.FindMember(kPkgfs);
-  if (pkgfs != document.MemberEnd()) {
+  auto pkgfs = sandbox_value.FindMember(kPkgfs);
+  if (pkgfs != sandbox_value.MemberEnd()) {
     if (!CopyArrayToVector(pkgfs->value, &pkgfs_))
       return false;
   }
 
-  auto features = document.FindMember(kFeatures);
-  if (features != document.MemberEnd()) {
+  auto features = sandbox_value.FindMember(kFeatures);
+  if (features != sandbox_value.MemberEnd()) {
     if (!CopyArrayToVector(features->value, &features_))
       return false;
   }
 
 #ifdef __Nebula__
-  auto otrp = document.FindMember(kOtrp);
-  if (otrp != document.MemberEnd()) {
+  auto otrp = sandbox_value.FindMember(kOtrp);
+  if (otrp != sandbox_value.MemberEnd()) {
     if (!CopyArrayToVector(otrp->value, &otrp_))
       return false;
   }

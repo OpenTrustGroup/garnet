@@ -1,0 +1,63 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Builds the modern fidlgen_rust host tool from the imported F6 upstream Go
+# source (under src/, laid out at its go.fuchsia.dev import path so this
+# directory is a self-contained GOPATH) using the go-modern toolchain. The
+# resulting binary drives the modern_fidl() pipeline in place of a vendored
+# prebuilt.
+
+import("//build/go/go_modern.gni")
+
+if (current_toolchain == host_toolchain) {
+  action("fidlgen_rust") {
+    script = "//build/go/modern_go_build.py"
+
+    _output = "$root_out_dir/fidlgen_rust"
+    outputs = [ _output ]
+
+    # The full Go source of the two-package closure (fidlgen_rust + lib/fidlgen)
+    # plus the embedded codegen templates; ninja rebuilds the tool on any edit.
+    inputs = [
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/fidlgen_rust/main.go",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/fidlgen_rust/codegen/codegen.go",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/fidlgen_rust/codegen/ir.go",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/fidlgen_rust/codegen/bits.tmpl",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/fidlgen_rust/codegen/const.tmpl",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/fidlgen_rust/codegen/enum.tmpl",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/fidlgen_rust/codegen/handle_metadata_wrappers.tmpl",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/fidlgen_rust/codegen/protocol.tmpl",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/fidlgen_rust/codegen/result.tmpl",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/fidlgen_rust/codegen/service.tmpl",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/fidlgen_rust/codegen/sourcefile.tmpl",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/fidlgen_rust/codegen/struct.tmpl",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/fidlgen_rust/codegen/table.tmpl",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/fidlgen_rust/codegen/union.tmpl",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/lib/fidlgen/formatter.go",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/lib/fidlgen/generator.go",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/lib/fidlgen/identifiers.go",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/lib/fidlgen/names.go",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/lib/fidlgen/reserved_names.go",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/lib/fidlgen/strings.go",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/lib/fidlgen/templates.go",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/lib/fidlgen/types.go",
+      "src/go.fuchsia.dev/fuchsia/tools/fidl/lib/fidlgen/wire_file_if_changed.go",
+    ]
+
+    args = [
+      "--go-root",
+      rebase_path(go_modern_root, root_build_dir),
+      "--goroot-overlay",
+      rebase_path("$target_gen_dir/goroot", root_build_dir),
+      "--gopath",
+      rebase_path(".", root_build_dir),
+      "--gocache",
+      rebase_path("$target_gen_dir/gocache", root_build_dir),
+      "--output",
+      rebase_path(_output, root_build_dir),
+      "--package",
+      "go.fuchsia.dev/fuchsia/tools/fidl/fidlgen_rust",
+    ]
+  }
+}

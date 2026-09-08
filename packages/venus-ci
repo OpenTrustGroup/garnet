@@ -1,0 +1,15 @@
+{
+    "languages": [
+        "cpp"
+    ],
+    "imports": [
+        "garnet/packages/venus-hee",
+        "garnet/packages/otg/prod/guest_runner",
+        "garnet/packages/otg/experimental/linux_guest",
+        "garnet/packages/otg/experimental/zircon_guest",
+        "garnet/packages/otg/tests/guest_virtualization",
+        "garnet/packages/otg/tests/vmm",
+        "garnet/packages/otg/config/modern_rust_crates",
+        "garnet/packages/otg/config/zenoh_crates"
+    ]
+}

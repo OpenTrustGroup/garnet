@@ -1,0 +1,80 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+
+import("//build/rust/rustc_library.gni")
+
+# The real upstream (F6) fuchsia-async attribute macro. It expands
+# `#[run_singlethreaded]` / `#[run]` / `#[run_until_stalled]` (with the optional
+# `test` argument) to `LocalExecutor`/`SendExecutor`/`test_support` calls,
+# correctly handling doc comments and attributes on the annotated function.
+# OT-69: GN-native proc-macro (gn 1943), built in the host toolchain. The
+# target/panic configs no-op on host, leaving the edition config.
+rust_proc_macro("fuchsia_async_macro") {
+  crate_name = "fuchsia_async_macro"
+  crate_root = "src/macro.rs"
+  sources = [
+    "src/macro.rs",
+  ]
+  configs += [ "//build/config/rust:edition_2018" ]
+  deps = [
+    "//third_party/rust_crates:proc_macro2",
+    "//third_party/rust_crates:quote",
+    "//third_party/rust_crates:syn",
+  ]
+}
+
+declare_args() {
+  # Dump every thread's backtrace to the kernel serial console the first few
+  # times the multi-threaded executor reports a stall. Off by default: each dump
+  # suspends every thread in the process, so it is a debugging aid rather than
+  # something to leave on. Enable with `--args async_stall_backtrace=true`.
+  async_stall_backtrace = false
+}
+
+# The real upstream (F6) single-threaded, port-based fuchsia-async runtime,
+# ported to the 2018 tree's shim zircon bindings.
+rustc_library("fuchsia_async") {
+  edition = "2018"
+  configs = [ "//build/config/rust/lints:allow_dead_code" ]
+
+  with_unit_tests = true
+  deps = [
+    "//garnet/lib/rust/crates/fuchsia_async:fuchsia_async_macro($host_toolchain)",
+    "//garnet/lib/rust/crates/shim/crossbeam",
+    "//garnet/lib/rust/crates/shim/parking_lot",
+    "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon",
+    "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:pin-utils",
+  ]
+  if (async_stall_backtrace) {
+    rustflags = [ "--cfg=async_stall_backtrace" ]
+    deps += [ "//garnet/lib/rust/crates/debug" ]
+  }
+
+  test_deps = [
+    # Provides task::new_count_waker for the upstream on_signals test, which
+    # is kept byte-identical to F6.
+    "//garnet/lib/rust/crates/shim/futures_test",
+  ]
+  sources = [
+    "src/atomic_future.rs",
+    "src/handle/mod.rs",
+    "src/handle/zircon/channel.rs",
+    "src/handle/zircon/mod.rs",
+    "src/handle/zircon/on_signals.rs",
+    "src/handle/zircon/rwhandle.rs",
+    "src/lib.rs",
+    "src/runtime/fuchsia/executor/common.rs",
+    "src/runtime/fuchsia/executor/instrumentation.rs",
+    "src/runtime/fuchsia/executor/local.rs",
+    "src/runtime/fuchsia/executor/mod.rs",
+    "src/runtime/fuchsia/executor/packets.rs",
+    "src/runtime/fuchsia/executor/send.rs",
+    "src/runtime/fuchsia/executor/time.rs",
+    "src/runtime/fuchsia/mod.rs",
+    "src/runtime/fuchsia/task.rs",
+    "src/runtime/fuchsia/timer.rs",
+    "src/runtime/mod.rs",
+    "src/temp.rs",
+    "src/test_support.rs",
+  ]
+}

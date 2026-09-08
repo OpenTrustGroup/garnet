@@ -1,0 +1,6 @@
+{
+    "imports": [
+        "garnet/packages/otg/prod/guest_runner"
+    ],
+    "packages": {}
+}

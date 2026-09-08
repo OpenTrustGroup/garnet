@@ -9,6 +9,7 @@
         "fuchsia_syslog_test_package": "//garnet/lib/rust/crates/shim/fuchsia_syslog:fuchsia_syslog_test_package"
     },
     "labels": [
+        "//garnet/lib/modern_fidl:modern_fidl_tools",
         "//garnet/lib/rust/crates/async_utils:async_utils_validation",
         "//garnet/lib/rust/crates/fidl:fidl",
         "//garnet/lib/rust/crates/fuchsia_async:fuchsia_async",

@@ -1,0 +1,13 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+
+import("//build/rust/rustc_library.gni")
+
+rustc_library("crossbeam") {
+  edition = "2018"
+  deps = [
+    "//third_party/rust_crates:crossbeam-queue",
+  ]
+  sources = [
+    "src/lib.rs",
+  ]
+}

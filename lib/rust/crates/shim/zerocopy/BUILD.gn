@@ -1,0 +1,35 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+
+import("//build/rust/rustc_library.gni")
+
+# Derive macros for the minimal zerocopy shim. The crate is named
+# `zerocopy_derive` so the real (F6) FIDL runtime's derives resolve normally.
+# OT-69: GN-native proc-macro (gn 1943), built in the host toolchain. The
+# target/panic configs no-op on host, leaving the edition config.
+rust_proc_macro("zerocopy_derive") {
+  crate_name = "zerocopy_derive"
+  crate_root = "src/derive.rs"
+  sources = [
+    "src/derive.rs",
+  ]
+  configs += [ "//build/config/rust:edition_2018" ]
+  deps = [
+    "//third_party/rust_crates:proc_macro2",
+    "//third_party/rust_crates:quote",
+    "//third_party/rust_crates:syn",
+  ]
+}
+
+# Runtime `zerocopy` shim: AsBytes/FromBytes traits + primitive/slice impls,
+# re-exporting the derive macros above. Provides the small surface the real
+# (F6) FIDL runtime uses (OT-143).
+rustc_library("zerocopy") {
+  edition = "2018"
+
+  deps = [
+    "//garnet/lib/rust/crates/shim/zerocopy:zerocopy_derive($host_toolchain)",
+  ]
+  sources = [
+    "src/lib.rs",
+  ]
+}

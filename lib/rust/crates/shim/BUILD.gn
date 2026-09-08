@@ -1,0 +1,31 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+
+group("shim") {
+  testonly = true
+  deps = [
+    "bitflags",
+    "fdio",
+    "fuchsia_runtime",
+    "fuchsia_syslog",
+    "fuchsia_trace",
+    "itertools",
+    "parking_lot",
+    "void",
+    "zerocopy",
+    "zircon",
+  ]
+}
+
+group("shim_validation") {
+  testonly = true
+  deps = [
+    "bitflags:bitflags_test_package",
+    "fdio:fdio_test_package",
+    "fuchsia_runtime:fuchsia_runtime_test_package",
+    "fuchsia_syslog:fuchsia_syslog_test_package",
+
+    # Build the cargo-gnaw host tool.
+    "//garnet/tools/cargo-gnaw:cargo-gnaw-bin($host_toolchain)",
+    "//garnet/tools/cargo-gnaw:install-cargo-gnaw",
+  ]
+}

@@ -1,0 +1,21 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/rust/rustc_library.gni")
+
+# The `fuchsia` entry-point attribute macros (#[fuchsia::main] / #[fuchsia::test])
+# ported to the 2018 tree. GN-native proc-macro built in the host toolchain.
+rust_proc_macro("fuchsia") {
+  crate_name = "fuchsia"
+  crate_root = "src/lib.rs"
+  sources = [
+    "src/lib.rs",
+  ]
+  configs += [ "//build/config/rust:edition_2018" ]
+  deps = [
+    "//third_party/rust_crates:proc_macro2",
+    "//third_party/rust_crates:quote",
+    "//third_party/rust_crates:syn",
+  ]
+}

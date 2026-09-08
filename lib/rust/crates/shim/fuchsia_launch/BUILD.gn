@@ -1,0 +1,42 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/rust/rustc_library.gni")
+
+# A thin safe wrapper over the Zircon launchpad C library, so a modern-world
+# Rust component can spawn a process (the C++ vmm) that inherits its fdio
+# namespace and receives startup handles. See src/lib.rs for why the 2018 tree
+# needs this instead of a fuchsia.sys launcher.
+rustc_library("fuchsia_launch") {
+  edition = "2018"
+  sources = [ "src/lib.rs" ]
+
+  deps = [ "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon" ]
+
+  # launchpad provides the launchpad_* symbols; fdio provides the namespace and
+  # stdio clone helpers launchpad links against. loader_helper provides the
+  # package-scoped loader service handed to the spawned vmm.
+  non_rust_deps = [
+    ":loader_helper",
+    "//zircon/public/lib/launchpad",
+    "//zircon/public/lib/fdio",
+  ]
+}
+
+# C helper building a file-descriptor backed loader service rooted at the vmm's
+# package, so the spawned vmm resolves its shared libraries from its own package
+# rather than from this component's (the shim's) loader. See loader_helper.c.
+#
+# complete_static_lib bundles the transitive loader-service/async-loop/async
+# source_set objects into this archive; the rustc_library non_rust_deps link
+# consumes .a archives, not the loose objects of a plain source_set.
+static_library("loader_helper") {
+  complete_static_lib = true
+  sources = [ "loader_helper.c" ]
+
+  deps = [
+    "//zircon/public/lib/async-loop",
+    "//zircon/public/lib/loader-service",
+  ]
+}

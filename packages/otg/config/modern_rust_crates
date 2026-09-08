@@ -3,12 +3,14 @@
         "async_utils_test_package": "//garnet/lib/rust/crates/async_utils:async_utils_test_package",
         "bitflags_test_package": "//garnet/lib/rust/crates/shim/bitflags:bitflags_test_package",
         "fdio_test_package": "//garnet/lib/rust/crates/shim/fdio:fdio_test_package",
+        "fidl_test_package": "//garnet/lib/rust/crates/fidl:fidl_test_package",
         "fuchsia_async_test_package": "//garnet/lib/rust/crates/fuchsia_async:fuchsia_async_test_package",
         "fuchsia_runtime_test_package": "//garnet/lib/rust/crates/shim/fuchsia_runtime:fuchsia_runtime_test_package",
         "fuchsia_syslog_test_package": "//garnet/lib/rust/crates/shim/fuchsia_syslog:fuchsia_syslog_test_package"
     },
     "labels": [
         "//garnet/lib/rust/crates/async_utils:async_utils_validation",
+        "//garnet/lib/rust/crates/fidl:fidl",
         "//garnet/lib/rust/crates/fuchsia_async:fuchsia_async",
         "//garnet/lib/rust/crates/shim:shim_validation",
         "//third_party/rust_crates:modern_crate_graph"

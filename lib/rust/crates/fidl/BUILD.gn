@@ -1,0 +1,44 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+
+import("//build/rust/rustc_library.gni")
+
+# The real upstream (F6) Rust FIDL v2 runtime, ported to the 2018 tree's shim
+# zircon bindings and the ported fuchsia_async port reactor (OT-143). Replaces
+# the hand-written shim/fidl v1 crate.
+rustc_library("fidl") {
+  edition = "2018"
+  configs = [ "//build/config/rust/lints:allow_unused_imports" ]
+  with_unit_tests = true
+  test_deps = [
+    # Provides task::new_count_waker for the upstream client test, which is
+    # kept byte-identical to F6.
+    "//garnet/lib/rust/crates/shim/futures_test",
+    "//third_party/rust_crates:matches",
+  ]
+  deps = [
+    "//garnet/lib/rust/crates/fuchsia_async",
+    "//garnet/lib/rust/crates/shim/bitflags",
+    "//garnet/lib/rust/crates/shim/parking_lot",
+    "//garnet/lib/rust/crates/shim/zerocopy",
+    "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon",
+    "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon_status",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:log",
+    "//third_party/rust_crates:slab",
+    "//third_party/rust_crates:static_assertions",
+    "//third_party/rust_crates:thiserror",
+    "//third_party/rust_crates:thiserror-impl",
+  ]
+  sources = [
+    "src/client.rs",
+    "src/encoding.rs",
+    "src/endpoints.rs",
+    "src/epitaph.rs",
+    "src/error.rs",
+    "src/handle.rs",
+    "src/lib.rs",
+    "src/prelude.rs",
+    "src/server.rs",
+  ]
+}

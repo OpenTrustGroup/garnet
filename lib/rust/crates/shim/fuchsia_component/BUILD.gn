@@ -1,0 +1,52 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+
+import("//build/rust/rustc_library.gni")
+
+fuchsia_component_deps = [
+  "//garnet/lib/modern_fidl:fidl_fuchsia_io",
+  "//garnet/lib/modern_fidl:fidl_fuchsia_io2",
+  "//garnet/lib/rust/crates/fidl",
+  "//garnet/lib/rust/crates/fuchsia_async",
+  "//garnet/lib/rust/crates/shim/fuchsia_runtime",
+  "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon",
+  "//third_party/rust_crates:anyhow",
+  "//third_party/rust_crates:futures",
+]
+
+rustc_library("fuchsia_component") {
+  edition = "2018"
+  configs = [ "//build/config/rust/lints:allow_dead_code" ]
+  with_unit_tests = true
+  sources = [
+    "src/lib.rs",
+    "src/mount_root.rs",
+  ]
+  rustflags = [
+    "--cfg=fxfs_mount_root_bridge",
+  ]
+  deps = fuchsia_component_deps
+
+  # client::connect_to_protocol connects in the incoming namespace via fdio.
+  non_rust_deps = [ "//zircon/public/lib/fdio" ]
+}
+
+group("fuchsia_component_servicefs_runtime_surface_tests") {
+  testonly = true
+  deps = [
+    "//garnet/bin/rust_smoke:fuchsia_component_servicefs_runtime_surface_tests",
+  ]
+}
+
+group("fuchsia_component_servicefs_runtime_surface_package") {
+  testonly = true
+  deps = [
+    "//garnet/bin/rust_smoke:fuchsia_component_servicefs_runtime_surface_package",
+  ]
+}
+
+group("legacy_zxrio_bridge_validation") {
+  testonly = true
+  deps = [
+    "//garnet/bin/rust_smoke:legacy_zxrio_bridge_validation",
+  ]
+}

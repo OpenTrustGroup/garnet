@@ -5,6 +5,11 @@ group("shim") {
   deps = [
     "bitflags",
     "fdio",
+    "fuchsia_component",
+
+    # Consumed by the ported guest_manager_rs, which is not in this tree yet,
+    # so the group is what keeps it built.
+    "fuchsia_fs",
     "fuchsia_runtime",
     "fuchsia_syslog",
     "fuchsia_trace",
@@ -21,6 +26,8 @@ group("shim_validation") {
   deps = [
     "bitflags:bitflags_test_package",
     "fdio:fdio_test_package",
+    "fuchsia_component:fuchsia_component_test_package",
+    "fuchsia_component:fuchsia_component_servicefs_runtime_surface_tests",
     "fuchsia_runtime:fuchsia_runtime_test_package",
     "fuchsia_syslog:fuchsia_syslog_test_package",
 

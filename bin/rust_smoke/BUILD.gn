@@ -1,0 +1,59 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/package.gni")
+import("//build/rust/rustc_binary.gni")
+
+fuchsia_component_runtime_deps = [
+  "//garnet/lib/modern_fidl:fidl_fuchsia_io",
+  "//garnet/lib/modern_fidl:fidl_fuchsia_io2",
+  "//garnet/lib/rust/crates/shim/fuchsia_component",
+  "//garnet/lib/rust/crates/fidl",
+
+  "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon",
+  "//third_party/rust_crates:anyhow",
+  "//third_party/rust_crates:futures",
+]
+
+rustc_binary("fuchsia_component_servicefs_runtime_surface_tests") {
+  testonly = true
+  output_dir = target_out_dir
+  sources = [
+    "fuchsia_component/servicefs_runtime_surface_tests.rs",
+  ]
+  source_root = "fuchsia_component/servicefs_runtime_surface_tests.rs"
+  edition = "2018"
+  deps = fuchsia_component_runtime_deps
+  rustflags = [
+    "--test",
+    "-Zpanic_abort_tests",
+  ]
+}
+
+package("fuchsia_component_servicefs_runtime_surface_package") {
+  testonly = true
+
+  # This tree's package() still spells the flag system_image; upstream renamed
+  # it to deprecated_system_image.
+  system_image = true
+  deps = [
+    ":fuchsia_component_servicefs_runtime_surface_tests",
+  ]
+  tests = [
+    {
+      name = rebase_path(get_label_info(":fuchsia_component_servicefs_runtime_surface_tests",
+                                        "target_out_dir") +
+                             "/fuchsia_component_servicefs_runtime_surface_tests",
+                         root_build_dir)
+      dest = "rust/fuchsia_component_servicefs_runtime_surface_tests"
+    },
+  ]
+}
+
+group("legacy_zxrio_bridge_validation") {
+  testonly = true
+  deps = [
+    ":fuchsia_component_servicefs_runtime_surface_package",
+  ]
+}

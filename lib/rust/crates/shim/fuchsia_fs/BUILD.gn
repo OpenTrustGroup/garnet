@@ -1,0 +1,20 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/rust/rustc_library.gni")
+
+# Minimal shim of the modern fuchsia_fs crate. Provides only the surface the
+# ported guest_manager_rs uses in production: PERM_READABLE and
+# file::open_channel_in_namespace. The 2018 tree has no fuchsia_fs; the open
+# path routes through the fdio C library's fdio_service_connect.
+rustc_library("fuchsia_fs") {
+  edition = "2018"
+  sources = [ "src/lib.rs" ]
+  deps = [
+    "//garnet/lib/rust/crates/fidl:fidl",
+    "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon",
+    "//third_party/rust_crates:anyhow",
+  ]
+  non_rust_deps = [ "//zircon/public/lib/fdio" ]
+}

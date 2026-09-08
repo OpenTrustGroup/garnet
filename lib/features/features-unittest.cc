@@ -31,6 +31,7 @@ struct FeatureStatus {
   const char* virtio_eint = nullptr;
   const char* virtio_rtc = nullptr;
   const char* virtio_vsock = nullptr;
+  const char* virtio_rng = nullptr;
   const char* gzfs = nullptr;
   const char* ufs = nullptr;
   const char* smc = nullptr;
@@ -75,6 +76,7 @@ FeatureStatus AllOkayStatus() {
   status.virtio_eint = "okay";
   status.virtio_rtc = "okay";
   status.virtio_vsock = "okay";
+  status.virtio_rng = "okay";
   status.gzfs = "okay";
   status.ufs = "okay";
   status.smc = "okay";
@@ -108,6 +110,7 @@ std::vector<uint8_t> MakeDtb(const FeatureStatus& status) {
   AddFeatureNode(dtb.data(), pci_bus, "virtio-rtc", status.virtio_rtc);
   AddFeatureNode(dtb.data(), pci_bus, "virtio-console",
                  status.virtio_console);
+  AddFeatureNode(dtb.data(), pci_bus, "virtio-rng", status.virtio_rng);
   int virtio_vsock =
       AddFeatureNode(dtb.data(), pci_bus, "virtio-vsock", status.virtio_vsock);
   AddFeatureNode(dtb.data(), virtio_vsock, "gzfs", status.gzfs);
@@ -144,6 +147,7 @@ void ExpectAllEnabled(const FeatureSet& features) {
   EXPECT_TRUE(features.mmio_virtio_block_enabled());
   EXPECT_TRUE(features.pci_virtio_block_enabled());
   EXPECT_TRUE(features.virtio_vsock_enabled());
+  EXPECT_TRUE(features.virtio_rng_enabled());
   EXPECT_TRUE(features.gzfs_enabled());
   EXPECT_TRUE(features.ufs_enabled());
   EXPECT_TRUE(features.smc_enabled());
@@ -166,6 +170,7 @@ void ExpectAllDisabled(const FeatureSet& features) {
   EXPECT_FALSE(features.mmio_virtio_block_enabled());
   EXPECT_FALSE(features.pci_virtio_block_enabled());
   EXPECT_FALSE(features.virtio_vsock_enabled());
+  EXPECT_FALSE(features.virtio_rng_enabled());
   EXPECT_FALSE(features.gzfs_enabled());
   EXPECT_FALSE(features.ufs_enabled());
   EXPECT_FALSE(features.smc_enabled());
@@ -302,6 +307,7 @@ TEST(FeatureSetTest, DisabledPciBusDisablesChildFeatures) {
   EXPECT_FALSE(features.virtio_rtc_enabled());
   EXPECT_FALSE(features.virtio_console_enabled());
   EXPECT_FALSE(features.virtio_vsock_enabled());
+  EXPECT_FALSE(features.virtio_rng_enabled());
   EXPECT_FALSE(features.gzfs_enabled());
   EXPECT_FALSE(features.pci_virtio_block_enabled());
   EXPECT_TRUE(features.mmio_virtio_block_enabled());
@@ -335,6 +341,7 @@ TEST(FeatureSetTest, DisabledPciChildFeature) {
   EXPECT_TRUE(features.virtio_eint_enabled());
   EXPECT_TRUE(features.virtio_rtc_enabled());
   EXPECT_TRUE(features.virtio_vsock_enabled());
+  EXPECT_TRUE(features.virtio_rng_enabled());
 }
 
 TEST(FeatureSetTest, DisabledIndependentTopLevelFeatures) {

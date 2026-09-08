@@ -19,6 +19,7 @@ struct FeatureState {
   bool mmio_virtio_block_enabled;
   bool pci_virtio_block_enabled;
   bool virtio_vsock_enabled;
+  bool virtio_rng_enabled;
   bool gzfs_enabled;
   bool ufs_enabled;
   bool smc_enabled;

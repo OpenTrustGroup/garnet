@@ -29,6 +29,7 @@ FeatureState ToFidlFeatureState(const FeatureSet& features) {
   state.mmio_virtio_block_enabled = values.mmio_virtio_block_enabled;
   state.pci_virtio_block_enabled = values.pci_virtio_block_enabled;
   state.virtio_vsock_enabled = values.virtio_vsock_enabled;
+  state.virtio_rng_enabled = values.virtio_rng_enabled;
   state.gzfs_enabled = values.gzfs_enabled;
   state.ufs_enabled = values.ufs_enabled;
   state.smc_enabled = values.smc_enabled;

@@ -28,6 +28,7 @@ class FeatureSet {
     bool mmio_virtio_block_enabled = false;
     bool pci_virtio_block_enabled = false;
     bool virtio_vsock_enabled = false;
+    bool virtio_rng_enabled = false;
     bool gzfs_enabled = false;
     bool ufs_enabled = false;
     bool smc_enabled = false;
@@ -66,6 +67,7 @@ class FeatureSet {
   bool virtio_vsock_enabled() const {
     return values_.virtio_vsock_enabled;
   }
+  bool virtio_rng_enabled() const { return values_.virtio_rng_enabled; }
   bool gzfs_enabled() const { return values_.gzfs_enabled; }
   bool ufs_enabled() const { return values_.ufs_enabled; }
   bool smc_enabled() const { return values_.smc_enabled; }

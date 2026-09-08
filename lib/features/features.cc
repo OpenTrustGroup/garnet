@@ -136,6 +136,7 @@ const FeatureSet::FeatureSpec* FeatureSet::FeatureSpecs(size_t* count) {
       {{"pci_bus", "virtio-vsock"},
        2,
        &FeatureSet::Values::virtio_vsock_enabled},
+      {{"pci_bus", "virtio-rng"}, 2, &FeatureSet::Values::virtio_rng_enabled},
       {{"pci_bus", "virtio-vsock", "gzfs"},
        3,
        &FeatureSet::Values::gzfs_enabled},

@@ -1,0 +1,82 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# cargo-gnaw, the host tool that generates GN targets for a vendored Cargo
+# dependency closure. Adapted from upstream Fuchsia's //tools/cargo-gnaw (which
+# uses GN-native rust targets) onto the 2018 tree's modern_rustc host build. Its
+# own dependency closure is vendored in the shared rust-crates pool at
+# //third_party/rust-crates, the same set gnaw generates GN for. See
+# README.md for the patch provenance and regeneration recipe.
+
+import("//build/host.gni")
+
+if (current_toolchain == host_toolchain) {
+  # The library crate, built as a GN-native host rust_library. Its own
+  # dependency closure is the shared rust-crates pool at
+  # //third_party/rust-crates, so GN derives the --extern flags with no
+  # extern registry.
+  rust_library("gnaw_lib") {
+    crate_root = "src/lib.rs"
+
+    # gnaw's sources use `#![deny(warnings)]`; cap lints so newer-rustc warnings
+    # (unused field, lifetime elision) do not fail the build.
+    rustflags = [
+      "--cap-lints=allow",
+      "--edition=2021",
+    ]
+    sources = [
+      "src/build.rs",
+      "src/cfg.rs",
+      "src/gn.rs",
+      "src/graph.rs",
+      "src/lib.rs",
+      "src/target.rs",
+      "src/types.rs",
+    ]
+    inputs = [
+      "templates/gn_header.template",
+      "templates/gn_rule.template",
+      "templates/top_level_binary_gn_rule.template",
+      "templates/top_level_gn_rule.template",
+    ]
+    deps = [
+      "//third_party/rust_crates:anyhow",
+      "//third_party/rust_crates:argh",
+      "//third_party/rust_crates:cargo_metadata",
+      "//third_party/rust_crates:semver",
+      "//third_party/rust_crates:serde",
+      "//third_party/rust_crates:serde_derive",
+      "//third_party/rust_crates:serde_json",
+      "//third_party/rust_crates:tempfile",
+      "//third_party/rust_crates:toml",
+    ]
+  }
+
+  # The host binary, emitted at $root_out_dir/gnaw where install_host_tools
+  # looks for it.
+  executable("cargo-gnaw-bin") {
+    output_name = "gnaw"
+    crate_name = "gnaw"
+    crate_root = "src/main.rs"
+    configs = []
+    rustflags = [
+      "--cap-lints=allow",
+      "--edition=2021",
+    ]
+    sources = [ "src/main.rs" ]
+    deps = [
+      ":gnaw_lib",
+      "//third_party/rust_crates:anyhow",
+    ]
+  }
+}
+
+# install_host_tools is intentionally outside the host_toolchain guard. It is
+# designed to be referenced from any toolchain (shim_validation depends on
+# :install-cargo-gnaw with no toolchain suffix) and forwards to host_toolchain,
+# where its :cargo-gnaw-bin dep is instantiated. See //build/host.gni.
+install_host_tools("install-cargo-gnaw") {
+  deps = [ ":cargo-gnaw-bin" ]
+  outputs = [ "gnaw" ]
+}

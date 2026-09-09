@@ -1,12 +1,16 @@
 {
     "packages": {
+        "tokio_runtime_spike_package": "//garnet/bin/rust_smoke/tokio_runtime_spike:tokio_runtime_spike_package",
         "zenoh-buffers_test_package": "//third_party/rust-crates/mirrors/zenoh:zenoh-buffers_test_package",
         "zenoh-crypto_test_package": "//third_party/rust-crates/mirrors/zenoh:zenoh-crypto_test_package",
         "zenoh-keyexpr_test_package": "//third_party/rust-crates/mirrors/zenoh:zenoh-keyexpr_test_package",
         "zenoh-protocol_test_package": "//third_party/rust-crates/mirrors/zenoh:zenoh-protocol_test_package",
         "zenoh-runtime_test_package": "//third_party/rust-crates/mirrors/zenoh:zenoh-runtime_test_package",
         "zenoh-transport_test_package": "//third_party/rust-crates/mirrors/zenoh:zenoh-transport_test_package",
-        "zenoh-util_test_package": "//third_party/rust-crates/mirrors/zenoh:zenoh-util_test_package"
+        "zenoh-util_test_package": "//third_party/rust-crates/mirrors/zenoh:zenoh-util_test_package",
+        "zenoh_link_vsock_test_package": "//garnet/bin/rust_smoke/zenoh_link_vsock_test:zenoh_link_vsock_test_package",
+        "zenoh_session_vsock_test_package": "//garnet/bin/rust_smoke/zenoh_session_vsock_test:zenoh_session_vsock_test_package",
+        "zenoh_transport_vsock_test_package": "//garnet/bin/rust_smoke/zenoh_transport_vsock_test:zenoh_transport_vsock_test_package"
     },
     "labels": [
         "//third_party/rust-crates/mirrors/zenoh:zenoh-buffers",

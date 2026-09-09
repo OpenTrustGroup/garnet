@@ -1,0 +1,29 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# A tokio-vsock work-alike backed by fuchsia.virtualization.HostVsockEndpoint,
+# so upstream zenoh's vsock link (which is written against AF_VSOCK sockets)
+# compiles unmodified on Fuchsia.
+
+import("//build/rust/rustc_library.gni")
+
+rustc_library("tokio_vsock") {
+  name = "tokio_vsock"
+  edition = "2021"
+
+  # testonly because the modern FIDL binding crates are testonly.
+  testonly = true
+
+  sources = [ "src/lib.rs" ]
+
+  deps = [
+    "//garnet/lib/modern_fidl:fidl_fuchsia_virtualization",
+    "//garnet/lib/rust/crates/fidl:fidl",
+    "//garnet/lib/rust/crates/fuchsia_async:fuchsia_async",
+    "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon",
+    "//garnet/lib/rust/crates/zx_socket_fd",
+    "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:tokio",
+  ]
+}

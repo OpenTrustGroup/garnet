@@ -1,4 +1,17 @@
 {
-    "packages": {},
-    "labels": []
+    "packages": {
+        "zenoh-buffers_test_package": "//third_party/rust-crates/mirrors/zenoh:zenoh-buffers_test_package",
+        "zenoh-crypto_test_package": "//third_party/rust-crates/mirrors/zenoh:zenoh-crypto_test_package",
+        "zenoh-keyexpr_test_package": "//third_party/rust-crates/mirrors/zenoh:zenoh-keyexpr_test_package",
+        "zenoh-protocol_test_package": "//third_party/rust-crates/mirrors/zenoh:zenoh-protocol_test_package",
+        "zenoh-runtime_test_package": "//third_party/rust-crates/mirrors/zenoh:zenoh-runtime_test_package",
+        "zenoh-transport_test_package": "//third_party/rust-crates/mirrors/zenoh:zenoh-transport_test_package",
+        "zenoh-util_test_package": "//third_party/rust-crates/mirrors/zenoh:zenoh-util_test_package"
+    },
+    "labels": [
+        "//third_party/rust-crates/mirrors/zenoh:zenoh-buffers",
+        "//third_party/rust-crates/mirrors/zenoh:zenoh-codec",
+        "//third_party/rust-crates/mirrors/zenoh:zenoh-keyexpr",
+        "//third_party/rust-crates/mirrors/zenoh:zenoh-protocol"
+    ]
 }

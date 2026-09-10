@@ -2,19 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use {
-    crate::{
-        buffer::{Buffer, BufferRef, MutableBufferRef},
-        buffer_allocator::{BufferAllocator, MemBufferSource},
-        Device,
-    },
-    anyhow::{ensure, Error},
-    async_trait::async_trait,
-    std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
-    },
-};
+use crate::buffer::{Buffer, BufferRef, MutableBufferRef};
+use crate::buffer_allocator::{BufferAllocator, MemBufferSource};
+use crate::{storage_error, BoxFuture, Device, StorageResult};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 /// A Device backed by a memory buffer.
 pub struct FakeDevice {
@@ -33,13 +25,12 @@ impl FakeDevice {
         );
         Self {
             allocator,
-            data: Mutex::new(vec![0 as u8; block_count as usize * block_size as usize]),
+            data: Mutex::new(vec![0; block_count as usize * block_size as usize]),
             closed: AtomicBool::new(false),
         }
     }
 }
 
-#[async_trait]
 impl Device for FakeDevice {
     fn allocate_buffer(&self, size: usize) -> Buffer<'_> {
         assert!(!self.closed.load(Ordering::Relaxed));
@@ -54,47 +45,45 @@ impl Device for FakeDevice {
         self.data.lock().unwrap().len() as u64 / self.block_size() as u64
     }
 
-    async fn read(&self, offset: u64, mut buffer: MutableBufferRef<'_>) -> Result<(), Error> {
-        ensure!(!self.closed.load(Ordering::Relaxed));
-        let offset = offset as usize;
-        assert_eq!(offset % self.allocator.block_size(), 0);
-        let data = self.data.lock().unwrap();
-        let size = buffer.len();
-        assert!(
-            offset + size <= data.len(),
-            "offset: {} len: {} data.len: {}",
-            offset,
-            size,
-            data.len()
-        );
-        buffer.as_mut_slice().copy_from_slice(&data[offset..offset + size]);
-        Ok(())
+    fn read<'a>(&'a self, offset: u64, mut buffer: MutableBufferRef<'a>) -> BoxFuture<'a, StorageResult<()>> {
+        Box::pin(async move {
+            if self.closed.load(Ordering::Relaxed) {
+                return Err(storage_error("Device is closed"));
+            }
+            let offset = offset as usize;
+            assert_eq!(offset % self.allocator.block_size(), 0);
+            let data = self.data.lock().unwrap();
+            let size = buffer.len();
+            assert!(offset + size <= data.len());
+            buffer.as_mut_slice().copy_from_slice(&data[offset..offset + size]);
+            Ok(())
+        })
     }
 
-    async fn write(&self, offset: u64, buffer: BufferRef<'_>) -> Result<(), Error> {
-        ensure!(!self.closed.load(Ordering::Relaxed));
-        let offset = offset as usize;
-        assert_eq!(offset % self.allocator.block_size(), 0);
-        let mut data = self.data.lock().unwrap();
-        let size = buffer.len();
-        assert!(
-            offset + size <= data.len(),
-            "offset: {} len: {} data.len: {}",
-            offset,
-            size,
-            data.len()
-        );
-        data[offset..offset + size].copy_from_slice(buffer.as_slice());
-        Ok(())
+    fn write<'a>(&'a self, offset: u64, buffer: BufferRef<'a>) -> BoxFuture<'a, StorageResult<()>> {
+        Box::pin(async move {
+            if self.closed.load(Ordering::Relaxed) {
+                return Err(storage_error("Device is closed"));
+            }
+            let offset = offset as usize;
+            assert_eq!(offset % self.allocator.block_size(), 0);
+            let mut data = self.data.lock().unwrap();
+            let size = buffer.len();
+            assert!(offset + size <= data.len());
+            data[offset..offset + size].copy_from_slice(buffer.as_slice());
+            Ok(())
+        })
     }
 
-    async fn close(&self) -> Result<(), Error> {
-        self.closed.store(true, Ordering::Relaxed);
-        Ok(())
+    fn close<'a>(&'a self) -> BoxFuture<'a, StorageResult<()>> {
+        Box::pin(async move {
+            self.closed.store(true, Ordering::Relaxed);
+            Ok(())
+        })
     }
 
-    async fn flush(&self) -> Result<(), Error> {
-        Ok(())
+    fn flush<'a>(&'a self) -> BoxFuture<'a, StorageResult<()>> {
+        Box::pin(async { Ok(()) })
     }
 
     fn reopen(&self) {

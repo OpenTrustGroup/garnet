@@ -2,47 +2,37 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use {
-    crate::buffer_allocator::BufferAllocator,
-    std::ops::{Bound, Range, RangeBounds},
-    std::slice::SliceIndex,
-};
-
-pub(super) fn round_down<T>(value: T, granularity: T) -> T
-where
-    T: num::Num + Copy,
-{
-    value - value % granularity
-}
-
-pub(super) fn round_up<T>(value: T, granularity: T) -> T
-where
-    T: num::Num + Copy,
-{
-    round_down(value + granularity - T::one(), granularity)
-}
+use crate::buffer_allocator::BufferAllocator;
+use std::ops::{Bound, Range, RangeBounds};
+use std::slice::SliceIndex;
 
 // Returns a range within a range.
 // For example, subrange(100..200, 20..30) = 120..130.
 fn subrange<R: RangeBounds<usize>>(source: &Range<usize>, bounds: &R) -> Range<usize> {
-    let subrange = (match bounds.start_bound() {
-        Bound::Included(&s) => source.start + s,
-        Bound::Excluded(&s) => source.start + s + 1,
+    let start = match bounds.start_bound() {
+        Bound::Included(&start) => source.start + start,
+        Bound::Excluded(&start) => source.start + start + 1,
         Bound::Unbounded => source.start,
-    })..(match bounds.end_bound() {
-        Bound::Included(&e) => source.start + e + 1,
-        Bound::Excluded(&e) => source.start + e,
+    };
+    let end = match bounds.end_bound() {
+        Bound::Included(&end) => source.start + end + 1,
+        Bound::Excluded(&end) => source.start + end,
         Bound::Unbounded => source.end,
-    });
-    assert!(subrange.end <= source.end);
-    subrange
+    };
+    assert!(start <= end);
+    assert!(end <= source.end);
+    start..end
 }
 
 fn split_range(range: &Range<usize>, mid: usize) -> (Range<usize>, Range<usize>) {
-    let l = range.end - range.start;
     let base = range.start;
-    (base..base + mid, base + mid..base + l)
+    (base..base + mid, base + mid..range.end)
 }
+
+// Alias for the traits which need to be satisfied for |subslice| and friends.
+// This trait is automatically satisfied for most typical uses (a..b, a.., ..b, ..).
+pub trait SliceRange: Clone + RangeBounds<usize> + SliceIndex<[u8], Output = [u8]> {}
+impl<T> SliceRange for T where T: Clone + RangeBounds<usize> + SliceIndex<[u8], Output = [u8]> {}
 
 // TODO(jfsulliv): Eventually we will want zero-copy buffers which are provided by filesystem
 // clients (e.g. via zx::stream) and which we either splice pages into or out of from a transfer
@@ -70,11 +60,6 @@ fn split_range(range: &Range<usize>, mid: usize) -> (Range<usize>, Range<usize>)
 /// block.
 #[derive(Debug)]
 pub struct Buffer<'a>(MutableBufferRef<'a>);
-
-// Alias for the traits which need to be satisfied for |subslice| and friends.
-// This trait is automatically satisfied for most typical uses (a..b, a.., ..b, ..).
-pub trait SliceRange: Clone + RangeBounds<usize> + SliceIndex<[u8], Output = [u8]> {}
-impl<T> SliceRange for T where T: Clone + RangeBounds<usize> + SliceIndex<[u8], Output = [u8]> {}
 
 impl<'a> Buffer<'a> {
     pub(super) fn new(
@@ -110,6 +95,10 @@ impl<'a> Buffer<'a> {
     /// Returns the buffer's capacity.
     pub fn len(&self) -> usize {
         self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     /// Returns a slice of the buffer's contents.
@@ -186,8 +175,6 @@ impl<'a> BufferRef<'a> {
     }
 
     /// Returns the range in the underlying BufferSource that this BufferRef covers.
-    /// TODO(jfsulliv): Currently unused in host code. Remove when there is a real Device impl.
-    #[allow(dead_code)]
     pub fn range(&self) -> Range<usize> {
         self.start..self.end
     }
@@ -284,8 +271,6 @@ impl<'a> MutableBufferRef<'a> {
     }
 
     /// Returns the range in the underlying BufferSource that this MutableBufferRef covers.
-    /// TODO(jfsulliv): Currently unused in host code. Remove when there is a real Device impl.
-    #[allow(dead_code)]
     pub fn range(&self) -> Range<usize> {
         self.range.clone()
     }

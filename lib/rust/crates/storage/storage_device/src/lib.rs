@@ -2,25 +2,29 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use {
-    crate::buffer::{Buffer, BufferRef, MutableBufferRef},
-    anyhow::Error,
-    async_trait::async_trait,
-    std::{ops::Deref, sync::Arc},
-};
-
-pub mod buffer;
-pub mod buffer_allocator;
-
+#[cfg(target_os = "fuchsia")]
+pub mod block_fd;
 #[cfg(target_os = "fuchsia")]
 pub mod block_device;
-
-#[cfg(target_family = "unix")]
-pub mod file_backed_device;
-
+pub mod buffer;
+pub mod buffer_allocator;
 pub mod fake_device;
+#[cfg(target_os = "fuchsia")]
+pub mod ramdisk;
 
-#[async_trait]
+use crate::buffer::{Buffer, BufferRef, MutableBufferRef};
+use std::future::Future;
+use std::ops::Deref;
+use std::pin::Pin;
+use std::sync::Arc;
+
+pub type StorageResult<T> = Result<T, anyhow::Error>;
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub(crate) fn storage_error(message: impl Into<String>) -> anyhow::Error {
+    anyhow::anyhow!("{}", message.into())
+}
+
 /// Device is an abstract representation of an underlying block device.
 pub trait Device: Send + Sync {
     /// Allocates a transfer buffer of at least |size| bytes for doing I/O with the device.
@@ -31,23 +35,27 @@ pub trait Device: Send + Sync {
     /// Returns the number of blocks of the device.
     // TODO(jfsulliv): Should this be async and go query the underlying device?
     fn block_count(&self) -> u64;
+
     /// Returns the size in bytes of the device.
     fn size(&self) -> u64 {
         self.block_size() as u64 * self.block_count()
     }
+
     /// Fills |buffer| with blocks read from |offset|.
-    async fn read(&self, offset: u64, buffer: MutableBufferRef<'_>) -> Result<(), Error>;
+    fn read<'a>(&'a self, offset: u64, buffer: MutableBufferRef<'a>) -> BoxFuture<'a, StorageResult<()>>;
     /// Writes the contents of |buffer| to the device at |offset|.
-    async fn write(&self, offset: u64, buffer: BufferRef<'_>) -> Result<(), Error>;
+    fn write<'a>(&'a self, offset: u64, buffer: BufferRef<'a>) -> BoxFuture<'a, StorageResult<()>>;
     /// Closes the block device. It is an error to continue using the device after this, but close
     /// itself is idempotent.
-    async fn close(&self) -> Result<(), Error>;
+    fn close<'a>(&'a self) -> BoxFuture<'a, StorageResult<()>>;
     /// Flush the device.
-    async fn flush(&self) -> Result<(), Error>;
+    fn flush<'a>(&'a self) -> BoxFuture<'a, StorageResult<()>>;
+
     /// Reopens the device, making it usable again. (Only implemented for testing devices.)
     fn reopen(&self) {
         unreachable!();
     }
+
     /// Returns whether the device is read-only.
     fn is_read_only(&self) -> bool;
 }

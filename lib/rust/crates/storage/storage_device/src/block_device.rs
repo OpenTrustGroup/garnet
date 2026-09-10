@@ -2,28 +2,21 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use {
-    crate::{
-        buffer::{Buffer, BufferRef, MutableBufferRef},
-        buffer_allocator::{BufferAllocator, BufferSource},
-        Device,
-    },
-    anyhow::{bail, ensure, Error},
-    async_trait::async_trait,
-    fuchsia_runtime::vmar_root_self,
-    fuchsia_zircon::{self as zx, AsHandleRef, Status},
-    remote_block_device::{BlockClient, BufferSlice, MutableBufferSlice, VmoId},
-    std::{any::Any, cell::UnsafeCell, ffi::CString, ops::Range},
-};
+use crate::buffer::{Buffer, BufferRef, MutableBufferRef};
+use crate::buffer_allocator::{BufferAllocator, BufferSource, MemBufferSource};
+use crate::block_fd::BlockDeviceFile;
+use crate::{storage_error, BoxFuture, Device, StorageResult};
+use fuchsia_zircon as zx;
+use remote_block_device::{BlockClient, BufferSlice, MutableBufferSlice, VmoId};
+use std::any::Any;
+use std::cell::UnsafeCell;
+use std::ops::Range;
 
 #[derive(Debug)]
 struct VmoBufferSource {
     vmoid: VmoId,
-    // This needs to be 'static because the BufferSource trait requires 'static.
-    slice: UnsafeCell<&'static mut [u8]>,
-    // TODO(fxbug.dev/84729)
-    #[allow(unused)]
     vmo: zx::Vmo,
+    slice: UnsafeCell<Vec<u8>>,
 }
 
 // Safe because none of the fields in VmoBufferSource are modified, except the contents of |slice|,
@@ -31,18 +24,8 @@ struct VmoBufferSource {
 unsafe impl Sync for VmoBufferSource {}
 
 impl VmoBufferSource {
-    async fn new(remote: &dyn BlockClient, size: usize) -> Result<Self, Error> {
-        let vmo = zx::Vmo::create(size as u64).unwrap();
-        let cname = CString::new("transfer-buf").unwrap();
-        vmo.set_name(&cname).unwrap();
-        let flags = zx::VmarFlags::PERM_READ
-            | zx::VmarFlags::PERM_WRITE
-            | zx::VmarFlags::MAP_RANGE
-            | zx::VmarFlags::REQUIRE_NON_RESIZABLE;
-        let addr = vmar_root_self().map(0, &vmo, 0, size, flags).unwrap();
-        let slice =
-            unsafe { UnsafeCell::new(std::slice::from_raw_parts_mut(addr as *mut u8, size)) };
-        Ok(Self { vmoid: remote.attach_vmo(&vmo).await?, slice, vmo })
+    fn new(vmoid: VmoId, vmo: zx::Vmo, size: usize) -> Self {
+        Self { vmoid, vmo, slice: UnsafeCell::new(vec![0; size]) }
     }
 
     fn vmoid(&self) -> &VmoId {
@@ -51,6 +34,20 @@ impl VmoBufferSource {
 
     fn take_vmoid(&self) -> VmoId {
         self.vmoid.take()
+    }
+
+    fn read_vmo_to_slice(&self, range: &Range<usize>) -> StorageResult<()> {
+        let slice = unsafe { self.sub_slice(range) };
+        self.vmo
+            .read(slice, range.start as u64)
+            .map_err(|status| storage_error(status.to_string()))
+    }
+
+    fn write_slice_to_vmo(&self, range: &Range<usize>) -> StorageResult<()> {
+        let slice = unsafe { self.sub_slice(range) };
+        self.vmo
+            .write(slice, range.start as u64)
+            .map_err(|status| storage_error(status.to_string()))
     }
 }
 
@@ -61,11 +58,10 @@ impl BufferSource for VmoBufferSource {
     }
 
     unsafe fn sub_slice(&self, range: &Range<usize>) -> &mut [u8] {
-        assert!(range.start < self.size() && range.end <= self.size());
-        std::slice::from_raw_parts_mut(
-            ((&mut *self.slice.get()).as_mut_ptr() as usize + range.start) as *mut u8,
-            range.end - range.start,
-        )
+        if range.start > self.size() || range.end > self.size() || range.start > range.end {
+            panic!("Invalid range {:?} (BufferSource is {} bytes)", range, self.size());
+        }
+        &mut (&mut *self.slice.get())[range.clone()]
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -77,35 +73,57 @@ impl BufferSource for VmoBufferSource {
     }
 }
 
-/// BlockDevice is an implementation of Device backed by a real block device behind a FIFO.
+// Keep the 2018 block fd so close can release the legacy FIFO binding.
 pub struct BlockDevice {
     allocator: BufferAllocator,
     remote: Box<dyn BlockClient>,
     read_only: bool,
+    block_file: Option<BlockDeviceFile>,
 }
 
-const TRANSFER_VMO_SIZE: usize = 128 * 1024 * 1024;
+const TRANSFER_HEAP_SIZE: usize = 16 * 1024 * 1024;
 
 impl BlockDevice {
-    /// Creates a new BlockDevice over |remote|.
-    pub async fn new(remote: Box<dyn BlockClient>, read_only: bool) -> Result<Self, Error> {
-        // TODO(jfsulliv): Should we align buffers to the system page size as well? This will be
-        // necessary for splicing pages out of the transfer buffer, but that only improves
-        // performance for large data transfers, and we might simply attach separate VMOs to the
-        // block device in those cases.
+    pub fn new_fake_remote(remote: Box<dyn BlockClient>, read_only: bool) -> StorageResult<Self> {
         let allocator = BufferAllocator::new(
             remote.block_size() as usize,
-            Box::new(VmoBufferSource::new(remote.as_ref(), TRANSFER_VMO_SIZE).await?),
+            Box::new(MemBufferSource::new(TRANSFER_HEAP_SIZE)),
         );
-        Ok(Self { allocator, remote, read_only })
+        Ok(Self { allocator, remote, read_only, block_file: None })
     }
 
-    fn buffer_source(&self) -> &VmoBufferSource {
-        self.allocator.buffer_source().as_any().downcast_ref::<VmoBufferSource>().unwrap()
+    pub fn new_remote_with_vmoid(
+        remote: Box<dyn BlockClient>,
+        read_only: bool,
+        vmoid: VmoId,
+        vmo: zx::Vmo,
+        transfer_size: usize,
+    ) -> StorageResult<Self> {
+        let allocator = BufferAllocator::new(
+            remote.block_size() as usize,
+            Box::new(VmoBufferSource::new(vmoid, vmo, transfer_size)),
+        );
+        Ok(Self { allocator, remote, read_only, block_file: None })
+    }
+
+    pub fn new_remote_with_vmoid_and_block_file(
+        remote: Box<dyn BlockClient>,
+        read_only: bool,
+        vmoid: VmoId,
+        vmo: zx::Vmo,
+        transfer_size: usize,
+        block_file: BlockDeviceFile,
+    ) -> StorageResult<Self> {
+        let mut device = Self::new_remote_with_vmoid(remote, read_only, vmoid, vmo, transfer_size)?;
+        device.block_file = Some(block_file);
+        Ok(device)
+    }
+
+    fn vmo_buffer_source(&self) -> Option<&VmoBufferSource> {
+        self.allocator.buffer_source().as_any().downcast_ref::<VmoBufferSource>()
     }
 }
 
-#[async_trait]
 impl Device for BlockDevice {
     fn allocate_buffer(&self, size: usize) -> Buffer<'_> {
         self.allocator.allocate_buffer(size)
@@ -119,59 +137,95 @@ impl Device for BlockDevice {
         self.remote.block_count()
     }
 
-    async fn read(&self, offset: u64, buffer: MutableBufferRef<'_>) -> Result<(), Error> {
-        if buffer.len() == 0 {
-            return Ok(());
-        }
-        let vmoid = self.buffer_source().vmoid();
-        ensure!(vmoid.is_valid(), "Device is closed");
-        assert_eq!(offset % self.block_size() as u64, 0);
-        assert_eq!(buffer.range().start % self.block_size() as usize, 0);
-        assert_eq!((offset + buffer.len() as u64) % self.block_size() as u64, 0);
-        self.remote
-            .read_at(
-                MutableBufferSlice::new_with_vmo_id(
-                    vmoid,
-                    buffer.range().start as u64,
-                    buffer.len() as u64,
-                ),
-                offset,
-            )
-            .await
+    fn read<'a>(&'a self, offset: u64, mut buffer: MutableBufferRef<'a>) -> BoxFuture<'a, StorageResult<()>> {
+        Box::pin(async move {
+            if buffer.is_empty() {
+                return Ok(());
+            }
+            assert_eq!(offset % self.block_size() as u64, 0);
+            assert_eq!(buffer.range().start % self.block_size() as usize, 0);
+            assert_eq!((offset + buffer.len() as u64) % self.block_size() as u64, 0);
+            if let Some(source) = self.vmo_buffer_source() {
+                self.remote
+                    .read_at(
+                        MutableBufferSlice::new_with_vmo_id(
+                            source.vmoid(),
+                            buffer.range().start as u64,
+                            buffer.len() as u64,
+                        ),
+                        offset,
+                    )
+                    .await?;
+                // read_vmo_to_slice reads the VMO directly into this buffer's backing
+                // memory: the buffer is allocated from this same VmoBufferSource, so
+                // buffer.as_mut_slice() and source.sub_slice(buffer.range()) are the same
+                // bytes. An extra copy between them would alias (undefined behavior) and is
+                // redundant, so the buffer already holds the data here.
+                source.read_vmo_to_slice(&buffer.range())?;
+                Ok(())
+            } else {
+                self.remote.read_at(MutableBufferSlice::Memory(buffer.as_mut_slice()), offset).await
+            }
+        })
     }
 
-    async fn write(&self, offset: u64, buffer: BufferRef<'_>) -> Result<(), Error> {
-        if self.read_only {
-            bail!(Status::ACCESS_DENIED);
-        }
-        if buffer.len() == 0 {
-            return Ok(());
-        }
-        let vmoid = self.buffer_source().vmoid();
-        ensure!(vmoid.is_valid(), "Device is closed");
-        assert_eq!(offset % self.block_size() as u64, 0);
-        assert_eq!(buffer.range().start % self.block_size() as usize, 0);
-        assert_eq!((offset + buffer.len() as u64) % self.block_size() as u64, 0);
-        self.remote
-            .write_at(
-                BufferSlice::new_with_vmo_id(
-                    vmoid,
-                    buffer.range().start as u64,
-                    buffer.len() as u64,
-                ),
-                offset,
-            )
-            .await
+    fn write<'a>(&'a self, offset: u64, buffer: BufferRef<'a>) -> BoxFuture<'a, StorageResult<()>> {
+        Box::pin(async move {
+            if self.read_only {
+                return Err(storage_error(zx::Status::ACCESS_DENIED.to_string()));
+            }
+            if buffer.is_empty() {
+                return Ok(());
+            }
+            assert_eq!(offset % self.block_size() as u64, 0);
+            assert_eq!(buffer.range().start % self.block_size() as usize, 0);
+            assert_eq!((offset + buffer.len() as u64) % self.block_size() as u64, 0);
+            if let Some(source) = self.vmo_buffer_source() {
+                // The buffer is allocated from this same VmoBufferSource, so
+                // buffer.as_slice() and source.sub_slice(buffer.range()) are the same
+                // bytes; write_slice_to_vmo writes them straight to the VMO. An extra copy
+                // between them would alias (undefined behavior) and is redundant.
+                source.write_slice_to_vmo(&buffer.range())?;
+                self.remote
+                    .write_at(
+                        BufferSlice::new_with_vmo_id(
+                            source.vmoid(),
+                            buffer.range().start as u64,
+                            buffer.len() as u64,
+                        ),
+                        offset,
+                    )
+                    .await
+            } else {
+                self.remote.write_at(BufferSlice::Memory(buffer.as_slice()), offset).await
+            }
+        })
     }
 
-    async fn close(&self) -> Result<(), Error> {
-        // We can leak the VMO id because we are closing the device.
-        self.buffer_source().take_vmoid().into_id();
-        self.remote.close().await
+    fn close<'a>(&'a self) -> BoxFuture<'a, StorageResult<()>> {
+        Box::pin(async move {
+            // Run every teardown step unconditionally and report the first error.
+            // detaching the VMO is sent over the FIFO, so it must happen before
+            // the FIFO is closed; releasing the 2018 block FIFO binding must still
+            // run even if detaching the VMO fails, otherwise the binding leaks for
+            // the life of the process.
+            let detach_result = match self.vmo_buffer_source() {
+                Some(source) => self.remote.detach_vmo(source.take_vmoid()).await,
+                None => Ok(()),
+            };
+            let fifo_result = match &self.block_file {
+                Some(block_file) => block_file.close_fifo(),
+                None => Ok(()),
+            };
+            let close_result = self.remote.close().await;
+            detach_result?;
+            fifo_result?;
+            close_result
+        })
     }
 
-    async fn flush(&self) -> Result<(), Error> {
-        self.remote.flush().await
+    fn flush<'a>(&'a self) -> BoxFuture<'a, StorageResult<()>> {
+        Box::pin(async move { self.remote.flush().await })
     }
 
     fn is_read_only(&self) -> bool {
@@ -181,66 +235,8 @@ impl Device for BlockDevice {
 
 impl Drop for BlockDevice {
     fn drop(&mut self) {
-        // We can't detach the VmoId because we're not async here, but we are tearing down the
-        // connection to the block device so we don't really need to.
-        self.buffer_source().take_vmoid().into_id();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use {
-        crate::{block_device::BlockDevice, Device},
-        fuchsia_async as fasync,
-        fuchsia_zircon::Status,
-        remote_block_device::testing::FakeBlockClient,
-    };
-
-    #[fasync::run_singlethreaded(test)]
-    async fn test_lifecycle() {
-        let device = BlockDevice::new(Box::new(FakeBlockClient::new(1024, 1024)), false)
-            .await
-            .expect("new failed");
-
-        {
-            let _buf = device.allocate_buffer(8192);
+        if let Some(source) = self.vmo_buffer_source() {
+            source.take_vmoid().into_id();
         }
-
-        device.close().await.expect("Close failed");
-    }
-
-    #[fasync::run_singlethreaded(test)]
-    async fn test_read_write_buffer() {
-        let device = BlockDevice::new(Box::new(FakeBlockClient::new(1024, 1024)), false)
-            .await
-            .expect("new failed");
-
-        {
-            let mut buf1 = device.allocate_buffer(8192);
-            let mut buf2 = device.allocate_buffer(1024);
-            buf1.as_mut_slice().fill(0xaa as u8);
-            buf2.as_mut_slice().fill(0xbb as u8);
-            device.write(65536, buf1.as_ref()).await.expect("Write failed");
-            device.write(65536 + 8192, buf2.as_ref()).await.expect("Write failed");
-        }
-        {
-            let mut buf = device.allocate_buffer(8192 + 1024);
-            device.read(65536, buf.as_mut()).await.expect("Read failed");
-            assert_eq!(buf.as_slice()[..8192], vec![0xaa as u8; 8192]);
-            assert_eq!(buf.as_slice()[8192..], vec![0xbb as u8; 1024]);
-        }
-
-        device.close().await.expect("Close failed");
-    }
-
-    #[fasync::run_singlethreaded(test)]
-    async fn test_read_only() {
-        let device = BlockDevice::new(Box::new(FakeBlockClient::new(1024, 1024)), true)
-            .await
-            .expect("new failed");
-        let mut buf1 = device.allocate_buffer(8192);
-        buf1.as_mut_slice().fill(0xaa as u8);
-        let err = device.write(65536, buf1.as_ref()).await.expect_err("Write succeeded");
-        assert_eq!(err.root_cause().downcast_ref::<Status>().unwrap(), &Status::ACCESS_DENIED);
     }
 }

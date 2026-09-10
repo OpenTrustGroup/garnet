@@ -1,0 +1,8 @@
+{
+    "packages": {
+        "debug_test_package": "//garnet/lib/rust/crates/debug:debug_test_package"
+    },
+    "labels": [
+        "//garnet/lib/rust/crates/debug:debug_validation"
+    ]
+}

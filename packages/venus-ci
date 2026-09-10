@@ -10,6 +10,7 @@
         "garnet/packages/otg/tests/guest_virtualization",
         "garnet/packages/otg/tests/vmm",
         "garnet/packages/otg/config/modern_rust_crates",
-        "garnet/packages/otg/config/zenoh_crates"
+        "garnet/packages/otg/config/zenoh_crates",
+        "garnet/packages/otg/config/fxfs"
     ]
 }

@@ -1,0 +1,36 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+
+import("//build/rust/rustc_library.gni")
+
+remote_block_device_deps = [
+  "//garnet/lib/rust/crates/fuchsia_async:fuchsia_async",
+  "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon",
+  "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon_status",
+  "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon_sys",
+  "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon_types",
+  "//third_party/rust_crates:anyhow",
+  "//third_party/rust_crates:futures",
+]
+
+rustc_library("remote_block_device") {
+  edition = "2018"
+  with_unit_tests = true
+  configs = [ "//build/config/rust/lints:allow_unused_imports" ]
+  sources = [
+    "src/cache.rs",
+    "src/lib.rs",
+    "src/testing.rs",
+  ]
+  deps = remote_block_device_deps
+  test_deps = [
+    "//third_party/rust_crates:futures",
+  ]
+}
+
+group("remote_block_device_validation") {
+  testonly = true
+  deps = [
+    ":remote_block_device",
+    ":remote_block_device_test_package",
+  ]
+}

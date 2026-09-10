@@ -10,6 +10,7 @@ use {
             self,
             directory::{self, ObjectDescriptor, ReplacedChild},
             transaction::{LockKey, Options, Transaction},
+            filesystem::SyncOptions,
             ObjectStore, Timestamp,
         },
         server::{
@@ -439,8 +440,12 @@ impl MutableDirectory for FxDirectory {
     }
 
     async fn sync(&self) -> Result<(), Status> {
-        // TODO(csuter): Support sync on root of fxfs volume.
-        Ok(())
+        // Match the 2018 fdio fsync durability contract by flushing the device.
+        self.store()
+            .filesystem()
+            .sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .map_err(map_to_status)
     }
 }
 
@@ -650,17 +655,16 @@ mod tests {
     use {
         crate::server::testing::{
             close_dir_checked, close_file_checked, open_dir, open_dir_checked, open_file,
-            open_file_checked, TestFixture,
+            open_file_checked, parse_dir_entries, read_file_bytes, write_file_bytes, DirEntry,
+            DirentKind, TestFixture,
         },
         fidl_fuchsia_io::{
             DirectoryProxy, SeekOrigin, MAX_BUF, MODE_TYPE_DIRECTORY, MODE_TYPE_FILE,
             OPEN_FLAG_CREATE, OPEN_FLAG_CREATE_IF_ABSENT, OPEN_RIGHT_READABLE, OPEN_RIGHT_WRITABLE,
         },
         fidl_fuchsia_io2::UnlinkOptions,
-        files_async::{DirEntry, DirentKind},
         fuchsia_async as fasync,
         fuchsia_zircon::Status,
-        io_util::{read_file_bytes, write_file_bytes},
         rand::Rng,
         std::{sync::Arc, time::Duration},
         storage_device::{fake_device::FakeDevice, DeviceHolder},
@@ -787,7 +791,7 @@ mod tests {
 
     #[fasync::run_singlethreaded(test)]
     async fn test_unlink_file_with_no_refs_immediately_freed() {
-        let fixture = TestFixture::new().await;
+        let fixture = TestFixture::open(DeviceHolder::new(FakeDevice::new(8192, 512)), true).await;
         let root = fixture.root();
 
         let file = open_file_checked(
@@ -1037,7 +1041,7 @@ mod tests {
 
             let parent = open_parent().await;
             let deleter = fasync::Task::spawn(async move {
-                let wait_time = rand::thread_rng().gen_range(0, 5);
+                let wait_time = rand::thread_rng().gen_range(0..5);
                 fasync::Timer::new(Duration::from_millis(wait_time)).await;
                 match parent
                     .unlink(CHILD, UnlinkOptions::EMPTY)
@@ -1145,7 +1149,7 @@ mod tests {
             let (status, buf) = dir.read_dirents(MAX_BUF).await.expect("FIDL call failed");
             Status::ok(status).expect("read_dirents failed");
             let mut entries = vec![];
-            for res in files_async::parse_dir_entries(&buf) {
+            for res in parse_dir_entries(&buf) {
                 entries.push(res.expect("Failed to parse entry"));
             }
             entries
@@ -1201,7 +1205,7 @@ mod tests {
 
         let parse_entries = |buf| {
             let mut entries = vec![];
-            for res in files_async::parse_dir_entries(buf) {
+            for res in parse_dir_entries(buf) {
                 entries.push(res.expect("Failed to parse entry"));
             }
             entries

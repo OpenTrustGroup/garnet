@@ -9,18 +9,27 @@ use {
     },
     anyhow::{anyhow, Error},
     async_utils::event::Event,
+    fuchsia_async as fasync,
     fuchsia_zircon::{
         self as zx, sys::zx_page_request_command_t::ZX_PAGER_VMO_READ, AsHandleRef, PacketContents,
     },
     std::{collections::hash_map::Entry, collections::HashMap},
     std::{
+        future::Future,
         ops::Range,
         sync::{Arc, Mutex, Weak},
     },
+    vfs::execution_scope::ExecutionScope,
 };
 
 pub struct Pager {
     thread: Arc<PagerThread>,
+
+    /// Tracks the page-in tasks spawned by `spawn` below.  Those tasks hold a strong reference to
+    /// the file, and therefore to the volume, so `terminate` has to wait for them.
+    scope: ExecutionScope,
+
+    executor: fasync::EHandle,
 }
 
 struct PagerThread {
@@ -77,7 +86,21 @@ impl Pager {
             thread_clone.run();
             thread_clone.inner.lock().unwrap().terminate_event.signal();
         });
-        Ok(Pager { thread })
+        Ok(Pager { thread, scope: ExecutionScope::new(), executor: fasync::EHandle::local() })
+    }
+
+    /// Spawns a task that services a page request.  The task holds an active guard on the pager's
+    /// scope so that `terminate` waits for it: the task keeps the file, and through it the volume,
+    /// alive, and dropping the volume while the task is still in flight would leave a dangling
+    /// reference.  No task is spawned once the pager is terminating.
+    pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        if let Some(guard) = self.scope.try_active_guard() {
+            fasync::Task::spawn_on(&self.executor, async move {
+                let _guard = guard;
+                task.await;
+            })
+            .detach();
+        }
     }
 
     /// Creates a new VMO to be used with the pager. Page requests will not be serviced until
@@ -132,6 +155,11 @@ impl Pager {
 
     /// Terminate the pager thread.  This will block until it has finished.
     pub async fn terminate(&self) {
+        // Let the in-flight page-in tasks run to completion first.  They supply pages through the
+        // pager thread, so they have to finish before it is torn down, and they hold a reference to
+        // the volume that the caller is about to drop.
+        self.scope.shutdown();
+        self.scope.wait().await;
         {
             // Drop any remaining files outside of the lock context, since FxFile::drop will call
             // unregister_file which attempts to claim the lock again.

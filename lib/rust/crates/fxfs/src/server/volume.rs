@@ -197,7 +197,14 @@ impl HandleOwner for FxVolume {
     type Buffer = VmoDataBuffer;
 
     fn create_data_buffer(&self, object_id: u64, initial_size: u64) -> Self::Buffer {
-        self.pager.create_vmo(object_id, initial_size).unwrap().try_into().unwrap()
+        // Back the file with a resizable pager VMO sized to the file. The 2018
+        // kernel now supports resizing pager-backed VMOs (see
+        // VmObjectPaged::Resize), so the VMO grows and shrinks with the file
+        // rather than reserving a fixed capacity; content size still tracks the
+        // byte-precise logical EOF.
+        let vmo = self.pager.create_vmo(object_id, initial_size).unwrap();
+        vmo.set_content_size(&initial_size).unwrap();
+        vmo.try_into().unwrap()
     }
 }
 
@@ -395,7 +402,7 @@ mod tests {
                 file::FxFile,
                 testing::{
                     close_dir_checked, close_file_checked, open_dir, open_dir_checked, open_file,
-                    open_file_checked, TestFixture,
+                    open_file_checked, read_file_bytes, write_file_bytes, TestFixture,
                 },
                 volume::FxVolumeAndRoot,
             },
@@ -406,7 +413,6 @@ mod tests {
         },
         fuchsia_async as fasync,
         fuchsia_zircon::Status,
-        io_util::{read_file_bytes, write_file_bytes},
         std::sync::Arc,
         storage_device::{fake_device::FakeDevice, DeviceHolder},
         vfs::file::File,

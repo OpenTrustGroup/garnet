@@ -72,7 +72,11 @@ impl FxfsServer {
         // VFS initialization.
         let registry = token_registry::Simple::new();
         let scope = ExecutionScope::build().token_registry(registry).new();
-        let (proxy, server) = fidl::endpoints::create_proxy::<DirectoryMarker>()?;
+        // Uses the 2018 FIDL shim endpoint constructor.
+        let (client, server) = fidl::endpoints::create_endpoints::<DirectoryMarker>()?;
+        let proxy = fio::DirectoryProxy::new(fidl::AsyncChannel::from_channel(
+            client.into_channel(),
+        )?);
 
         self.volume.volume().start_flush_task(volume::DEFAULT_FLUSH_PERIOD);
 
@@ -89,6 +93,7 @@ impl FxfsServer {
         fs.add_remote("root", proxy);
         fs.dir("svc").add_fidl_service(Services::Admin).add_fidl_service(Services::Query);
         fs.serve_connection(outgoing_chan)?;
+        let unmount_completer = fs.unmount_completer();
 
         // Handle all ServiceFs connections. VFS connections will be spawned as separate tasks.
         const MAX_CONCURRENT: usize = 10_000;
@@ -97,13 +102,23 @@ impl FxfsServer {
         })
         .await;
 
-        // At this point all direct connections to ServiceFs will have been closed (and cannot be
-        // resurrected), but before we finish, we must wait for all VFS connections to be closed.
+        // Treat legacy mount-channel closure as a filesystem unmount.
+        // Legacy unmount closes the mount root before every client has dropped its file and
+        // directory handles, so stop VFS tasks before closing Fxfs.
+        scope.shutdown();
         scope.wait().await;
 
         if !self.closed.load(atomic::Ordering::Relaxed) {
             self.volume.volume().terminate().await;
-            self.fs.close().await.unwrap_or_else(|e| log::error!("Failed to shutdown fxfs: {}", e));
+            match self.fs.close().await {
+                Ok(()) => unmount_completer.complete(zx::Status::OK),
+                Err(error) => {
+                    log::error!("Failed to shutdown fxfs: {}", error);
+                    unmount_completer.complete(zx::Status::IO);
+                }
+            }
+        } else {
+            unmount_completer.complete(zx::Status::OK);
         }
 
         Ok(())
@@ -203,7 +218,12 @@ mod tests {
                 AdminMarker,
             >(&client_proxy)
             .expect("Connect to Admin service failed");
-            admin_proxy.shutdown().await.expect("Shutdown failed");
+            // Tolerate 2018 ServiceFs closing Admin before shutdown reply.
+            match admin_proxy.shutdown().await {
+                Ok(()) => {}
+                Err(error) if error.is_closed() => {}
+                Err(error) => panic!("Shutdown failed: {}", error),
+            }
         })
         .detach();
 

@@ -24,7 +24,7 @@ use {
     fidl_fuchsia_io::{self as fio, NodeAttributes, NodeMarker},
     fidl_fuchsia_mem::Buffer,
     fuchsia_async as fasync,
-    fuchsia_zircon::{self as zx, Status},
+    fuchsia_zircon::{self as zx, HandleBased, Status},
     futures::join,
     once_cell::sync::Lazy,
     std::sync::{
@@ -217,7 +217,7 @@ impl FxFile {
         }
         range.start = round_down(range.start, self.handle.block_size());
         let this = self.clone();
-        fasync::Task::spawn_on(self.handle.owner().executor(), async move {
+        self.handle.owner().pager().spawn(async move {
             async_enter!("page_in");
             static TRANSFER_BUFFERS: Lazy<TransferBuffers> = Lazy::new(|| TransferBuffers::new());
             let (buffer, transfer_buffer) = join!(
@@ -250,8 +250,7 @@ impl FxFile {
                 );
                 range.start += source.len() as u64;
             }
-        })
-        .detach();
+        });
     }
 
     // Called by the pager to indicate there are no more VMO references.
@@ -377,9 +376,52 @@ impl File for FxFile {
         Ok(())
     }
 
-    async fn get_buffer(&self, _flags: u32) -> Result<Buffer, Status> {
-        log::error!("get_buffer not implemented");
-        Err(Status::NOT_SUPPORTED)
+    async fn get_buffer(&self, flags: u32) -> Result<Buffer, Status> {
+        // Enables the imported pager-backed VMO path for local io1 GetBuffer.
+        if flags & fio::VMO_FLAG_PRIVATE != 0 && flags & fio::VMO_FLAG_EXACT != 0 {
+            return Err(Status::INVALID_ARGS);
+        }
+        if flags & fio::VMO_FLAG_WRITE != 0 && flags & fio::VMO_FLAG_PRIVATE == 0 {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        // The data buffer is a pager-backed, non-executable VMO, and 2018 has no VMEX
+        // plumbing to make a child executable. Reject EXEC up front rather than adding
+        // Rights::EXECUTE and letting replace_handle below fail with an opaque rights
+        // error (the mmap bridge already strips implicit EXEC, so nothing depends on it).
+        if flags & fio::VMO_FLAG_EXEC != 0 {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        // An EXACT (shared) request without PRIVATE is served with the same copy-on-write
+        // child below rather than the underlying pager VMO. That is equivalent for the
+        // supported read-only shared mappings (the child faults through to the pager);
+        // writable shared mappings were already rejected above.
+
+        let mut rights = zx::Rights::BASIC | zx::Rights::MAP | zx::Rights::GET_PROPERTY;
+        if flags & fio::VMO_FLAG_READ != 0 {
+            rights |= zx::Rights::READ;
+        }
+        if flags & fio::VMO_FLAG_WRITE != 0 {
+            rights |= zx::Rights::WRITE | zx::Rights::SET_PROPERTY;
+        }
+
+        let size = self.handle.get_size();
+        let vmo = self.handle.data_buffer().vmo();
+        // Size the returned child to the file's content size (page-rounded), not
+        // the backing VMO's size. The pager VMO is page-granular and can be
+        // larger than the byte-precise content size, and the mmap client maps
+        // this whole child, so bounding it to the content size keeps the mapping
+        // matched to the file.
+        let child_size = round_up(size, zx::system_get_page_size()).unwrap_or(size);
+        let vmo = vmo.create_child(
+            zx::VmoChildOptions::SNAPSHOT_AT_LEAST_ON_WRITE,
+            0,
+            child_size,
+        )?;
+        if self.handle.owner().pager().start_servicing(self.object_id()).map_err(map_to_status)? {
+            self.open_count_add_one();
+        }
+        let vmo = vmo.replace_handle(rights)?;
+        Ok(Buffer { vmo, size })
     }
 
     async fn get_size(&self) -> Result<u64, Status> {
@@ -442,7 +484,10 @@ mod tests {
         crate::{
             object_handle::INVALID_OBJECT_ID,
             object_store::filesystem::Filesystem,
-            server::testing::{close_file_checked, open_file_checked, TestFixture},
+            server::testing::{
+                close_file_checked, open_file_checked, read_file_bytes, write_file_bytes,
+                TestFixture,
+            },
         },
         fidl_fuchsia_io::{
             self as fio, SeekOrigin, MODE_TYPE_FILE, OPEN_FLAG_APPEND, OPEN_FLAG_CREATE,
@@ -452,7 +497,6 @@ mod tests {
         fuchsia_async as fasync,
         fuchsia_zircon::Status,
         futures::join,
-        io_util::{read_file_bytes, write_file_bytes},
         std::sync::{
             atomic::{self, AtomicBool},
             Arc,

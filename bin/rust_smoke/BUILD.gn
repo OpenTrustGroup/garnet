@@ -16,6 +16,37 @@ fuchsia_component_runtime_deps = [
   "//third_party/rust_crates:futures",
 ]
 
+vfs_runtime_deps = [
+  "//garnet/lib/modern_fidl:fidl_test_placeholders",
+  "//garnet/lib/modern_fidl:fidl_fuchsia_io",
+  "//garnet/lib/modern_fidl:fidl_fuchsia_io2",
+  "//garnet/lib/modern_fidl:fidl_fuchsia_io_admin",
+  "//garnet/lib/modern_fidl:fidl_fuchsia_mem",
+  "//garnet/lib/rust/crates/fuchsia_async",
+  "//garnet/lib/rust/crates/shim/fuchsia_runtime",
+  "//garnet/lib/rust/crates/shim/fuchsia_trace",
+  "//garnet/lib/rust/crates/shim/itertools",
+  "//garnet/lib/rust/crates/shim/parking_lot",
+  "//garnet/lib/rust/crates/shim/void",
+  "//garnet/lib/rust/crates/fidl",
+  "//garnet/lib/rust/crates/shim/fuchsia_component",
+  "//garnet/lib/rust/crates/vfs:vfs_lib",
+  "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon",
+  "//third_party/rust_crates:anyhow",
+  "//third_party/rust_crates:async-trait",
+  "//third_party/rust_crates:byteorder",
+  "//third_party/rust_crates:either-v1_5_0",
+  "//third_party/rust_crates:futures",
+  "//third_party/rust_crates:libc",
+  "//third_party/rust_crates:pin-project",
+  "//third_party/rust_crates:pin-project-internal",
+  "//third_party/rust_crates:pin-utils",
+  "//third_party/rust_crates:slab",
+  "//third_party/rust_crates:static_assertions",
+  "//third_party/rust_crates:thiserror",
+  "//third_party/rust_crates:thiserror-impl",
+]
+
 rustc_binary("fuchsia_component_servicefs_runtime_surface_tests") {
   testonly = true
   output_dir = target_out_dir
@@ -55,5 +86,47 @@ group("legacy_zxrio_bridge_validation") {
   testonly = true
   deps = [
     ":fuchsia_component_servicefs_runtime_surface_package",
+  ]
+}
+
+rustc_binary("vfs_runtime_surface_tests") {
+  testonly = true
+  output_dir = target_out_dir
+  sources = [
+    "vfs/vfs_runtime_surface_tests.rs",
+  ]
+  source_root = "vfs/vfs_runtime_surface_tests.rs"
+  edition = "2018"
+  deps = vfs_runtime_deps
+  rustflags = [
+    "--test",
+    "-Zpanic_abort_tests",
+  ]
+}
+
+package("modern_vfs_tests") {
+  testonly = true
+
+  # This tree's package() still spells the flag system_image; upstream renamed
+  # it to deprecated_system_image.
+  system_image = true
+  deps = [
+    ":vfs_runtime_surface_tests",
+  ]
+  tests = [
+    {
+      name = rebase_path(get_label_info(":vfs_runtime_surface_tests",
+                                        "target_out_dir") +
+                             "/vfs_runtime_surface_tests",
+                         root_build_dir)
+      dest = "rust/vfs_runtime_surface_tests"
+    },
+  ]
+}
+
+group("vfs_request_dispatch_validation") {
+  testonly = true
+  deps = [
+    ":modern_vfs_tests",
   ]
 }

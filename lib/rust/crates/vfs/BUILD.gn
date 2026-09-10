@@ -1,0 +1,190 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+
+import("//build/rust/rustc_library.gni")
+
+vfs_upstream_import_files = [
+  "BUILD.gn",
+  "macros/BUILD.gn",
+  "macros/src/lib.rs",
+  "macros/src/tests.rs",
+  "src/common.rs",
+  "src/directory.rs",
+  "src/directory/common.rs",
+  "src/directory/connection.rs",
+  "src/directory/connection/io1.rs",
+  "src/directory/connection/util.rs",
+  "src/directory/dirents_sink.rs",
+  "src/directory/entry.rs",
+  "src/directory/entry_container.rs",
+  "src/directory/helper.rs",
+  "src/directory/immutable.rs",
+  "src/directory/immutable/connection.rs",
+  "src/directory/immutable/connection/io1.rs",
+  "src/directory/immutable/lazy.rs",
+  "src/directory/immutable/lazy/tests.rs",
+  "src/directory/immutable/lazy/watchers_task.rs",
+  "src/directory/immutable/simple.rs",
+  "src/directory/immutable/simple/tests.rs",
+  "src/directory/mutable.rs",
+  "src/directory/mutable/connection.rs",
+  "src/directory/mutable/connection/io1.rs",
+  "src/directory/mutable/entry_constructor.rs",
+  "src/directory/mutable/simple.rs",
+  "src/directory/mutable/simple/tests.rs",
+  "src/directory/read_dirents.rs",
+  "src/directory/simple.rs",
+  "src/directory/test_utils.rs",
+  "src/directory/traversal_position.rs",
+  "src/directory/watchers.rs",
+  "src/directory/watchers/event_producers.rs",
+  "src/directory/watchers/watcher.rs",
+  "src/execution_scope.rs",
+  "src/file.rs",
+  "src/file/common.rs",
+  "src/file/connection.rs",
+  "src/file/connection/io1.rs",
+  "src/file/connection/util.rs",
+  "src/file/test_utils.rs",
+  "src/file/vmo.rs",
+  "src/file/vmo/asynchronous.rs",
+  "src/file/vmo/asynchronous/test_utils.rs",
+  "src/file/vmo/asynchronous/tests.rs",
+  "src/file/vmo/connection.rs",
+  "src/file/vmo/connection/io1.rs",
+  "src/filesystem.rs",
+  "src/filesystem/simple.rs",
+  "src/lib.rs",
+  "src/path.rs",
+  "src/pseudo_directory.rs",
+  "src/registry.rs",
+  "src/registry/inode_registry.rs",
+  "src/registry/token_registry.rs",
+  "src/remote.rs",
+  "src/remote/tests.rs",
+  "src/service.rs",
+  "src/service/common.rs",
+  "src/service/connection.rs",
+  "src/service/connection/io1.rs",
+  "src/service/tests.rs",
+  "src/service/tests/direct_connection.rs",
+  "src/service/tests/node_reference.rs",
+  "src/test_utils.rs",
+  "src/test_utils/assertions.rs",
+  "src/test_utils/node.rs",
+  "src/test_utils/run.rs",
+  "src/tree_builder.rs",
+]
+
+vfs_sources = []
+foreach(source, vfs_upstream_import_files) {
+  if (source != "BUILD.gn" && source != "macros/BUILD.gn" &&
+      source != "macros/src/lib.rs" && source != "macros/src/tests.rs") {
+    vfs_sources += [ source ]
+  }
+}
+
+vfs_deps = [
+  "//garnet/lib/modern_fidl:fidl_fuchsia_io",
+  "//garnet/lib/modern_fidl:fidl_fuchsia_io2",
+  "//garnet/lib/modern_fidl:fidl_fuchsia_io_admin",
+  "//garnet/lib/modern_fidl:fidl_fuchsia_mem",
+  "//garnet/lib/rust/crates/fuchsia_async",
+  "//garnet/lib/rust/crates/shim/fuchsia_runtime",
+  "//garnet/lib/rust/crates/shim/fuchsia_trace",
+  "//garnet/lib/rust/crates/shim/itertools",
+  "//garnet/lib/rust/crates/shim/parking_lot",
+  "//garnet/lib/rust/crates/shim/void",
+  "//garnet/lib/rust/crates/fidl",
+  "//garnet/lib/rust/crates/vfs:vfs_macros($host_toolchain)",
+  "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon",
+  "//third_party/rust_crates:anyhow",
+  "//third_party/rust_crates:async-trait",
+  "//third_party/rust_crates:byteorder",
+  "//third_party/rust_crates:either-v1_5_0",
+  "//third_party/rust_crates:futures",
+  "//third_party/rust_crates:libc",
+  "//third_party/rust_crates:pin-project",
+  "//third_party/rust_crates:pin-utils",
+  "//third_party/rust_crates:slab",
+  "//third_party/rust_crates:static_assertions",
+  "//third_party/rust_crates:thiserror",
+]
+
+vfs_test_deps = [
+  "//garnet/lib/modern_fidl:fidl_test_placeholders",
+  "//third_party/rust_crates:lazy_static",
+  "//third_party/rust_crates:matches",
+]
+
+group("vfs") {
+  testonly = true
+  deps = [
+    ":vfs_lib",
+  ]
+}
+
+# OT-69: GN-native proc-macro (gn 1943), built in the host toolchain.
+rust_proc_macro("vfs_macros") {
+  crate_name = "vfs_macros"
+  crate_root = "macros/src/lib.rs"
+  sources = [
+    "macros/src/lib.rs",
+  ]
+  configs += [ "//build/config/rust:edition_2018" ]
+  deps = [
+    "//third_party/rust_crates:proc-macro-hack",
+    "//third_party/rust_crates:proc_macro2",
+    "//third_party/rust_crates:quote",
+    "//third_party/rust_crates:syn",
+  ]
+}
+
+rustc_library("vfs_lib") {
+  name = "vfs"
+  configs = [
+    "//build/config/rust/lints:allow_noop_method_call",
+    "//build/config/rust/lints:allow_unused_imports",
+  ]
+  edition = "2018"
+
+  with_unit_tests = true
+  sources = vfs_sources
+  deps = vfs_deps
+  test_deps = vfs_test_deps
+}
+
+group("vfs_runtime_surface_tests") {
+  testonly = true
+  deps = [
+    "//garnet/bin/rust_smoke:vfs_runtime_surface_tests",
+  ]
+}
+
+group("modern_vfs_tests") {
+  testonly = true
+  deps = [
+    "//garnet/bin/rust_smoke:modern_vfs_tests",
+  ]
+}
+
+group("vfs_request_dispatch_validation") {
+  testonly = true
+  deps = [
+    "//garnet/bin/rust_smoke:vfs_request_dispatch_validation",
+  ]
+}
+
+group("vfs_upstream_runtime_validation") {
+  testonly = true
+  deps = [
+    ":vfs_upstream_compile_validation",
+    ":vfs_request_dispatch_validation",
+  ]
+}
+
+group("vfs_upstream_compile_validation") {
+  testonly = true
+  deps = [
+    ":vfs_lib",
+  ]
+}

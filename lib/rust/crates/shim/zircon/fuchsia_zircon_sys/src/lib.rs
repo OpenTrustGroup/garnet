@@ -263,19 +263,21 @@ extern "C" {
         out0: *mut zx_handle_t,
         out1: *mut zx_handle_t,
     ) -> zx_status_t;
-    pub fn zx_fifo_read(
+    // This kernel's fifo transfer takes a byte length and reports the number of
+    // elements moved; there is no (handle, elem_size, data, count) spelling of
+    // it.  The _old names are that same call without the deprecation attribute,
+    // and are what every in-tree caller uses, block-client/client.c among them.
+    pub fn zx_fifo_read_old(
         handle: zx_handle_t,
-        elem_size: usize,
         entries: *mut u8,
-        count: usize,
-        actual: *mut usize,
+        len: usize,
+        actual: *mut u32,
     ) -> zx_status_t;
-    pub fn zx_fifo_write(
+    pub fn zx_fifo_write_old(
         handle: zx_handle_t,
-        elem_size: usize,
         entries: *const u8,
-        count: usize,
-        actual: *mut usize,
+        len: usize,
+        actual: *mut u32,
     ) -> zx_status_t;
     pub fn zx_handle_close(handle: zx_handle_t) -> zx_status_t;
     pub fn zx_handle_duplicate(

@@ -7,6 +7,7 @@
     "labels": [
         "//garnet/lib/rust/crates/debug:debug_validation",
         "//garnet/lib/rust/crates/interval_tree:interval_tree_validation",
-        "//garnet/lib/rust/crates/storage/block_client:remote_block_device_validation"
+        "//garnet/lib/rust/crates/storage/block_client:remote_block_device_validation",
+        "//garnet/lib/rust/crates/storage/storage_device:storage_device_validation"
     ]
 }

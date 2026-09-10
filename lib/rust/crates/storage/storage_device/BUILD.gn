@@ -1,0 +1,33 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+
+import("//build/rust/rustc_library.gni")
+
+storage_device_deps = [
+  "//garnet/lib/rust/crates/storage/block_client:remote_block_device",
+  "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon",
+  "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon_status",
+  "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon_sys",
+  "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon_types",
+  "//third_party/rust_crates:anyhow",
+]
+
+rustc_library("storage_device") {
+  edition = "2018"
+  sources = [
+    "src/block_fd.rs",
+    "src/block_device.rs",
+    "src/buffer.rs",
+    "src/buffer_allocator.rs",
+    "src/fake_device.rs",
+    "src/lib.rs",
+    "src/ramdisk.rs",
+  ]
+  deps = storage_device_deps
+}
+
+group("storage_device_validation") {
+  testonly = true
+  deps = [
+    ":storage_device",
+  ]
+}

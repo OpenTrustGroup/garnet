@@ -395,7 +395,7 @@ impl<B: DataBuffer> WritebackCache<B> {
         // don't think that is problematic since there are no intervals (since we're expanding).
         // If that turns out to be problematic, we'll have to atomically update both the buffer and
         // the interval tree at once.
-        self.data.resize(size).await;
+        self.data.resize(size).await?;
 
         // We must update min_size *after* we've resized the buffer since if we do it beforehand, we
         // might end up servicing page requests that are expected to succeed for the old size, but

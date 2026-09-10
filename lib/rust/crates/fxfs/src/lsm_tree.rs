@@ -356,6 +356,8 @@ mod tests {
 
     #[fasync::run_singlethreaded(test)]
     async fn test_compact() {
+        let object = Arc::new(FakeObject::new());
+        let handle = FakeObjectHandle::new(object.clone());
         let tree = LSMTree::new(emit_left_merge_fn);
         let items = [
             Item::new(TestKey(1..1), 1),
@@ -369,8 +371,6 @@ mod tests {
         tree.insert(items[2].clone()).await;
         tree.insert(items[3].clone()).await;
         tree.seal().await;
-        let object = Arc::new(FakeObject::new());
-        let handle = FakeObjectHandle::new(object.clone());
         tree.compact(&handle).await.expect("compact failed");
         tree.set_layers(
             layers_from_handles(Box::new([handle])).await.expect("layers_from_handles failed"),

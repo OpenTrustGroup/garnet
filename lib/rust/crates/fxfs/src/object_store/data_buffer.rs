@@ -165,7 +165,7 @@ pub trait DataBuffer: Send + Sync {
     ) -> Result<(), Error>;
 
     fn size(&self) -> u64;
-    async fn resize(&self, size: u64);
+    async fn resize(&self, size: u64) -> Result<(), Error>;
     /// Zeroes |range|.
     fn zero(&self, range: Range<u64>);
 
@@ -568,8 +568,9 @@ impl DataBuffer for MemDataBuffer {
     fn size(&self) -> u64 {
         self.0.lock().unwrap().size
     }
-    async fn resize(&self, size: u64) {
+    async fn resize(&self, size: u64) -> Result<(), Error> {
         self.0.lock().unwrap().resize(size);
+        Ok(())
     }
     fn zero(&self, range: Range<u64>) {
         let mut inner = self.0.lock().unwrap();
@@ -708,11 +709,11 @@ impl DataBuffer for MemDataBuffer {
 
         try_join!(
             async {
-                reads.try_collect().await?;
+                reads.try_collect::<()>().await?;
                 Result::<(), Error>::Ok(())
             },
             async {
-                pending_reads.try_collect().await?;
+                pending_reads.try_collect::<()>().await?;
                 Result::<(), Error>::Ok(())
             }
         )?;
@@ -995,7 +996,8 @@ mod tests {
         let device = Arc::new(FakeDevice::new(100, 8192));
         let source = FakeSource::new(device.clone());
         let mut buf = [0; PAGE_SIZE as usize];
-        let mut buf2 = [0; READ_SIZE as usize * 2];
+        // Use heap storage for the 2018 target libtest stack.
+        let mut buf2 = vec![0; READ_SIZE as usize * 2];
         let mut read_fut = data_buf.read(0, buf.as_mut(), &source);
         let mut read_fut2 = data_buf.read(0, buf2.as_mut(), &source);
         poll_fn(|ctx| {
@@ -1072,7 +1074,8 @@ mod tests {
 
         // Issue an unaligned read that is big enough to trigger another read (so this needs
         // to exceed the read-ahead).
-        let mut buf = [0; READ_SIZE as usize];
+        // Use heap storage for the 2018 target libtest stack.
+        let mut buf = vec![0; READ_SIZE as usize];
         assert_eq!(
             data_buf.read(10, &mut buf, &source).await.expect("read failed"),
             READ_SIZE as usize
@@ -1116,8 +1119,8 @@ mod tests {
         .await;
 
         // Truncate the buffer.
-        data_buf.resize(20).await;
-        data_buf.resize(PAGE_SIZE + 10).await;
+        data_buf.resize(20).await.expect("resize failed");
+        data_buf.resize(PAGE_SIZE + 10).await.expect("resize failed");
 
         // Let the reads continue.
         source.go.signal();

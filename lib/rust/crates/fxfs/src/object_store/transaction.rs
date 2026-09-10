@@ -16,14 +16,17 @@ use {
     anyhow::Error,
     async_trait::async_trait,
     either::{Either, Left, Right},
-    futures::future::poll_fn,
+    futures::{future::poll_fn, pin_mut},
     serde::{Deserialize, Serialize},
     std::{
+        cell::UnsafeCell,
         cmp::Ordering,
         collections::{
             hash_map::{Entry, HashMap},
             BTreeSet,
         },
+        fmt,
+        marker::PhantomPinned,
         ops::{Deref, DerefMut},
         sync::{Arc, Mutex},
         task::{Poll, Waker},
@@ -593,62 +596,58 @@ pub struct LockManager {
 }
 
 struct Locks {
-    sequence: u64,
     keys: HashMap<LockKey, LockEntry>,
 }
 
 impl Locks {
-    fn drop_read_locks(&mut self, lock_keys: Vec<LockKey>) {
-        for lock in lock_keys {
-            match self.keys.entry(lock) {
-                Entry::Vacant(_) => unreachable!(),
-                Entry::Occupied(mut occupied) => {
-                    let entry = occupied.get_mut();
+    fn drop_lock(&mut self, key: LockKey, state: LockState) {
+        if let Entry::Occupied(mut occupied) = self.keys.entry(key) {
+            let entry = occupied.get_mut();
+            let wake = match state {
+                LockState::ReadLock => {
                     entry.read_count -= 1;
-                    if entry.read_count == 0 {
-                        match entry.state {
-                            LockState::ReadLock => {
-                                occupied.remove_entry();
-                            }
-                            LockState::Locked => {}
-                            LockState::WantWrite(ref waker) => waker.wake_by_ref(),
-                            LockState::WriteLock => unreachable!(),
-                        }
-                    }
+                    entry.read_count == 0
+                }
+                // drop_write_locks currently depends on us treating Locked and WriteLock the same.
+                LockState::Locked | LockState::WriteLock => {
+                    entry.state = LockState::ReadLock;
+                    true
+                }
+            };
+            if wake {
+                // SAFETY: The lock in `LockManager::locks` is held.
+                unsafe {
+                    entry.wake();
+                }
+                if entry.can_remove() {
+                    occupied.remove_entry();
                 }
             }
+        } else {
+            unreachable!();
+        }
+    }
+
+    fn drop_read_locks(&mut self, lock_keys: Vec<LockKey>) {
+        for lock in lock_keys {
+            self.drop_lock(lock, LockState::ReadLock);
         }
     }
 
     fn drop_write_locks(&mut self, lock_keys: Vec<LockKey>) {
         for lock in lock_keys {
-            match self.keys.entry(lock) {
-                Entry::Vacant(_) => unreachable!(),
-                Entry::Occupied(mut occupied) => {
-                    let entry = occupied.get_mut();
-                    let wakers = std::mem::take(&mut entry.wakers);
-                    match entry.state {
-                        LockState::WriteLock => {
-                            occupied.remove_entry();
-                        }
-                        LockState::Locked | LockState::WantWrite(_) => {
-                            // There might be active readers referencing the same lock key, so we
-                            // shouldn't remove it from the lock-set yet.  The last reader will
-                            // remove the entry (See Guard::drop).
-                            if entry.read_count == 0 {
-                                occupied.remove_entry();
-                            } else {
-                                entry.state = LockState::ReadLock;
-                                self.sequence += 1;
-                                entry.sequence = self.sequence;
-                            }
-                        }
-                        LockState::ReadLock => unreachable!(),
-                    }
-                    for waker in wakers {
-                        waker.wake();
-                    }
-                }
+            // This is a bit hacky, but this works for locks in either the Locked or WriteLock
+            // states.
+            self.drop_lock(lock, LockState::WriteLock);
+        }
+    }
+
+    // Downgrades locks from WriteLock to Locked.
+    fn downgrade_locks(&mut self, lock_keys: &[LockKey]) {
+        for lock in lock_keys {
+            // SAFETY: The lock in `LockManager::locks` is held.
+            unsafe {
+                self.keys.get_mut(lock).unwrap().downgrade_lock();
             }
         }
     }
@@ -656,13 +655,124 @@ impl Locks {
 
 #[derive(Debug)]
 struct LockEntry {
-    sequence: u64,
+    // In the states that allow readers (ReadLock, Locked), this count can be non-zero
+    // to indicate the number of active readers.
     read_count: u64,
+
+    // The state of the lock (see below).
     state: LockState,
-    wakers: Vec<Waker>,
+
+    // A doubly-linked list of wakers that should be woken when they have been granted the lock.
+    // New wakers are usually chained on to tail, with the exception being the case where a lock in
+    // state Locked is to be upgraded to WriteLock, but can't because there are readers.  It might
+    // be possible to use intrusive-collections in the future.
+    head: *const LockWaker,
+    tail: *const LockWaker,
 }
 
-#[derive(Clone, Debug)]
+unsafe impl Send for LockEntry {}
+
+// Represents a node in the waker list.  It is only safe to access the members wrapped by UnsafeCell
+// when LockManager's `locks` member is locked.
+struct LockWaker {
+    // The next and previous pointers in the doubly-linked list.
+    next: UnsafeCell<*const LockWaker>,
+    prev: UnsafeCell<*const LockWaker>,
+
+    // Holds the lock key for this waker.  This is required so that we can find the associated
+    // `LockEntry`.
+    key: LockKey,
+
+    // The underlying waker that should be used to wake the task.
+    waker: UnsafeCell<WakerState>,
+
+    // The target state for this waker.
+    target_state: LockState,
+
+    // True if this waker is for an upgrade (Locked -> WriteLock).  Upgrades are handled specially:
+    // they can only proceed once there are no readers, and they downgrade rather than drop when
+    // cancelled after being woken.
+    is_upgrade: bool,
+
+    // We need to be pinned because these form part of the linked list.
+    _pin: PhantomPinned,
+}
+
+enum WakerState {
+    // This is the initial state before the waker has been first polled.
+    Pending,
+
+    // Once polled, this contains the actual waker.
+    Registered(Waker),
+
+    // The waker has been woken and has been granted the lock.
+    Woken,
+}
+
+impl WakerState {
+    fn is_woken(&self) -> bool {
+        matches!(self, WakerState::Woken)
+    }
+}
+
+unsafe impl Send for LockWaker {}
+unsafe impl Sync for LockWaker {}
+
+impl LockWaker {
+    // Waits for the waker to be woken.
+    async fn wait(&self, manager: &LockManager) {
+        // We must guard against the future being dropped.  This runs the cleanup on drop unless
+        // it is disarmed after we complete normally.  Upstream used the scopeguard crate here,
+        // which is not vendored in this tree, so this is an equivalent inline RAII guard.
+        struct DropGuard<'a> {
+            manager: &'a LockManager,
+            waker: &'a LockWaker,
+            armed: bool,
+        }
+        impl Drop for DropGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let mut locks = self.manager.locks.lock().unwrap();
+                // SAFETY: We've acquired the lock.
+                unsafe {
+                    if (*self.waker.waker.get()).is_woken() {
+                        // We were woken, but didn't actually run, so we must drop the lock.
+                        if self.waker.is_upgrade {
+                            locks.keys.get_mut(&self.waker.key).unwrap().downgrade_lock();
+                        } else {
+                            locks.drop_lock(self.waker.key.clone(), self.waker.target_state);
+                        }
+                    } else {
+                        // We haven't been woken but we've been dropped so we must remove ourself
+                        // from the waker list.
+                        locks.keys.get_mut(&self.waker.key).unwrap().remove_waker(self.waker);
+                    }
+                }
+            }
+        }
+        let mut waker_guard = DropGuard { manager, waker: self, armed: true };
+
+        poll_fn(|cx| {
+            let _locks = manager.locks.lock().unwrap();
+            // SAFETY: We've acquired the lock.
+            unsafe {
+                if (*self.waker.get()).is_woken() {
+                    Poll::Ready(())
+                } else {
+                    *self.waker.get() = WakerState::Registered(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        })
+        .await;
+
+        waker_guard.armed = false;
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
 enum LockState {
     // In this state, there are only readers.
     ReadLock,
@@ -670,17 +780,13 @@ enum LockState {
     // This state is used for transactions to lock other writers, but it still allows readers.
     Locked,
 
-    // This state is used to block new readers.  When all existing readers are done, the lock
-    // should be promoted to a write lock.
-    WantWrite(Waker),
-
     // A writer has exclusive access; all other readers and writers are blocked.
     WriteLock,
 }
 
 impl LockManager {
     pub fn new() -> Self {
-        LockManager { locks: Mutex::new(Locks { sequence: 0, keys: HashMap::new() }) }
+        LockManager { locks: Mutex::new(Locks { keys: HashMap::new() }) }
     }
 
     /// Acquires the locks.  It is the caller's responsibility to ensure that drop_transaction is
@@ -702,7 +808,6 @@ impl LockManager {
             LockState::Locked | LockState::WriteLock => {
                 Right(WriteGuard { manager: self, lock_keys: Vec::new() })
             }
-            LockState::WantWrite(_) => panic!("Use LockState::WriteLocked"),
         };
         let guard_keys = match &mut guard {
             Left(g) => &mut g.lock_keys,
@@ -712,17 +817,13 @@ impl LockManager {
         lock_keys.sort_unstable();
         lock_keys.dedup();
         for lock in lock_keys {
-            let mut waker_sequence = 0;
-            let mut waker_index = 0;
-            let mut want_write = false;
-            poll_fn(|cx| {
+            let lock_waker = None;
+            pin_mut!(lock_waker);
+            {
                 let mut locks = self.locks.lock().unwrap();
-                let Locks { sequence, keys } = &mut *locks;
-                match keys.entry(lock.clone()) {
+                match locks.keys.entry(lock.clone()) {
                     Entry::Vacant(vacant) => {
-                        *sequence += 1;
                         vacant.insert(LockEntry {
-                            sequence: *sequence,
                             read_count: if let LockState::ReadLock = target_state {
                                 guard_keys.push(lock.clone());
                                 1
@@ -730,56 +831,56 @@ impl LockManager {
                                 guard_keys.push(lock.clone());
                                 0
                             },
-                            state: target_state.clone(),
-                            wakers: Vec::new(),
+                            state: target_state,
+                            head: std::ptr::null(),
+                            tail: std::ptr::null(),
                         });
-                        Poll::Ready(())
                     }
                     Entry::Occupied(mut occupied) => {
                         let entry = occupied.get_mut();
-                        if want_write {
-                            if entry.read_count == 0 {
-                                entry.state = LockState::WriteLock;
-                                Poll::Ready(())
+                        // SAFETY: We've acquired the lock.
+                        let allow =
+                            unsafe { entry.is_allowed(target_state, entry.head.is_null()) };
+                        if allow {
+                            if let LockState::ReadLock = target_state {
+                                entry.read_count += 1;
+                                guard_keys.push(lock.clone());
                             } else {
-                                entry.state = LockState::WantWrite(cx.waker().clone());
-                                Poll::Pending
+                                entry.state = target_state;
+                                guard_keys.push(lock.clone());
                             }
                         } else {
-                            match (&entry.state, &target_state) {
-                                (LockState::ReadLock, LockState::WriteLock) => {
-                                    entry.state = LockState::WantWrite(cx.waker().clone());
-                                    want_write = true;
-                                    guard_keys.push(lock.clone());
-                                    Poll::Pending
-                                }
-                                (LockState::ReadLock, _)
-                                | (LockState::Locked, LockState::ReadLock) => {
-                                    if let LockState::ReadLock = target_state {
-                                        entry.read_count += 1;
-                                        guard_keys.push(lock.clone());
-                                    } else {
-                                        entry.state = target_state.clone();
-                                        guard_keys.push(lock.clone());
-                                    }
-                                    Poll::Ready(())
-                                }
-                                _ => {
-                                    if entry.sequence == waker_sequence {
-                                        entry.wakers[waker_index] = cx.waker().clone();
-                                    } else {
-                                        waker_index = entry.wakers.len();
-                                        waker_sequence = *sequence;
-                                        entry.wakers.push(cx.waker().clone());
-                                    }
-                                    Poll::Pending
+                            // Initialise a waker and push it on the tail of the list.
+                            // SAFETY: `lock_waker` isn't used prior to this point.
+                            unsafe {
+                                *lock_waker.as_mut().get_unchecked_mut() = Some(LockWaker {
+                                    next: UnsafeCell::new(std::ptr::null()),
+                                    prev: UnsafeCell::new(entry.tail),
+                                    key: lock.clone(),
+                                    waker: UnsafeCell::new(WakerState::Pending),
+                                    target_state: target_state,
+                                    is_upgrade: false,
+                                    _pin: PhantomPinned,
+                                });
+                            }
+                            let waker = (*lock_waker).as_ref().unwrap();
+                            if entry.tail.is_null() {
+                                entry.head = waker;
+                            } else {
+                                // SAFETY: We've acquired the lock.
+                                unsafe {
+                                    *(*entry.tail).next.get() = waker;
                                 }
                             }
+                            entry.tail = waker;
                         }
                     }
                 }
-            })
-            .await;
+            }
+            if let Some(waker) = &*lock_waker {
+                waker.wait(self).await;
+                guard_keys.push(lock);
+            }
         }
         guard
     }
@@ -793,19 +894,50 @@ impl LockManager {
 
     /// Prepares to commit by waiting for readers to finish.
     pub async fn commit_prepare(&self, transaction: &Transaction<'_>) {
-        for lock in &transaction.txn_locks {
-            poll_fn(|cx| {
+        self.commit_prepare_keys(&transaction.txn_locks).await;
+    }
+
+    async fn commit_prepare_keys(&self, lock_keys: &[LockKey]) {
+        for lock in lock_keys {
+            let lock_waker = None;
+            pin_mut!(lock_waker);
+            {
                 let mut locks = self.locks.lock().unwrap();
-                let entry = locks.keys.get_mut(&lock).expect("key missing!");
-                if entry.read_count > 0 {
-                    entry.state = LockState::WantWrite(cx.waker().clone());
-                    Poll::Pending
-                } else {
+                let entry = locks.keys.get_mut(lock).unwrap();
+                assert_eq!(entry.state, LockState::Locked);
+
+                if entry.read_count == 0 {
                     entry.state = LockState::WriteLock;
-                    Poll::Ready(())
+                } else {
+                    // Initialise a waker and push it on the head of the list.
+                    // SAFETY: `lock_waker` isn't used prior to this point.
+                    unsafe {
+                        *lock_waker.as_mut().get_unchecked_mut() = Some(LockWaker {
+                            next: UnsafeCell::new(entry.head),
+                            prev: UnsafeCell::new(std::ptr::null()),
+                            key: lock.clone(),
+                            waker: UnsafeCell::new(WakerState::Pending),
+                            target_state: LockState::WriteLock,
+                            is_upgrade: true,
+                            _pin: PhantomPinned,
+                        });
+                    }
+                    let waker = (*lock_waker).as_ref().unwrap();
+                    if entry.head.is_null() {
+                        entry.tail = (*lock_waker).as_ref().unwrap();
+                    } else {
+                        // SAFETY: We've acquired the lock.
+                        unsafe {
+                            *(*entry.head).prev.get() = waker;
+                        }
+                    }
+                    entry.head = waker;
                 }
-            })
-            .await;
+            }
+
+            if let Some(waker) = &*lock_waker {
+                waker.wait(self).await;
+            }
         }
     }
 
@@ -815,6 +947,127 @@ impl LockManager {
 
     pub async fn write_lock<'a>(&'a self, lock_keys: &[LockKey]) -> WriteGuard<'a> {
         self.lock(lock_keys, LockState::WriteLock).await.right().unwrap()
+    }
+
+    /// Downgrades locks from the WriteLock state to Locked state.  This will panic if the locks are
+    /// not in the WriteLock state.
+    pub fn downgrade_locks(&self, lock_keys: &[LockKey]) {
+        self.locks.lock().unwrap().downgrade_locks(lock_keys);
+    }
+}
+
+// These unsafe functions require that `locks` in LockManager is locked.
+impl LockEntry {
+    unsafe fn wake(&mut self) {
+        // If the lock's state is WriteLock, or there's nothing waiting, return early.
+        if self.head.is_null() || self.state == LockState::WriteLock {
+            return;
+        }
+
+        let waker = &*self.head;
+
+        // An upgrade to WriteLock can only proceed once all readers have finished.  Every other
+        // kind of waiter is gated by the same rules that govern a fresh acquisition.
+        if waker.is_upgrade {
+            if self.read_count > 0 {
+                return;
+            }
+        } else if !self.is_allowed(waker.target_state, true) {
+            return;
+        }
+
+        self.pop_and_wake();
+
+        // If the waker took a write lock (a fresh WriteLock or a woken upgrade, both of which set
+        // the state to WriteLock), there's no point waking any more up.  Otherwise we can keep
+        // waking up readers.
+        if waker.target_state == LockState::WriteLock {
+            return;
+        }
+
+        while !self.head.is_null() && (*self.head).target_state == LockState::ReadLock {
+            self.pop_and_wake();
+        }
+    }
+
+    // Returns whether a waiter with the given `target_state` can proceed.  `is_head` should be true
+    // if this is the head of the waker list (or the list is empty) and false if there are other
+    // waiters ahead of it.  Upgrade wakers are handled separately by the caller and are not passed
+    // here.
+    unsafe fn is_allowed(&self, target_state: LockState, is_head: bool) -> bool {
+        match self.state {
+            LockState::ReadLock => {
+                // Allow ReadLock and Locked so long as nothing else is waiting.  A WriteLock can
+                // proceed only once there are no readers left.
+                (self.read_count == 0
+                    || target_state == LockState::Locked
+                    || target_state == LockState::ReadLock)
+                    && is_head
+            }
+            LockState::Locked => {
+                // Always allow reads unless there's an upgrade waiting.  We have to always allow
+                // reads in this state because tasks that have locks in the Locked state can later
+                // try and acquire ReadLock.
+                target_state == LockState::ReadLock
+                    && (is_head || !(*self.head).is_upgrade)
+            }
+            LockState::WriteLock => false,
+        }
+    }
+
+    unsafe fn pop_and_wake(&mut self) {
+        let waker = &*self.head;
+
+        // Pop the waker.
+        self.head = *waker.next.get();
+        if self.head.is_null() {
+            self.tail = std::ptr::null()
+        } else {
+            *(*self.head).prev.get() = std::ptr::null();
+        }
+
+        // Adjust our state accordingly.
+        if waker.target_state == LockState::ReadLock {
+            self.read_count += 1;
+        } else {
+            self.state = waker.target_state;
+        }
+
+        // Now wake the task.
+        if let WakerState::Registered(waker) =
+            std::mem::replace(&mut *waker.waker.get(), WakerState::Woken)
+        {
+            waker.wake();
+        }
+    }
+
+    fn can_remove(&self) -> bool {
+        self.state == LockState::ReadLock && self.read_count == 0
+    }
+
+    unsafe fn remove_waker(&mut self, waker: &LockWaker) {
+        let is_first = (*waker.prev.get()).is_null();
+        if is_first {
+            self.head = *waker.next.get();
+        } else {
+            *(**waker.prev.get()).next.get() = *waker.next.get();
+        }
+        if (*waker.next.get()).is_null() {
+            self.tail = *waker.prev.get();
+        } else {
+            *(**waker.next.get()).prev.get() = *waker.prev.get();
+        }
+        if is_first {
+            // We must call wake in case we erased a pending write lock and readers can now proceed.
+            self.wake();
+        }
+    }
+
+    // Downgrades a WriteLock back to Locked and wakes any readers that can now proceed.  Used when
+    // a woken upgrade is cancelled or when explicitly downgrading.
+    unsafe fn downgrade_lock(&mut self) {
+        assert_eq!(std::mem::replace(&mut self.state, LockState::Locked), LockState::WriteLock);
+        self.wake();
     }
 }
 
@@ -831,6 +1084,15 @@ impl Drop for ReadGuard<'_> {
     }
 }
 
+impl fmt::Debug for ReadGuard<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadGuard")
+            .field("manager", &(&self.manager as *const _))
+            .field("lock_keys", &self.lock_keys)
+            .finish()
+    }
+}
+
 #[must_use]
 pub struct WriteGuard<'a> {
     manager: &'a LockManager,
@@ -843,6 +1105,16 @@ impl Drop for WriteGuard<'_> {
         locks.drop_write_locks(std::mem::take(&mut self.lock_keys));
     }
 }
+
+impl fmt::Debug for WriteGuard<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WriteGuard")
+            .field("manager", &(&self.manager as *const _))
+            .field("lock_keys", &self.lock_keys)
+            .finish()
+    }
+}
+
 
 #[cfg(test)]
 mod tests {

@@ -2,6 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+// Imports derive macros for the 2018 Rust toolchain.
+#[macro_use]
+extern crate serde_derive;
+
 pub mod errors;
 pub mod lsm_tree;
 #[cfg(target_os = "fuchsia")]

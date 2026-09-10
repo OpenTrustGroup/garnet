@@ -33,9 +33,13 @@ use {
         sys::{ZX_ERR_NOT_SUPPORTED, ZX_OK},
         AsHandleRef, HandleBased,
     },
-    futures::{lock::MutexGuard, stream::StreamExt},
+    futures::{lock::MutexGuard, stream::StreamExt, task::noop_waker_ref},
     static_assertions::assert_eq_size,
-    std::{mem, sync::Arc},
+    std::{
+        mem,
+        sync::Arc,
+        task::{Context, Poll},
+    },
 };
 
 macro_rules! update_initialized_state {
@@ -535,13 +539,23 @@ impl VmoFileConnection {
         if let Some(async_consume_task) = async_consume_task {
             match async_consume_task {
                 AsyncConsumeVmo::Immediate(()) => (),
-                AsyncConsumeVmo::Future(fut) => {
-                    // If we failed to send the task to the executor, it is probably shut down or
-                    // is in the process of shutting down (this is the only error state currently).
-                    // So there is nothing for us to do, but to ignore the open.  `server_end` will
-                    // be closed when the object will be dropped - there seems to be no error to
-                    // report there.
-                    let _ = self.scope.spawn(fut);
+                AsyncConsumeVmo::Future(mut fut) => {
+                    // The 2018 fuchsia_async compatibility layer runs detached tasks on
+                    // background threads, which can otherwise race unit-test cleanup assertions.
+                    // Poll consume_vmo once on close.
+                    let waker = noop_waker_ref();
+                    let mut context = Context::from_waker(&waker);
+                    match fut.as_mut().poll(&mut context) {
+                        Poll::Ready(()) => (),
+                        Poll::Pending => {
+                            // If we failed to send the task to the executor, it is probably shut
+                            // down or is in the process of shutting down (this is the only error
+                            // state currently).  So there is nothing for us to do, but to ignore
+                            // the open.  `server_end` will be closed when the object will be
+                            // dropped - there seems to be no error to report there.
+                            let _ = self.scope.spawn(fut);
+                        }
+                    }
                 }
             };
         }

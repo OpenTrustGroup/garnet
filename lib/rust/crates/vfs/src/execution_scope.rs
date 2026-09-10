@@ -63,6 +63,15 @@ struct Executor {
 
     /// Waiters waiting for all connections to be closed.
     waiters: std::vec::Vec<oneshot::Sender<()>>,
+
+    /// The number of active tasks preventing shutdown.  These are tasks that are not tracked in
+    /// `running` because they were spawned elsewhere, but that still have to finish before the
+    /// scope can be considered idle.  See [`ExecutionScope::try_active_guard()`].
+    active_count: usize,
+
+    /// Set once shutdown has been initiated, so that `try_active_guard` stops handing out new
+    /// guards.
+    is_shutdown: bool,
 }
 
 impl ExecutionScope {
@@ -139,11 +148,30 @@ impl ExecutionScope {
         this.shutdown();
     }
 
+    /// Prevents the scope from being considered idle whilst the guard is held.  Returns `None` if
+    /// the scope is shutting down.  This is for tasks that are spawned outside of the scope but
+    /// that must still finish before [`ExecutionScope::wait()`] completes.
+    pub fn try_active_guard(&self) -> Option<ActiveGuard> {
+        let mut inner = self.executor.lock();
+        if inner.is_shutdown {
+            return None;
+        }
+        inner.active_count += 1;
+        Some(ActiveGuard(self.executor.clone()))
+    }
+
+    /// As above, but succeeds even if the scope is shutting down.  This can be used in drop
+    /// implementations to spawn tasks that *must* run before the scope shuts down.
+    pub fn active_guard(&self) -> ActiveGuard {
+        self.executor.lock().active_count += 1;
+        ActiveGuard(self.executor.clone())
+    }
+
     /// Wait for all tasks to complete.
     pub async fn wait(&self) {
         let receiver = {
             let mut this = self.executor.lock();
-            if this.running.is_empty() {
+            if this.running.is_empty() && this.active_count == 0 {
                 None
             } else {
                 let (sender, receiver) = oneshot::channel::<()>();
@@ -195,7 +223,12 @@ impl ExecutionScopeParams {
 
     pub fn new(self) -> ExecutionScope {
         ExecutionScope {
-            executor: Arc::new(Mutex::new(Executor { running: Slab::new(), waiters: Vec::new() })),
+            executor: Arc::new(Mutex::new(Executor {
+                running: Slab::new(),
+                waiters: Vec::new(),
+                active_count: 0,
+                is_shutdown: false,
+            })),
             token_registry: self.token_registry,
             inode_registry: self.inode_registry,
             entry_constructor: self.entry_constructor,
@@ -252,16 +285,32 @@ impl Executor {
         task: F,
         shutdown: oneshot::Sender<()>,
     ) {
-        let mut this = executor.lock();
-
-        let task_id = this.running.insert(Some(shutdown));
+        // The 2018 fuchsia_async compatibility layer may poll a spawned task synchronously, so
+        // release the executor lock before spawning to allow nested scope spawns from lazy
+        // directory tasks.
+        // Release the executor lock before spawning.
+        let task_id = {
+            let mut this = executor.lock();
+            this.running.insert(Some(shutdown))
+        };
         let executor_clone = executor.clone();
         let task =
             task.then(move |_| async move { executor_clone.lock().task_did_finish(task_id) });
-        fuchsia_async::Task::spawn(task).detach();
+        // The 2018 fuchsia_async compatibility layer runs detached tasks on background threads,
+        // while upstream VFS tests expect immediately ready scope tasks to finish in the current
+        // turn.
+        // Poll once after releasing the executor lock.
+        let mut task = Box::pin(task);
+        let waker = task::noop_waker_ref();
+        let mut context = Context::from_waker(&waker);
+        match task.as_mut().poll(&mut context) {
+            Poll::Ready(()) => (),
+            Poll::Pending => fuchsia_async::Task::spawn(task).detach(),
+        }
     }
 
     fn shutdown(&mut self) {
+        self.is_shutdown = true;
         for (_key, task) in self.running.iter_mut() {
             // As the task removal is processed by the task itself, we may see cases when we have
             // already sent the stop message, but the task did not remove its entry from the list
@@ -280,11 +329,28 @@ impl Executor {
 
     fn task_did_finish(&mut self, task_id: usize) {
         self.running.remove(task_id);
-        if self.running.is_empty() {
+        self.check_idle();
+    }
+
+    /// Signals any waiters once nothing is running and no active guards are held.  Both have to be
+    /// checked: an active guard can outlive every task in `running`.
+    fn check_idle(&mut self) {
+        if self.running.is_empty() && self.active_count == 0 {
             for waiter in self.waiters.drain(..) {
                 let _ = waiter.send(());
             }
         }
+    }
+}
+
+/// Prevents an [`ExecutionScope`] from being considered idle until the guard is dropped.
+pub struct ActiveGuard(Arc<Mutex<Executor>>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        let mut inner = self.0.lock();
+        inner.active_count -= 1;
+        inner.check_idle();
     }
 }
 
@@ -429,6 +495,51 @@ mod tests {
             processing_done_sender.send(()).unwrap();
 
             shutdown_complete_receiver.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn active_guard_holds_off_wait() {
+        run_test(|scope| async move {
+            // An active guard stands in for a task that was spawned outside the scope, so `wait`
+            // must not complete while it is held, even though nothing is running in the scope.
+            let guard = scope.try_active_guard().expect("scope is not shutting down");
+
+            // Sequenced by dropping the guard rather than by a timer: this test runs under
+            // `run_until_stalled`, which polls until no further progress is possible and never
+            // waits for wall-clock time, so a timer here would simply never fire.
+            let released = Arc::new(AtomicUsize::new(0));
+            futures::join!(
+                {
+                    let released = released.clone();
+                    let scope = scope.clone();
+                    async move {
+                        scope.wait().await;
+                        assert_eq!(
+                            released.load(Ordering::Relaxed),
+                            1,
+                            "wait completed while the guard was still held"
+                        );
+                    }
+                },
+                {
+                    let released = released.clone();
+                    async move {
+                        released.store(1, Ordering::Relaxed);
+                        std::mem::drop(guard);
+                    }
+                }
+            );
+        });
+    }
+
+    #[test]
+    fn active_guard_denied_after_shutdown() {
+        run_test(|scope| async move {
+            scope.shutdown();
+            assert!(scope.try_active_guard().is_none(), "guard handed out during shutdown");
+            // `active_guard` is the escape hatch for drop implementations, so it still succeeds.
+            std::mem::drop(scope.active_guard());
         });
     }
 

@@ -1,0 +1,177 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+
+import("//build/rust/rustc_binary.gni")
+import("//build/rust/rustc_library.gni")
+
+fxfs_deps = [
+  "//garnet/lib/rust/crates/async_utils:async_utils",
+  "//garnet/lib/rust/crates/debug:debug",
+  "//garnet/lib/rust/crates/fuchsia_async:fuchsia_async",
+  "//garnet/lib/rust/crates/storage/storage_device:storage_device",
+  "//garnet/lib/rust/crates/interval_tree:interval_tree",
+  "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon",
+  "//third_party/rust_crates:anyhow",
+  "//third_party/rust_crates:async-lock",
+  "//third_party/rust_crates:async-trait",
+  "//third_party/rust_crates:bincode",
+  "//third_party/rust_crates:byteorder",
+  "//third_party/rust_crates:cfg-if",
+  "//third_party/rust_crates:either-v1_5_0",
+  # Pinned to 2.x: the unversioned group tracks the 5.x that zenoh-sync needs,
+  # whose Listener API is not source-compatible with this crate's use.
+  "//third_party/rust-crates:event-listener-v2_5_3",
+  "//third_party/rust_crates:futures",
+  "//third_party/rust_crates:getrandom",
+  "//third_party/rust_crates:libc",
+  "//third_party/rust_crates:log",
+  "//third_party/rust_crates:once_cell",
+  "//third_party/rust_crates:pin-project",
+  "//third_party/rust_crates:pin-project-internal",
+  "//third_party/rust_crates:ppv-lite86",
+  "//third_party/rust_crates:rand",
+  "//third_party/rust_crates:rand_chacha",
+  "//third_party/rust_crates:rand_core",
+  "//third_party/rust_crates:serde",
+  "//third_party/rust_crates:serde_derive",
+  "//third_party/rust_crates:slab",
+  "//third_party/rust_crates:thiserror",
+  "//third_party/rust_crates:thiserror-impl",
+]
+
+fxfs_fidl_deps = [
+  "//garnet/lib/rust/crates/fidl:fidl",
+  "//garnet/lib/modern_fidl:fidl_fuchsia_fs",
+  "//garnet/lib/modern_fidl:fidl_fuchsia_fxfs",
+  "//garnet/lib/modern_fidl:fidl_fuchsia_io",
+  "//garnet/lib/modern_fidl:fidl_fuchsia_io2",
+  "//garnet/lib/modern_fidl:fidl_fuchsia_io_admin",
+  "//garnet/lib/modern_fidl:fidl_fuchsia_mem",
+]
+
+fxfs_server_deps = []
+fxfs_server_deps += fxfs_deps
+fxfs_server_deps += fxfs_fidl_deps
+fxfs_server_deps += [
+  "//garnet/lib/rust/crates/shim/fdio:fdio",
+  "//garnet/lib/rust/crates/shim/fuchsia_component:fuchsia_component",
+  "//garnet/lib/rust/crates/vfs:vfs_lib",
+  "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon_status",
+  "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon_sys",
+  "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon_types",
+]
+
+fxfs_bin_deps = []
+fxfs_bin_deps += fxfs_fidl_deps
+fxfs_bin_deps += [
+  "//garnet/lib/rust/crates/fxfs:fxfs_lib",
+  "//garnet/lib/rust/crates/shim/fdio:fdio",
+  "//garnet/lib/rust/crates/fuchsia_async:fuchsia_async",
+  "//garnet/lib/rust/crates/shim/fuchsia_component:fuchsia_component",
+  "//garnet/lib/rust/crates/shim/fuchsia_runtime:fuchsia_runtime",
+  "//garnet/lib/rust/crates/shim/fuchsia_syslog:fuchsia_syslog",
+  "//garnet/lib/rust/crates/storage/storage_device:storage_device",
+  "//garnet/lib/rust/crates/vfs:vfs_lib",
+  "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon",
+  "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon_status",
+  "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon_sys",
+  "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon_types",
+  "//third_party/rust_crates:anyhow",
+  "//third_party/rust_crates:argh",
+  "//third_party/rust_crates:futures",
+]
+
+rustc_library("fxfs_lib") {
+  name = "fxfs"
+  configs = [
+    "//build/config/rust/lints:allow_deprecated",
+    "//build/config/rust/lints:allow_unused_imports",
+    "//build/config/rust/lints:allow_unused_parens",
+  ]
+  sources = [
+    "src/debug_assert_not_too_long.rs",
+    "src/errors.rs",
+    "src/lib.rs",
+    "src/lsm_tree.rs",
+    "src/lsm_tree/merge.rs",
+    "src/lsm_tree/simple_persistent_layer.rs",
+    "src/lsm_tree/skip_list_layer.rs",
+    "src/lsm_tree/types.rs",
+    "src/mkfs.rs",
+    "src/mount.rs",
+    "src/object_handle.rs",
+    "src/object_store.rs",
+    "src/object_store/allocator.rs",
+    "src/object_store/allocator/merge.rs",
+    "src/object_store/caching_object_handle.rs",
+    "src/object_store/constants.rs",
+    "src/object_store/crypt.rs",
+    "src/object_store/data_buffer.rs",
+    "src/object_store/directory.rs",
+    "src/object_store/filesystem.rs",
+    "src/object_store/fsck.rs",
+    "src/object_store/fsck/errors.rs",
+    "src/object_store/fsck/tests.rs",
+    "src/object_store/graveyard.rs",
+    "src/object_store/journal.rs",
+    "src/object_store/journal/checksum_list.rs",
+    "src/object_store/journal/handle.rs",
+    "src/object_store/journal/reader.rs",
+    "src/object_store/journal/super_block.rs",
+    "src/object_store/journal/writer.rs",
+    "src/object_store/merge.rs",
+    "src/object_store/object_manager.rs",
+    "src/object_store/record.rs",
+    "src/object_store/store_object_handle.rs",
+    "src/object_store/testing.rs",
+    "src/object_store/testing/fake_allocator.rs",
+    "src/object_store/testing/fake_filesystem.rs",
+    "src/object_store/transaction.rs",
+    "src/object_store/tree.rs",
+    "src/object_store/vmo_data_buffer.rs",
+    "src/object_store/volume.rs",
+    "src/object_store/writeback_cache.rs",
+    "src/pager.rs",
+    "src/remote_crypt.rs",
+    "src/round.rs",
+    "src/server.rs",
+    "src/server/directory.rs",
+    "src/server/errors.rs",
+    "src/server/file.rs",
+    "src/server/node.rs",
+    "src/server/testing.rs",
+    "src/server/volume.rs",
+    "src/testing.rs",
+    "src/testing/fake_object.rs",
+    "src/trace.rs",
+  ]
+  edition = "2018"
+  with_unit_tests = true
+  deps = fxfs_server_deps
+  test_deps = [
+    "//third_party/rust_crates:matches",
+  ]
+}
+
+group("fxfs") {
+  testonly = true
+  deps = [
+    ":fxfs_lib",
+  ]
+}
+
+rustc_binary("fxfs_bin") {
+  sources = [
+    "src/main.rs",
+  ]
+  edition = "2018"
+  configs = [ "//build/config/rust/lints:allow_dead_code" ]
+  deps = fxfs_bin_deps
+}
+
+group("modern_fxfs") {
+  testonly = true
+  deps = [
+    ":fxfs_lib",
+    ":fxfs_bin",
+  ]
+}

@@ -1,6 +1,7 @@
 {
     "packages": {
         "debug_test_package": "//garnet/lib/rust/crates/debug:debug_test_package",
+        "fxfs_lib_test_package": "//garnet/lib/rust/crates/fxfs:fxfs_lib_test_package",
         "interval_tree_test_package": "//garnet/lib/rust/crates/interval_tree:interval_tree_test_package",
         "modern_vfs_tests": "//garnet/bin/rust_smoke:modern_vfs_tests",
         "remote_block_device_test_package": "//garnet/lib/rust/crates/storage/block_client:remote_block_device_test_package",
@@ -8,6 +9,7 @@
     },
     "labels": [
         "//garnet/lib/rust/crates/debug:debug_validation",
+        "//garnet/lib/rust/crates/fxfs:modern_fxfs",
         "//garnet/lib/rust/crates/interval_tree:interval_tree_validation",
         "//garnet/lib/rust/crates/storage/block_client:remote_block_device_validation",
         "//garnet/lib/rust/crates/storage/storage_device:storage_device_validation",

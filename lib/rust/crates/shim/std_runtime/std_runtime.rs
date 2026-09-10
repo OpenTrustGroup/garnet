@@ -32,23 +32,13 @@ pub static mut __llvm_profile_counter_bias: isize = 0;
 // runtime relocates the live counters into a VMO it maps and publishes from a
 // startup constructor, then updates them in place, so coverage survives a test
 // that aborts without a clean exit. The runtime issues modern zircon syscalls,
-// so shim the two the 2018 kernel spells differently and rename each published
-// VMO so per-process profiles do not collide. Wired via -Wl,--wrap in
+// so shim the one this kernel spells differently and rename each published VMO
+// so per-process profiles do not collide. Wired via -Wl,--wrap in
 // build/config/rust:coverage.
 #[cfg(rust_coverage)]
 extern "C" {
     #[link_name = "__real__zx_vmo_create"]
     fn real_zx_vmo_create(size: u64, options: u32, out: *mut ZxHandle) -> ZxStatus;
-    #[link_name = "__real__zx_vmar_map"]
-    fn real_zx_vmar_map(
-        vmar: ZxHandle,
-        vmar_offset: u64,
-        vmo: ZxHandle,
-        vmo_offset: u64,
-        len: u64,
-        map_flags: u32,
-        mapped_addr: *mut usize,
-    ) -> ZxStatus;
     #[link_name = "__real___sanitizer_publish_data"]
     fn real_sanitizer_publish_data(sink_name: *const u8, vmo: ZxHandle);
     fn _zx_object_set_property(handle: ZxHandle, property: u32, value: *const u8, size: usize)
@@ -72,24 +62,10 @@ pub unsafe extern "C" fn __wrap__zx_vmo_create(
     real_zx_vmo_create(size, 0, out)
 }
 
-// The runtime calls zx_vmar_map with the modern argument order
-// (vmar, options, vmar_offset, vmo, vmo_offset, len, out); the 2018 kernel
-// expects (vmar, vmar_offset, vmo, vmo_offset, len, map_flags, out). Reorder the
-// arguments; modern ZX_VM_PERM_{READ,WRITE} (1, 2) match the 2018
-// ZX_VM_FLAG_PERM_{READ,WRITE} bits, so the perms pass through as map_flags.
-#[cfg(rust_coverage)]
-#[no_mangle]
-pub unsafe extern "C" fn __wrap__zx_vmar_map(
-    vmar: ZxHandle,
-    options: u32,
-    vmar_offset: u64,
-    vmo: ZxHandle,
-    vmo_offset: u64,
-    len: u64,
-    mapped_addr: *mut usize,
-) -> ZxStatus {
-    real_zx_vmar_map(vmar, vmar_offset, vmo, vmo_offset, len, options, mapped_addr)
-}
+// zx_vmar_map needs no shim: this kernel already takes the modern argument
+// order (vmar, map_flags, vmar_offset, vmo, vmo_offset, len, out), and its
+// ZX_VM_FLAG_PERM_{READ,WRITE} bits are what the modern ZX_VM_PERM_{READ,WRITE}
+// names alias in types.h.
 
 // The runtime names its profile VMO by module signature, identical across every
 // process, so the loader would collide them into a single sink file. Clear the

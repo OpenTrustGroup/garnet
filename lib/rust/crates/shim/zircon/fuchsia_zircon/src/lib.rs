@@ -1859,11 +1859,11 @@ impl Vmar {
         let status = unsafe {
             sys::zx_vmar_map(
                 self.raw_handle(),
+                flags.bits(),
                 vmar_offset,
                 vmo.raw_handle(),
                 vmo_offset,
                 len,
-                flags.bits(),
                 &mut mapped,
             )
         };

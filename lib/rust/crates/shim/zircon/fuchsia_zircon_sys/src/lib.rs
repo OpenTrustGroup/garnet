@@ -478,11 +478,11 @@ extern "C" {
     ) -> zx_status_t;
     pub fn zx_vmar_map(
         handle: zx_handle_t,
+        map_flags: u32,
         vmar_offset: usize,
         vmo: zx_handle_t,
         vmo_offset: u64,
         len: usize,
-        map_flags: u32,
         mapped_addr: *mut usize,
     ) -> zx_status_t;
     pub fn zx_vmar_unmap(handle: zx_handle_t, addr: usize, len: usize) -> zx_status_t;

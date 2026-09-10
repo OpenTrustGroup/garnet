@@ -727,34 +727,34 @@ impl Fifo {
         Fifo { handle, elem_size }
     }
 
+    // The syscall takes the transfer as a byte length and reports back an
+    // element count, so both directions convert on the way out.  A slice
+    // shorter than one element is a zero-element transfer, which the kernel
+    // rejects with ZX_ERR_OUT_OF_RANGE.
     pub fn read_old(&self, bytes: &mut [u8]) -> Result<usize, Status> {
         let mut actual = 0;
-        let count = bytes.len() / self.elem_size;
         let status = unsafe {
-            sys::zx_fifo_read(
+            sys::zx_fifo_read_old(
                 self.raw_handle(),
-                self.elem_size,
                 bytes.as_mut_ptr(),
-                count,
+                bytes.len(),
                 &mut actual,
             )
         };
-        ok(status).map(|()| actual * self.elem_size)
+        ok(status).map(|()| actual as usize * self.elem_size)
     }
 
     pub fn write_old(&self, bytes: &[u8]) -> Result<usize, Status> {
         let mut actual = 0;
-        let count = bytes.len() / self.elem_size;
         let status = unsafe {
-            sys::zx_fifo_write(
+            sys::zx_fifo_write_old(
                 self.raw_handle(),
-                self.elem_size,
                 bytes.as_ptr(),
-                count,
+                bytes.len(),
                 &mut actual,
             )
         };
-        ok(status).map(|()| actual * self.elem_size)
+        ok(status).map(|()| actual as usize * self.elem_size)
     }
 }
 

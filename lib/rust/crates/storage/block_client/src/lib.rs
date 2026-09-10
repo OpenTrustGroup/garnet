@@ -2,98 +2,50 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-// !!! IMPORTANT !!!
-// Most of the definitions in this file need to be kept in sync with:
-// - //sdk/banjo/fuchsia.hardware.block/block.fidl;
-// - //zircon/public/system/public/zircon/device/block.h.
-
-use {
-    anyhow::{ensure, Error},
-    async_trait::async_trait,
-    fidl_fuchsia_hardware_block as block,
-    fuchsia_async::{self as fasync, FifoReadable, FifoWritable},
-    fuchsia_trace as trace,
-    fuchsia_zircon::{self as zx, HandleBased},
-    fuchsia_zircon_sys::zx_handle_t,
-    futures::{channel::oneshot, executor::block_on},
-    lazy_static::lazy_static,
-    std::{
-        collections::HashMap,
-        convert::TryInto,
-        future::Future,
-        ops::DerefMut,
-        pin::Pin,
-        sync::{
-            atomic::{AtomicU16, Ordering},
-            Arc, Mutex,
-        },
-        task::{Context, Poll, Waker},
-    },
-};
-
-pub use cache::Cache;
+use fuchsia_async::{self as fasync, ReadableHandle, WritableHandle, RWHandle};
+use fuchsia_zircon as zx;
+use fuchsia_zircon::{AsHandleRef, HandleBased};
+use futures::ready;
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::mem;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 
 pub mod cache;
-
 pub mod testing;
 
-const BLOCK_VMOID_INVALID: u16 = 0;
-const TEMP_VMO_SIZE: usize = 65536;
+pub use cache::Cache;
+pub use testing::FakeBlockClient;
 
-const BLOCKIO_READ: u32 = 1;
-const BLOCKIO_WRITE: u32 = 2;
-const BLOCKIO_FLUSH: u32 = 3;
-const BLOCKIO_TRIM: u32 = 4;
-const BLOCKIO_CLOSE_VMO: u32 = 5;
+// Upstream's BlockClient trait uses `async fn` via the async-trait proc-macro. In this 2018
+// tree a proc-macro dependency of a library crate does not propagate to downstream consumers
+// under the GN rustc rules, so a crate that depends on this one fails to load its rlib. The
+// device-layer traits therefore return explicit boxed futures, which is what async-trait
+// desugars to, matching storage_device::Device. The error type stays anyhow-backed through
+// the alias below.
+pub type StorageResult<T> = Result<T, anyhow::Error>;
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-fn op_code_str(op_code: u32) -> &'static str {
-    match op_code {
-        BLOCKIO_READ => "read",
-        BLOCKIO_WRITE => "write",
-        BLOCKIO_FLUSH => "flush",
-        BLOCKIO_TRIM => "trim",
-        BLOCKIO_CLOSE_VMO => "close_vmo",
-        _ => "unknown",
-    }
+pub(crate) fn storage_error(message: impl Into<String>) -> anyhow::Error {
+    anyhow::anyhow!("{}", message.into())
 }
 
-#[repr(C)]
-#[derive(Default)]
-struct BlockFifoRequest {
-    op_code: u32,
-    request_id: u32,
-    group_id: u16,
-    vmoid: u16,
-    block_count: u32,
-    vmo_block: u64,
-    device_block: u64,
-    trace_flow_id: u64,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct BlockFifoResponse {
-    status: i32,
-    request_id: u32,
-    group_id: u16,
-    reserved1: u16,
-    count: u32,
-    reserved2: u64,
-    reserved3: u64,
-    reserved4: u64,
-}
-
-unsafe impl fasync::FifoEntry for BlockFifoRequest {}
-unsafe impl fasync::FifoEntry for BlockFifoResponse {}
-
-// Generates a trace ID that will be unique across the system (as long as |request_id| isn't
-// reused within this process).
-fn generate_trace_flow_id(request_id: u32) -> u64 {
-    lazy_static! {
-        static ref SELF_HANDLE: zx_handle_t = fuchsia_runtime::process_self().raw_handle();
-    };
-    *SELF_HANDLE as u64 + (request_id as u64) << 32
-}
+pub const BLOCK_VMOID_INVALID: u16 = 0;
+pub const BLOCKIO_READ: u32 = 0x00000001;
+pub const BLOCKIO_WRITE: u32 = 0x00000002;
+pub const BLOCKIO_FLUSH: u32 = 0x00000003;
+pub const BLOCKIO_CLOSE_VMO: u32 = 0x00000004;
+pub const BLOCKIO_OP_MASK: u32 = 0x000000ff;
+pub const BLOCKIO_BARRIER_BEFORE: u32 = 0x00000100;
+pub const BLOCKIO_BARRIER_AFTER: u32 = 0x00000200;
+pub const BLOCKIO_TXN_END: u32 = 0x00000400;
+pub const BLOCKIO_FLAG_MASK: u32 = 0x0000ff00;
+pub const BLOCK_FIFO_MAX_DEPTH: usize = 4096 / mem::size_of::<BlockFifoRequest>();
+pub const MAX_TXN_COUNT: usize = 256;
+pub const TXNID_INVALID: u16 = 0xffff;
 
 pub enum BufferSlice<'a> {
     VmoId { vmo_id: &'a VmoId, offset: u64, length: u64 },
@@ -129,143 +81,31 @@ impl<'a> From<&'a mut [u8]> for MutableBufferSlice<'a> {
     }
 }
 
-#[derive(Default)]
-struct RequestState {
-    result: Option<zx::Status>,
-    waker: Option<Waker>,
-}
-
-#[derive(Default)]
-struct FifoState {
-    // The fifo.
-    fifo: Option<fasync::Fifo<BlockFifoResponse, BlockFifoRequest>>,
-
-    // The next request ID to be used.
-    next_request_id: u32,
-
-    // A queue of messages to be sent on the fifo.
-    queue: std::collections::VecDeque<BlockFifoRequest>,
-
-    // Map from request ID to RequestState.
-    map: HashMap<u32, RequestState>,
-
-    // The waker for the FifoPoller.
-    poller_waker: Option<Waker>,
-}
-
-impl FifoState {
-    fn terminate(&mut self) {
-        self.fifo.take();
-        for (_, request_state) in self.map.iter_mut() {
-            request_state.result.get_or_insert(zx::Status::CANCELED);
-            if let Some(waker) = request_state.waker.take() {
-                waker.wake();
-            }
-        }
-        if let Some(waker) = self.poller_waker.take() {
-            waker.wake();
-        }
-    }
-
-    // Returns true if polling should be terminated.
-    fn poll_send_requests(&mut self, context: &mut Context<'_>) -> bool {
-        let fifo = if let Some(fifo) = self.fifo.as_ref() {
-            fifo
-        } else {
-            return true;
-        };
-
-        loop {
-            let slice = self.queue.as_slices().0;
-            if slice.is_empty() {
-                return false;
-            }
-            match fifo.write(context, slice) {
-                Poll::Ready(Ok(sent)) => {
-                    self.queue.drain(0..sent);
-                }
-                Poll::Ready(Err(_)) => {
-                    self.terminate();
-                    return true;
-                }
-                Poll::Pending => {
-                    return false;
-                }
-            }
-        }
-    }
-}
-
-type FifoStateRef = Arc<Mutex<FifoState>>;
-
-// A future used for fifo responses.
-struct ResponseFuture {
-    request_id: u32,
-    fifo_state: FifoStateRef,
-}
-
-impl ResponseFuture {
-    fn new(fifo_state: FifoStateRef, request_id: u32) -> Self {
-        ResponseFuture { request_id, fifo_state }
-    }
-}
-
-impl Future for ResponseFuture {
-    type Output = Result<(), zx::Status>;
-
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = self.fifo_state.lock().unwrap();
-        let request_state = state.map.get_mut(&self.request_id).unwrap();
-        if let Some(result) = request_state.result {
-            Poll::Ready(result.into())
-        } else {
-            request_state.waker.replace(context.waker().clone());
-            Poll::Pending
-        }
-    }
-}
-
-impl Drop for ResponseFuture {
-    fn drop(&mut self) {
-        self.fifo_state.lock().unwrap().map.remove(&self.request_id).unwrap();
-    }
-}
-
 /// Wraps a vmo-id. Will panic if you forget to detach.
 #[derive(Debug)]
 pub struct VmoId(AtomicU16);
 
 impl VmoId {
-    fn new(id: u16) -> Self {
+    pub fn new(id: u16) -> Self {
         Self(AtomicU16::new(id))
     }
 
-    /// Invalidates self and returns a new VmoId with the same underlying ID.
     pub fn take(&self) -> Self {
         Self(AtomicU16::new(self.0.swap(BLOCK_VMOID_INVALID, Ordering::Relaxed)))
     }
 
     pub fn is_valid(&self) -> bool {
-        self.0.load(Ordering::Relaxed) != BLOCK_VMOID_INVALID
+        self.id() != BLOCK_VMOID_INVALID
     }
 
-    /// Takes the ID.  The caller assumes responsibility for detaching.
     pub fn into_id(self) -> u16 {
         self.0.swap(BLOCK_VMOID_INVALID, Ordering::Relaxed)
     }
 
-    fn id(&self) -> u16 {
+    pub fn id(&self) -> u16 {
         self.0.load(Ordering::Relaxed)
     }
 }
-
-impl PartialEq for VmoId {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.load(Ordering::Relaxed) == other.0.load(Ordering::Relaxed)
-    }
-}
-
-impl Eq for VmoId {}
 
 impl Drop for VmoId {
     fn drop(&mut self) {
@@ -277,221 +117,494 @@ impl Drop for VmoId {
     }
 }
 
-/// Represents a client connection to a block device. This is a simplified version of the block.fidl
-/// interface.
 /// Most users will use the RemoteBlockClient instantiation of this trait.
-#[async_trait]
 pub trait BlockClient: Send + Sync {
-    /// Wraps AttachVmo from fuchsia.hardware.block::Block.
-    async fn attach_vmo(&self, vmo: &zx::Vmo) -> Result<VmoId, Error>;
-
+    /// Attaches the given VMO to the device.
+    fn attach_vmo<'a>(&'a self, vmo: &'a zx::Vmo) -> BoxFuture<'a, StorageResult<VmoId>>;
     /// Detaches the given vmo-id from the device.
-    async fn detach_vmo(&self, vmo_id: VmoId) -> Result<(), Error>;
-
+    fn detach_vmo<'a>(&'a self, vmo_id: VmoId) -> BoxFuture<'a, StorageResult<()>>;
     /// Reads from the device at |device_offset| into the given buffer slice.
-    async fn read_at(
-        &self,
-        buffer_slice: MutableBufferSlice<'_>,
+    fn read_at<'a>(
+        &'a self,
+        buffer_slice: MutableBufferSlice<'a>,
         device_offset: u64,
-    ) -> Result<(), Error>;
-
+    ) -> BoxFuture<'a, StorageResult<()>>;
     /// Writes the data in |buffer_slice| to the device.
-    async fn write_at(
-        &self,
-        buffer_slice: BufferSlice<'_>,
+    fn write_at<'a>(
+        &'a self,
+        buffer_slice: BufferSlice<'a>,
         device_offset: u64,
-    ) -> Result<(), Error>;
-
+    ) -> BoxFuture<'a, StorageResult<()>>;
     /// Sends a flush request to the underlying block device.
-    async fn flush(&self) -> Result<(), Error>;
-
+    fn flush<'a>(&'a self) -> BoxFuture<'a, StorageResult<()>>;
     /// Closes the fifo.
-    async fn close(&self) -> Result<(), Error>;
-
+    fn close<'a>(&'a self) -> BoxFuture<'a, StorageResult<()>>;
     /// Returns the block size of the device.
     fn block_size(&self) -> u32;
-
     /// Returns the size, in blocks, of the device.
     fn block_count(&self) -> u64;
-
     /// Returns true if the remote fifo is still connected.
     fn is_connected(&self) -> bool;
 }
 
-struct Common {
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct BlockFifoRequest {
+    pub txnid: u16,
+    pub vmoid: u16,
+    pub opcode: u32,
+    pub length: u64,
+    pub vmo_offset: u64,
+    pub dev_offset: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct BlockFifoResponse {
+    pub txnid: u16,
+    pub reserved0: u16,
+    pub status: i32,
+    pub count: u32,
+    pub reserved1: u32,
+    pub reserved2: u64,
+    pub reserved3: u64,
+}
+
+// An async wrapper over the raw 2018 block FIFO.  Upstream uses fasync::Fifo for this, but that
+// wrapper is not imported in this tree (fuchsia_async marks it PORT-BLOCKED), so the non-blocking
+// poll_read/poll_write are built directly on RWHandle -- the same primitive the ported Socket
+// wrapper uses.  This keeps the FIFO exchange from blocking an executor thread.
+struct AsyncFifo(RWHandle<zx::Fifo>);
+
+impl AsyncFifo {
+    fn new(fifo: zx::Fifo) -> Result<Self, zx::Status> {
+        Ok(AsyncFifo(RWHandle::new(fifo)?))
+    }
+
+    // Reads a single response, registering for wakeup if none is ready yet.
+    fn poll_read(&self, cx: &mut Context<'_>) -> Poll<Result<BlockFifoResponse, zx::Status>> {
+        ready!(self.0.poll_readable(cx))?;
+        let mut response = BlockFifoResponse::default();
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                &mut response as *mut BlockFifoResponse as *mut u8,
+                mem::size_of::<BlockFifoResponse>(),
+            )
+        };
+        loop {
+            match self.0.get_ref().read_old(bytes) {
+                Ok(_) => return Poll::Ready(Ok(response)),
+                Err(zx::Status::SHOULD_WAIT) => ready!(self.0.need_readable(cx)?),
+                Err(status) => return Poll::Ready(Err(status)),
+            }
+        }
+    }
+
+    // Writes as many of `requests` as the FIFO accepts, returning the element count written.
+    fn poll_write(
+        &self,
+        cx: &mut Context<'_>,
+        requests: &[BlockFifoRequest],
+    ) -> Poll<Result<usize, zx::Status>> {
+        ready!(self.0.poll_writable(cx))?;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                requests.as_ptr() as *const u8,
+                requests.len() * mem::size_of::<BlockFifoRequest>(),
+            )
+        };
+        loop {
+            match self.0.get_ref().write_old(bytes) {
+                // write_old reports bytes written; convert back to an element count.
+                Ok(written) => {
+                    return Poll::Ready(Ok(written / mem::size_of::<BlockFifoRequest>()))
+                }
+                Err(zx::Status::SHOULD_WAIT) => ready!(self.0.need_writable(cx)?),
+                Err(status) => return Poll::Ready(Err(status)),
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct RequestState {
+    // The block-server status once the response has been demultiplexed to this txnid.
+    result: Option<i32>,
+    waker: Option<Waker>,
+    // Set when the awaiting send() was cancelled while its response was still outstanding.  The
+    // txnid must not return to the pool until the poller drains that response, or a reused txnid
+    // could be matched to the stale response.
+    abandoned: bool,
+}
+
+// Shared state driving concurrent block I/O.  Upstream demultiplexes responses by request_id; the
+// 2018 server echoes the request's txnid instead and only has a fixed pool of them
+// (IOCTL_BLOCK_ALLOC_TXN, up to MAX_TXN_COUNT), so we hand txnids out of a free list and key the
+// in-flight map on txnid.  Multiple transactions are in flight at once and no lock is held across
+// the FIFO round-trip.
+struct FifoState {
+    // The async FIFO; taken once the client is terminated.
+    fifo: Option<AsyncFifo>,
+    // Txnids available for new transactions.
+    free_txnids: Vec<u16>,
+    // Tasks blocked because the txnid pool is exhausted (backpressure).
+    txnid_waiters: VecDeque<Waker>,
+    // Requests queued to be written to the FIFO.
+    queue: VecDeque<BlockFifoRequest>,
+    // In-flight transactions, keyed by txnid.
+    map: HashMap<u16, RequestState>,
+    // Waker for the FifoPoller.
+    poller_waker: Option<Waker>,
+}
+
+impl FifoState {
+    // Returns a txnid to the pool and wakes every task waiting for one.  Waiters only exist while
+    // the pool is exhausted; waking all of them (rather than a single one) ensures a cancelled or
+    // otherwise dead waker cannot strand a live waiter while a txnid is available.
+    fn release_txnid(&mut self, txnid: u16) {
+        self.free_txnids.push(txnid);
+        for waker in self.txnid_waiters.drain(..) {
+            waker.wake();
+        }
+    }
+
+    fn terminate(&mut self) {
+        self.fifo.take();
+        for (_, request_state) in self.map.iter_mut() {
+            request_state.result.get_or_insert(zx::Status::CANCELED.into_raw());
+            if let Some(waker) = request_state.waker.take() {
+                waker.wake();
+            }
+        }
+        for waker in self.txnid_waiters.drain(..) {
+            waker.wake();
+        }
+        if let Some(waker) = self.poller_waker.take() {
+            waker.wake();
+        }
+    }
+
+    // Writes queued requests to the FIFO.  Returns true if polling should terminate.
+    fn poll_send_requests(&mut self, cx: &mut Context<'_>) -> bool {
+        let fifo = match self.fifo.as_ref() {
+            Some(fifo) => fifo,
+            None => return true,
+        };
+        loop {
+            let slice = self.queue.as_slices().0;
+            if slice.is_empty() {
+                return false;
+            }
+            match fifo.poll_write(cx, slice) {
+                Poll::Ready(Ok(sent)) => {
+                    self.queue.drain(0..sent);
+                }
+                Poll::Ready(Err(_)) => {
+                    self.terminate();
+                    return true;
+                }
+                Poll::Pending => return false,
+            }
+        }
+    }
+}
+
+type FifoStateRef = Arc<Mutex<FifoState>>;
+
+// Owns a txnid for the lifetime of one transaction and guarantees its release even if the send()
+// future is cancelled.  On drop it reclaims the txnid immediately when the response has already
+// arrived (or was never sent), and otherwise marks the in-flight entry abandoned so the poller
+// reclaims the txnid once the outstanding response drains.
+struct Transaction {
+    txnid: u16,
+    fifo_state: FifoStateRef,
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        let mut state = self.fifo_state.lock().unwrap();
+        let reclaim = match state.map.get_mut(&self.txnid) {
+            Some(request_state) => {
+                if request_state.result.is_some() {
+                    true
+                } else {
+                    request_state.abandoned = true;
+                    request_state.waker = None;
+                    false
+                }
+            }
+            // Never entered the in-flight map (cancelled before the request was queued): no
+            // response will arrive, so reclaim immediately.
+            None => true,
+        };
+        if reclaim {
+            state.map.remove(&self.txnid);
+            state.release_txnid(self.txnid);
+        }
+    }
+}
+
+// Resolves once the FifoPoller has demultiplexed the response for the transaction's txnid.
+struct ResponseFuture<'a> {
+    transaction: &'a Transaction,
+}
+
+impl Future for ResponseFuture<'_> {
+    type Output = StorageResult<()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let txnid = self.transaction.txnid;
+        let mut state = self.transaction.fifo_state.lock().unwrap();
+        let request_state = state.map.get_mut(&txnid).unwrap();
+        if let Some(status) = request_state.result {
+            let status = zx::Status::from_raw(status);
+            if status == zx::Status::OK {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Ready(Err(storage_error(format!("block server status={}", status))))
+            }
+        } else {
+            request_state.waker.replace(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
+// Resolves to a free txnid, waiting if the pool is exhausted.
+struct AcquireTxnid {
+    fifo_state: FifoStateRef,
+}
+
+impl Future for AcquireTxnid {
+    type Output = StorageResult<u16>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut state = self.fifo_state.lock().unwrap();
+        if state.fifo.is_none() {
+            return Poll::Ready(Err(storage_error("block fifo closed")));
+        }
+        if let Some(txnid) = state.free_txnids.pop() {
+            Poll::Ready(Ok(txnid))
+        } else {
+            state.txnid_waiters.push_back(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
+// The single task that drives the FIFO: it flushes queued requests and reads responses, waking the
+// matching ResponseFuture by the echoed txnid.
+struct FifoPoller {
+    fifo_state: FifoStateRef,
+}
+
+impl Future for FifoPoller {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut state = self.fifo_state.lock().unwrap();
+        if state.poll_send_requests(cx) {
+            return Poll::Ready(());
+        }
+        loop {
+            // Reading returns an owned Poll so the borrow of state.fifo ends before we touch
+            // state.map / state.terminate below.
+            let poll = state.fifo.as_ref().unwrap().poll_read(cx);
+            match poll {
+                Poll::Ready(Ok(response)) => {
+                    let txnid = response.txnid;
+                    // If the txnid isn't in the map the transaction guard already reclaimed it, so
+                    // drop the response.  If the entry is present but abandoned, the awaiter was
+                    // cancelled: drain the stale response and return the txnid to the pool now that
+                    // the wire is clean for it.  Otherwise deliver the status to the awaiter.
+                    let reclaim = match state.map.get_mut(&txnid) {
+                        Some(request_state) => {
+                            if request_state.abandoned {
+                                true
+                            } else {
+                                request_state.result.replace(response.status);
+                                if let Some(waker) = request_state.waker.take() {
+                                    waker.wake();
+                                }
+                                false
+                            }
+                        }
+                        None => false,
+                    };
+                    if reclaim {
+                        state.map.remove(&txnid);
+                        state.release_txnid(txnid);
+                    }
+                }
+                Poll::Ready(Err(_)) => {
+                    state.terminate();
+                    return Poll::Ready(());
+                }
+                Poll::Pending => break,
+            }
+        }
+        state.poller_waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+pub struct RemoteBlockClient {
     block_size: u32,
     block_count: u64,
     fifo_state: FifoStateRef,
-    temp_vmo: futures::lock::Mutex<zx::Vmo>,
-    temp_vmo_id: VmoId,
+    connected: Mutex<bool>,
 }
 
-impl Common {
-    fn to_blocks(&self, bytes: u64) -> Result<u64, Error> {
-        ensure!(bytes % self.block_size as u64 == 0, "bad alignment");
+impl RemoteBlockClient {
+    /// Creates a client from the block FIFO and a pool of pre-allocated txnids (one per concurrent
+    /// transaction to allow).  Must be called on a fuchsia_async executor: it wraps the FIFO for
+    /// async I/O and spawns the response poller.
+    pub fn new(
+        fifo: zx::Fifo,
+        txnids: Vec<u16>,
+        block_size: u32,
+        block_count: u64,
+    ) -> StorageResult<Self> {
+        let fifo = AsyncFifo::new(fifo)
+            .map_err(|status| storage_error(format!("block fifo async wrap failed: {}", status)))?;
+        let fifo_state = Arc::new(Mutex::new(FifoState {
+            fifo: Some(fifo),
+            free_txnids: txnids,
+            txnid_waiters: VecDeque::new(),
+            queue: VecDeque::new(),
+            map: HashMap::new(),
+            poller_waker: None,
+        }));
+        fasync::Task::spawn(FifoPoller { fifo_state: fifo_state.clone() }).detach();
+        Ok(Self { block_size, block_count, fifo_state, connected: Mutex::new(true) })
+    }
+
+    fn to_blocks(&self, bytes: u64) -> StorageResult<u64> {
+        if bytes % self.block_size as u64 != 0 {
+            return Err(storage_error("bad alignment"));
+        }
         Ok(bytes / self.block_size as u64)
     }
 
-    // Sends the request and waits for the response.
-    async fn send(&self, mut request: BlockFifoRequest) -> Result<(), Error> {
-        let _guard = trace::async_enter!(
-            trace::generate_nonce(),
-            "storage",
-            "BlockOp",
-            "op" => op_code_str(request.op_code)
-        );
-        let (request_id, trace_flow_id) = {
+    // Sends a single-request transaction and awaits its response.  A distinct txnid is used per
+    // in-flight transaction so responses demultiplex without holding a lock across the round-trip.
+    async fn send(&self, mut request: BlockFifoRequest) -> StorageResult<()> {
+        let txnid = AcquireTxnid { fifo_state: self.fifo_state.clone() }.await?;
+        // From here the txnid is owned by `transaction`, whose Drop returns it to the pool (or
+        // defers reclaim to the poller) even if this future is cancelled.
+        let transaction = Transaction { txnid, fifo_state: self.fifo_state.clone() };
+        request.txnid = txnid;
+        // The 2018 server emits one response per txnid transaction when it sees BLOCKIO_TXN_END.
+        request.opcode = (request.opcode & BLOCKIO_OP_MASK) | BLOCKIO_TXN_END;
+        {
             let mut state = self.fifo_state.lock().unwrap();
             if state.fifo.is_none() {
-                // Fifo has been closed.
-                return Err(zx::Status::CANCELED.into());
+                return Err(storage_error("block fifo closed"));
             }
-            trace::duration!("storage", "BlockOp::start");
-            let request_id = state.next_request_id;
-            let trace_flow_id = generate_trace_flow_id(request_id);
-            state.next_request_id = state.next_request_id.overflowing_add(1).0;
-            assert!(
-                state.map.insert(request_id, RequestState::default()).is_none(),
-                "request id in use!"
-            );
-            request.request_id = request_id;
-            request.trace_flow_id = generate_trace_flow_id(request_id);
-            trace::flow_begin!("storage", "BlockOp", trace_flow_id);
+            state.map.insert(txnid, RequestState::default());
             state.queue.push_back(request);
             if let Some(waker) = state.poller_waker.clone() {
                 state.poll_send_requests(&mut Context::from_waker(&waker));
             }
-            (request_id, trace_flow_id)
-        };
-        ResponseFuture::new(self.fifo_state.clone(), request_id).await?;
-        trace::duration!("storage", "BlockOp::end");
-        trace::flow_end!("storage", "BlockOp", trace_flow_id);
-        Ok(())
+        }
+        ResponseFuture { transaction: &transaction }.await
     }
 }
 
-impl Common {
-    fn new(
-        fifo: fasync::Fifo<BlockFifoResponse, BlockFifoRequest>,
-        info: &block::BlockInfo,
-        temp_vmo: zx::Vmo,
-        temp_vmo_id: VmoId,
-    ) -> Self {
-        let fifo_state = Arc::new(Mutex::new(FifoState { fifo: Some(fifo), ..Default::default() }));
-        fasync::Task::spawn(FifoPoller { fifo_state: fifo_state.clone() }).detach();
-        Self {
-            block_size: info.block_size,
-            block_count: info.block_count,
-            fifo_state,
-            temp_vmo: futures::lock::Mutex::new(temp_vmo),
-            temp_vmo_id,
-        }
+impl Drop for RemoteBlockClient {
+    fn drop(&mut self) {
+        // If the client is dropped without close(), terminate so the detached poller task and the
+        // FIFO handle don't leak: this takes the FIFO (closing it) and wakes the poller, which
+        // then completes and releases its FifoState reference.  Idempotent with close().
+        self.fifo_state.lock().unwrap().terminate();
     }
+}
 
-    async fn detach_vmo(&self, vmo_id: VmoId) -> Result<(), Error> {
-        self.send(BlockFifoRequest {
-            op_code: BLOCKIO_CLOSE_VMO,
-            vmoid: vmo_id.into_id(),
-            ..Default::default()
+impl BlockClient for RemoteBlockClient {
+    // Attaching registers a VMO handle with the block server, which takes IOCTL_BLOCK_ATTACH_VMO
+    // on the device fd.  A FIFO carries fixed-size records and cannot transfer a handle, and this
+    // client holds only the FIFO, so the caller has to attach through the fd it opened the device
+    // with.  Detaching is a FIFO opcode because releasing a vmoid needs no handle.
+    fn attach_vmo<'a>(&'a self, _vmo: &'a zx::Vmo) -> BoxFuture<'a, StorageResult<VmoId>> {
+        Box::pin(async {
+            Err(storage_error("attach_vmo needs the device fd: use BlockDeviceFile::attach_vmo"))
         })
-        .await
     }
 
-    async fn read_at(
-        &self,
-        buffer_slice: MutableBufferSlice<'_>,
+    fn detach_vmo<'a>(&'a self, vmo_id: VmoId) -> BoxFuture<'a, StorageResult<()>> {
+        Box::pin(async move {
+            self.send(BlockFifoRequest {
+                vmoid: vmo_id.into_id(),
+                opcode: BLOCKIO_CLOSE_VMO,
+                ..BlockFifoRequest::default()
+            })
+            .await
+        })
+    }
+
+    fn read_at<'a>(
+        &'a self,
+        buffer_slice: MutableBufferSlice<'a>,
         device_offset: u64,
-    ) -> Result<(), Error> {
-        match buffer_slice {
-            MutableBufferSlice::VmoId { vmo_id, offset, length } => {
-                self.send(BlockFifoRequest {
-                    op_code: BLOCKIO_READ,
-                    vmoid: vmo_id.id(),
-                    block_count: self.to_blocks(length)?.try_into()?,
-                    vmo_block: self.to_blocks(offset)?,
-                    device_block: self.to_blocks(device_offset)?,
-                    ..Default::default()
-                })
-                .await?
-            }
-            MutableBufferSlice::Memory(mut slice) => {
-                let temp_vmo = self.temp_vmo.lock().await;
-                let mut device_block = self.to_blocks(device_offset)?;
-                loop {
-                    let to_do = std::cmp::min(TEMP_VMO_SIZE, slice.len());
-                    let block_count = self.to_blocks(to_do as u64)? as u32;
+    ) -> BoxFuture<'a, StorageResult<()>> {
+        Box::pin(async move {
+            match buffer_slice {
+                MutableBufferSlice::VmoId { vmo_id, offset, length } => {
                     self.send(BlockFifoRequest {
-                        op_code: BLOCKIO_READ,
-                        vmoid: self.temp_vmo_id.id(),
-                        block_count: block_count,
-                        vmo_block: 0,
-                        device_block: device_block,
-                        ..Default::default()
+                        vmoid: vmo_id.id(),
+                        opcode: BLOCKIO_READ,
+                        length: self.to_blocks(length)?,
+                        vmo_offset: self.to_blocks(offset)?,
+                        dev_offset: self.to_blocks(device_offset)?,
+                        ..BlockFifoRequest::default()
                     })
-                    .await?;
-                    temp_vmo.read(&mut slice[..to_do], 0)?;
-                    if to_do == slice.len() {
-                        break;
-                    }
-                    device_block += block_count as u64;
-                    slice = &mut slice[to_do..];
+                    .await
+                }
+                MutableBufferSlice::Memory(_) => {
+                    Err(storage_error("remote memory slices require a temporary VMO"))
                 }
             }
-        }
-        Ok(())
+        })
     }
 
-    async fn write_at(
-        &self,
-        buffer_slice: BufferSlice<'_>,
+    fn write_at<'a>(
+        &'a self,
+        buffer_slice: BufferSlice<'a>,
         device_offset: u64,
-    ) -> Result<(), Error> {
-        match buffer_slice {
-            BufferSlice::VmoId { vmo_id, offset, length } => {
-                self.send(BlockFifoRequest {
-                    op_code: BLOCKIO_WRITE,
-                    vmoid: vmo_id.id(),
-                    block_count: self.to_blocks(length)?.try_into()?,
-                    vmo_block: self.to_blocks(offset)?,
-                    device_block: self.to_blocks(device_offset)?,
-                    ..Default::default()
-                })
-                .await?;
-            }
-            BufferSlice::Memory(mut slice) => {
-                let temp_vmo = self.temp_vmo.lock().await;
-                let mut device_block = self.to_blocks(device_offset)?;
-                loop {
-                    let to_do = std::cmp::min(TEMP_VMO_SIZE, slice.len());
-                    let block_count = self.to_blocks(to_do as u64)? as u32;
-                    temp_vmo.write(&slice[..to_do], 0)?;
+    ) -> BoxFuture<'a, StorageResult<()>> {
+        Box::pin(async move {
+            match buffer_slice {
+                BufferSlice::VmoId { vmo_id, offset, length } => {
                     self.send(BlockFifoRequest {
-                        op_code: BLOCKIO_WRITE,
-                        vmoid: self.temp_vmo_id.id(),
-                        block_count: block_count,
-                        vmo_block: 0,
-                        device_block: device_block,
-                        ..Default::default()
+                        vmoid: vmo_id.id(),
+                        opcode: BLOCKIO_WRITE,
+                        length: self.to_blocks(length)?,
+                        vmo_offset: self.to_blocks(offset)?,
+                        dev_offset: self.to_blocks(device_offset)?,
+                        ..BlockFifoRequest::default()
                     })
-                    .await?;
-                    if to_do == slice.len() {
-                        break;
-                    }
-                    device_block += block_count as u64;
-                    slice = &slice[to_do..];
+                    .await
+                }
+                BufferSlice::Memory(_) => {
+                    Err(storage_error("remote memory slices require a temporary VMO"))
                 }
             }
-        }
-        Ok(())
+        })
     }
 
-    async fn flush(&self) -> Result<(), Error> {
-        self.send(BlockFifoRequest {
-            op_code: BLOCKIO_FLUSH,
-            vmoid: BLOCK_VMOID_INVALID,
-            ..Default::default()
+    fn flush<'a>(&'a self) -> BoxFuture<'a, StorageResult<()>> {
+        // The 2018 block server does not implement BLOCKIO_FLUSH and fails the transaction
+        // with ZX_ERR_IO, so flush is a no-op as in upstream's RemoteBlockClient.
+        Box::pin(async { Ok(()) })
+    }
+
+    fn close<'a>(&'a self) -> BoxFuture<'a, StorageResult<()>> {
+        Box::pin(async move {
+            *self.connected.lock().unwrap() = false;
+            // Drop the FIFO and wake the poller so it finishes; any in-flight waiters get CANCELED.
+            self.fifo_state.lock().unwrap().terminate();
+            Ok(())
         })
-        .await
     }
 
     fn block_size(&self) -> u32 {
@@ -503,681 +616,381 @@ impl Common {
     }
 
     fn is_connected(&self) -> bool {
-        self.fifo_state.lock().unwrap().fifo.is_some()
+        *self.connected.lock().unwrap()
     }
 }
 
-impl Drop for Common {
-    fn drop(&mut self) {
-        // It's OK to leak the VMO id because the server will dump all VMOs when the fifo is torn
-        // down.
-        self.temp_vmo_id.take().into_id();
-        self.fifo_state.lock().unwrap().terminate();
-    }
-}
-
-/// RemoteBlockClient is a BlockClient that communicates with a real block device over FIDL.
-pub struct RemoteBlockClient {
-    remote: block::BlockProxy,
-    common: Common,
-}
-
-impl RemoteBlockClient {
-    /// Returns a connection to a remote block device via the given channel.
-    pub async fn new(channel: zx::Channel) -> Result<Self, Error> {
-        let remote = block::BlockProxy::new(fasync::Channel::from_channel(channel)?);
-        let (status, maybe_info) = remote.get_info().await?;
-        let info = maybe_info.ok_or(zx::Status::from_raw(status))?;
-        let (status, maybe_fifo) = remote.get_fifo().await?;
-        let fifo = fasync::Fifo::from_fifo(maybe_fifo.ok_or(zx::Status::from_raw(status))?)?;
-        let temp_vmo = zx::Vmo::create(TEMP_VMO_SIZE as u64)?;
-        let (status, maybe_vmo_id) =
-            remote.attach_vmo(temp_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?).await?;
-        let vmo_id = VmoId::new(maybe_vmo_id.ok_or(zx::Status::from_raw(status))?.id);
-        Ok(RemoteBlockClient { remote, common: Common::new(fifo, &info, temp_vmo, vmo_id) })
-    }
-}
-
-#[async_trait]
-impl BlockClient for RemoteBlockClient {
-    async fn attach_vmo(&self, vmo: &zx::Vmo) -> Result<VmoId, Error> {
-        let (status, maybe_vmo_id) =
-            self.remote.attach_vmo(vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?).await?;
-        Ok(VmoId::new(maybe_vmo_id.ok_or(zx::Status::from_raw(status))?.id))
-    }
-
-    async fn detach_vmo(&self, vmo_id: VmoId) -> Result<(), Error> {
-        self.common.detach_vmo(vmo_id).await
-    }
-
-    async fn read_at(
-        &self,
-        buffer_slice: MutableBufferSlice<'_>,
-        device_offset: u64,
-    ) -> Result<(), Error> {
-        self.common.read_at(buffer_slice, device_offset).await
-    }
-
-    async fn write_at(
-        &self,
-        buffer_slice: BufferSlice<'_>,
-        device_offset: u64,
-    ) -> Result<(), Error> {
-        self.common.write_at(buffer_slice, device_offset).await
-    }
-
-    async fn flush(&self) -> Result<(), Error> {
-        self.common.flush().await
-    }
-
-    async fn close(&self) -> Result<(), Error> {
-        // It's OK to leak the VMO id because the server will dump all VMOs when the fifo is torn
-        // down.
-        self.common.temp_vmo_id.take().into_id();
-        zx::Status::ok(self.remote.close_fifo().await?)?;
-        Ok(())
-    }
-
-    fn block_size(&self) -> u32 {
-        self.common.block_size()
-    }
-
-    fn block_count(&self) -> u64 {
-        self.common.block_count()
-    }
-
-    fn is_connected(&self) -> bool {
-        self.common.is_connected()
-    }
-}
-
-pub struct RemoteBlockClientSync {
-    remote: block::BlockSynchronousProxy,
-    common: Common,
-}
-
-impl RemoteBlockClientSync {
-    /// Returns a connection to a remote block device via the given channel, but spawns a separate
-    /// thread for polling the fifo which makes it work in cases where no executor is configured for
-    /// the calling thread.
-    pub fn new(channel: zx::Channel) -> Result<Self, Error> {
-        let remote = block::BlockSynchronousProxy::new(channel);
-        let (status, maybe_info) = remote.get_info(zx::Time::INFINITE)?;
-        let info = maybe_info.ok_or(zx::Status::from_raw(status))?;
-        let (status, maybe_fifo) = remote.get_fifo(zx::Time::INFINITE)?;
-        let fifo = maybe_fifo.ok_or(zx::Status::from_raw(status))?;
-        let temp_vmo = zx::Vmo::create(TEMP_VMO_SIZE as u64)?;
-        let (status, maybe_vmo_id) = remote
-            .attach_vmo(temp_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?, zx::Time::INFINITE)?;
-        let vmo_id = VmoId::new(maybe_vmo_id.ok_or(zx::Status::from_raw(status))?.id);
-
-        // The fifo needs to be instantiated from the thread that has the executor as that's where
-        // the fifo registers for notifications to be delivered.
-        let (sender, receiver) = oneshot::channel::<Result<Self, Error>>();
-        std::thread::spawn(move || {
-            let mut executor = fasync::LocalExecutor::new().expect("failed to create executor");
-            match fasync::Fifo::from_fifo(fifo) {
-                Ok(fifo) => {
-                    let common = Common::new(fifo, &info, temp_vmo, vmo_id);
-                    let fifo_state = common.fifo_state.clone();
-                    let _ = sender.send(Ok(RemoteBlockClientSync { remote, common }));
-                    executor.run_singlethreaded(FifoPoller { fifo_state });
-                }
-                Err(e) => {
-                    let _ = sender.send(Err(e.into()));
-                }
-            }
-        });
-        block_on(receiver)?
-    }
-
-    pub fn attach_vmo(&self, vmo: &zx::Vmo) -> Result<VmoId, Error> {
-        let (status, maybe_vmo_id) = self
-            .remote
-            .attach_vmo(vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?, zx::Time::INFINITE)?;
-        Ok(VmoId::new(maybe_vmo_id.ok_or(zx::Status::from_raw(status))?.id))
-    }
-
-    pub fn detach_vmo(&self, vmo_id: VmoId) -> Result<(), Error> {
-        block_on(self.common.detach_vmo(vmo_id))
-    }
-
-    pub fn read_at(
-        &self,
-        buffer_slice: MutableBufferSlice<'_>,
-        device_offset: u64,
-    ) -> Result<(), Error> {
-        block_on(self.common.read_at(buffer_slice, device_offset))
-    }
-
-    pub fn write_at(&self, buffer_slice: BufferSlice<'_>, device_offset: u64) -> Result<(), Error> {
-        block_on(self.common.write_at(buffer_slice, device_offset))
-    }
-
-    pub fn flush(&self) -> Result<(), Error> {
-        block_on(self.common.flush())
-    }
-
-    pub fn close(&self) -> Result<(), Error> {
-        // It's OK to leak the VMO id because the server will dump all VMOs when the fifo is torn
-        // down.
-        self.common.temp_vmo_id.take().into_id();
-        zx::Status::ok(self.remote.close_fifo(zx::Time::INFINITE)?)?;
-        Ok(())
-    }
-
-    pub fn block_size(&self) -> u32 {
-        self.common.block_size()
-    }
-
-    pub fn block_count(&self) -> u64 {
-        self.common.block_count()
-    }
-
-    pub fn is_connected(&self) -> bool {
-        self.common.is_connected()
-    }
-}
-
-impl Drop for RemoteBlockClientSync {
-    fn drop(&mut self) {
-        // Ignore errors here as there is not much we can do about it.
-        let _ = self.close();
-    }
-}
-
-// FifoPoller is a future responsible for sending and receiving from the fifo.
-struct FifoPoller {
-    fifo_state: FifoStateRef,
-}
-
-impl Future for FifoPoller {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state_lock = self.fifo_state.lock().unwrap();
-        let state = state_lock.deref_mut(); // So that we can split the borrow.
-
-        // Send requests.
-        if state.poll_send_requests(context) {
-            return Poll::Ready(());
-        }
-
-        // Receive responses.
-        let fifo = state.fifo.as_ref().unwrap(); // Safe because poll_send_requests checks.
-        while let Poll::Ready(result) = fifo.read(context) {
-            match result {
-                Ok(Some(response)) => {
-                    let request_id = response.request_id;
-                    // If the request isn't in the map, assume that it's a cancelled read.
-                    if let Some(request_state) = state.map.get_mut(&request_id) {
-                        request_state.result.replace(zx::Status::from_raw(response.status));
-                        if let Some(waker) = request_state.waker.take() {
-                            waker.wake();
-                        }
-                    }
-                }
-                _ => {
-                    state.terminate();
-                    return Poll::Ready(());
-                }
-            }
-        }
-
-        state.poller_waker = Some(context.waker().clone());
-        Poll::Pending
-    }
-}
+// Upstream also provides RemoteBlockClientSync, which wraps the async client with a dedicated
+// FifoPoller thread so std::io callers can use it synchronously. 2018 Fxfs drives the async
+// BlockClient directly, so the synchronous wrapper is not ported.
 
 #[cfg(test)]
 mod tests {
-    use {
-        super::{
-            BlockClient, BlockFifoRequest, BlockFifoResponse, BufferSlice, MutableBufferSlice,
-            RemoteBlockClient, RemoteBlockClientSync,
-        },
-        fidl_fuchsia_hardware_block::{self as block, BlockRequest},
-        fuchsia_async::{self as fasync, FifoReadable, FifoWritable},
-        fuchsia_zircon as zx,
-        futures::{
-            future::{AbortHandle, Abortable, TryFutureExt},
-            join,
-            stream::{futures_unordered::FuturesUnordered, StreamExt},
-        },
-        ramdevice_client::RamdiskClient,
+    use super::{
+        testing::FakeBlockClient, BlockClient, BlockFifoRequest, BlockFifoResponse, BoxFuture,
+        BufferSlice, Cache, MutableBufferSlice, RemoteBlockClient, StorageResult, VmoId,
+        BLOCKIO_CLOSE_VMO, BLOCKIO_TXN_END, BLOCKIO_WRITE, BLOCK_FIFO_MAX_DEPTH,
+        BLOCK_VMOID_INVALID,
     };
+    use fuchsia_async::{self as fasync, ReadableHandle, RWHandle};
+    use fuchsia_zircon as zx;
+    use futures::executor::block_on;
+    use futures::future::poll_fn;
+    use std::future::Future;
+    use std::mem;
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
 
-    const RAMDISK_BLOCK_SIZE: u64 = 1024;
-    const RAMDISK_BLOCK_COUNT: u64 = 1024;
+    const TEST_BLOCK_SIZE: u32 = 512;
+    const TEST_BLOCK_COUNT: u64 = 16;
 
-    pub async fn make_ramdisk() -> (RamdiskClient, RemoteBlockClient) {
-        ramdevice_client::wait_for_device(
-            "/dev/sys/platform/00:00:2d/ramctl",
-            std::time::Duration::from_secs(10),
-        )
-        .expect("ramctl did not appear");
-        let ramdisk = RamdiskClient::create(RAMDISK_BLOCK_SIZE, RAMDISK_BLOCK_COUNT)
-            .expect("RamdiskClient::create failed");
-        let remote_block_device =
-            RemoteBlockClient::new(ramdisk.open().expect("ramdisk.open failed"))
-                .await
-                .expect("new failed");
-        assert_eq!(remote_block_device.block_size(), 1024);
-        (ramdisk, remote_block_device)
-    }
+    // The peer end of a block FIFO, standing in for the 2018 block server.  Requests are read
+    // asynchronously so a test can observe every request that is in flight before answering any of
+    // them, and responses are written in whatever order the test chooses -- which is how the
+    // demultiplexing the client does can be exercised without a real block device.
+    struct FakeBlockServer(RWHandle<zx::Fifo>);
 
-    #[fasync::run_singlethreaded(test)]
-    async fn test_against_ram_disk() {
-        let (_ramdisk, remote_block_device) = make_ramdisk().await;
-
-        let stats_before =
-            remote_block_device.remote.get_stats(false).await.expect("get_stats failed");
-        assert_eq!(stats_before.0, zx::Status::OK.into_raw());
-        let stats_before = stats_before.1.expect("Processing get_stats result failed");
-
-        let vmo = zx::Vmo::create(131072).expect("Vmo::create failed");
-        vmo.write(b"hello", 5).expect("vmo.write failed");
-        let vmo_id = remote_block_device.attach_vmo(&vmo).await.expect("attach_vmo failed");
-        remote_block_device
-            .write_at(BufferSlice::new_with_vmo_id(&vmo_id, 0, 1024), 0)
-            .await
-            .expect("write_at failed");
-        remote_block_device
-            .read_at(MutableBufferSlice::new_with_vmo_id(&vmo_id, 1024, 2048), 0)
-            .await
-            .expect("read_at failed");
-        let mut buf: [u8; 5] = Default::default();
-        vmo.read(&mut buf, 1029).expect("vmo.read failed");
-        assert_eq!(&buf, b"hello");
-        remote_block_device.detach_vmo(vmo_id).await.expect("detach_vmo failed");
-
-        // check that the stats are what we expect them to be
-        let stats_after =
-            remote_block_device.remote.get_stats(false).await.expect("get_stats failed");
-        assert_eq!(stats_after.0, zx::Status::OK.into_raw());
-        let stats_after = stats_after.1.expect("Processing get_stats result failed");
-        // write stats
-        assert_eq!(
-            stats_before.write.success.total_calls + 1,
-            stats_after.write.success.total_calls
-        );
-        assert_eq!(
-            stats_before.write.success.bytes_transferred + 1024,
-            stats_after.write.success.bytes_transferred
-        );
-        assert_eq!(stats_before.write.failure.total_calls, stats_after.write.failure.total_calls);
-        // read stats
-        assert_eq!(stats_before.read.success.total_calls + 1, stats_after.read.success.total_calls);
-        assert_eq!(
-            stats_before.read.success.bytes_transferred + 2048,
-            stats_after.read.success.bytes_transferred
-        );
-        assert_eq!(stats_before.read.failure.total_calls, stats_after.read.failure.total_calls);
-    }
-
-    #[fasync::run_singlethreaded(test)]
-    async fn test_against_ram_disk_with_flush() {
-        let (_ramdisk, remote_block_device) = make_ramdisk().await;
-
-        let stats_before =
-            remote_block_device.remote.get_stats(false).await.expect("get_stats failed");
-        assert_eq!(stats_before.0, zx::Status::OK.into_raw());
-        let stats_before = stats_before.1.expect("Processing get_stats result failed");
-
-        let vmo = zx::Vmo::create(131072).expect("Vmo::create failed");
-        vmo.write(b"hello", 5).expect("vmo.write failed");
-        let vmo_id = remote_block_device.attach_vmo(&vmo).await.expect("attach_vmo failed");
-        remote_block_device
-            .write_at(BufferSlice::new_with_vmo_id(&vmo_id, 0, 1024), 0)
-            .await
-            .expect("write_at failed");
-        remote_block_device.flush().await.expect("flush failed");
-        remote_block_device
-            .read_at(MutableBufferSlice::new_with_vmo_id(&vmo_id, 1024, 2048), 0)
-            .await
-            .expect("read_at failed");
-        let mut buf: [u8; 5] = Default::default();
-        vmo.read(&mut buf, 1029).expect("vmo.read failed");
-        assert_eq!(&buf, b"hello");
-        remote_block_device.detach_vmo(vmo_id).await.expect("detach_vmo failed");
-
-        // check that the stats are what we expect them to be
-        let stats_after =
-            remote_block_device.remote.get_stats(false).await.expect("get_stats failed");
-        assert_eq!(stats_after.0, zx::Status::OK.into_raw());
-        let stats_after = stats_after.1.expect("Processing get_stats result failed");
-        // write stats
-        assert_eq!(
-            stats_before.write.success.total_calls + 1,
-            stats_after.write.success.total_calls
-        );
-        assert_eq!(
-            stats_before.write.success.bytes_transferred + 1024,
-            stats_after.write.success.bytes_transferred
-        );
-        assert_eq!(stats_before.write.failure.total_calls, stats_after.write.failure.total_calls);
-        // flush stats
-        assert_eq!(
-            stats_before.flush.success.total_calls + 1,
-            stats_after.flush.success.total_calls
-        );
-        assert_eq!(stats_before.flush.failure.total_calls, stats_after.flush.failure.total_calls);
-        // read stats
-        assert_eq!(stats_before.read.success.total_calls + 1, stats_after.read.success.total_calls);
-        assert_eq!(
-            stats_before.read.success.bytes_transferred + 2048,
-            stats_after.read.success.bytes_transferred
-        );
-        assert_eq!(stats_before.read.failure.total_calls, stats_after.read.failure.total_calls);
-    }
-
-    #[fasync::run_singlethreaded(test)]
-    async fn test_alignment() {
-        let (_ramdisk, remote_block_device) = make_ramdisk().await;
-        let vmo = zx::Vmo::create(131072).expect("Vmo::create failed");
-        let vmo_id = remote_block_device.attach_vmo(&vmo).await.expect("attach_vmo failed");
-        remote_block_device
-            .write_at(BufferSlice::new_with_vmo_id(&vmo_id, 0, 1024), 1)
-            .await
-            .expect_err("expected failure due to bad alignment");
-        remote_block_device.detach_vmo(vmo_id).await.expect("detach_vmo failed");
-    }
-
-    #[fasync::run_singlethreaded(test)]
-    async fn test_parallel_io() {
-        let (_ramdisk, remote_block_device) = make_ramdisk().await;
-        let vmo = zx::Vmo::create(131072).expect("Vmo::create failed");
-        let vmo_id = remote_block_device.attach_vmo(&vmo).await.expect("attach_vmo failed");
-        let mut reads = Vec::new();
-        for _ in 0..1024 {
-            reads.push(
-                remote_block_device
-                    .read_at(MutableBufferSlice::new_with_vmo_id(&vmo_id, 0, 1024), 0)
-                    .inspect_err(|e| panic!("read should have succeeded: {}", e)),
-            );
-        }
-        futures::future::join_all(reads).await;
-        remote_block_device.detach_vmo(vmo_id).await.expect("detach_vmo failed");
-    }
-
-    #[fasync::run_singlethreaded(test)]
-    async fn test_closed_device() {
-        let (ramdisk, remote_block_device) = make_ramdisk().await;
-        let vmo = zx::Vmo::create(131072).expect("Vmo::create failed");
-        let vmo_id = remote_block_device.attach_vmo(&vmo).await.expect("attach_vmo failed");
-        let mut reads = Vec::new();
-        for _ in 0..1024 {
-            reads.push(
-                remote_block_device
-                    .read_at(MutableBufferSlice::new_with_vmo_id(&vmo_id, 0, 1024), 0),
-            );
-        }
-        assert!(remote_block_device.is_connected());
-        let _ = futures::join!(futures::future::join_all(reads), async {
-            ramdisk.destroy().expect("ramdisk.destroy failed")
-        });
-        // Destroying the ramdisk is asynchronous. Keep issuing reads until they start failing.
-        while remote_block_device
-            .read_at(MutableBufferSlice::new_with_vmo_id(&vmo_id, 0, 1024), 0)
-            .await
-            .is_ok()
-        {}
-
-        // Sometimes the FIFO will start rejecting requests before FIFO is actually closed, so we
-        // get false-positives from is_connected.
-        while remote_block_device.is_connected() {
-            // Sleep for a bit to minimise lock contention.
-            fasync::Timer::new(fasync::Time::after(zx::Duration::from_millis(500))).await;
+    impl FakeBlockServer {
+        // Reads one request, waiting until the client sends it.
+        async fn next_request(&self) -> BlockFifoRequest {
+            poll_fn(|cx: &mut Context<'_>| self.poll_next_request(cx)).await
         }
 
-        // But once is_connected goes negative, it should stay negative.
-        assert_eq!(remote_block_device.is_connected(), false);
-        let _ = remote_block_device.detach_vmo(vmo_id).await;
-    }
-
-    #[fasync::run_singlethreaded(test)]
-    async fn test_cancelled_reads() {
-        let (_ramdisk, remote_block_device) = make_ramdisk().await;
-        let vmo = zx::Vmo::create(131072).expect("Vmo::create failed");
-        let vmo_id = remote_block_device.attach_vmo(&vmo).await.expect("attach_vmo failed");
-        {
-            let mut reads = FuturesUnordered::new();
-            for _ in 0..1024 {
-                reads.push(
-                    remote_block_device
-                        .read_at(MutableBufferSlice::new_with_vmo_id(&vmo_id, 0, 1024), 0),
-                );
+        fn poll_next_request(&self, cx: &mut Context<'_>) -> Poll<BlockFifoRequest> {
+            match self.0.poll_readable(cx) {
+                Poll::Ready(Ok(_)) => (),
+                Poll::Ready(Err(status)) => panic!("fifo not readable: {}", status),
+                Poll::Pending => return Poll::Pending,
             }
-            // Read the first 500 results and then dump the rest.
-            for _ in 0..500 {
-                reads.next().await;
-            }
-        }
-        remote_block_device.detach_vmo(vmo_id).await.expect("detach_vmo failed");
-    }
-
-    #[fasync::run_singlethreaded(test)]
-    async fn test_parallel_large_read_and_write_with_memory_succeds() {
-        let (_ramdisk, remote_block_device) = make_ramdisk().await;
-        let remote_block_device_ref = &remote_block_device;
-        let test_one = |offset, len, fill| async move {
-            let buf = vec![fill; len];
-            remote_block_device_ref
-                .write_at(buf[..].into(), offset)
-                .await
-                .expect("write_at failed");
-            // Read back an extra block either side.
-            let mut read_buf = vec![0u8; len + 2 * RAMDISK_BLOCK_SIZE as usize];
-            remote_block_device_ref
-                .read_at(read_buf.as_mut_slice().into(), offset - RAMDISK_BLOCK_SIZE)
-                .await
-                .expect("read_at failed");
-            assert_eq!(
-                &read_buf[0..RAMDISK_BLOCK_SIZE as usize],
-                &[0; RAMDISK_BLOCK_SIZE as usize][..]
-            );
-            assert_eq!(
-                &read_buf[RAMDISK_BLOCK_SIZE as usize..RAMDISK_BLOCK_SIZE as usize + len],
-                &buf[..]
-            );
-            assert_eq!(
-                &read_buf[RAMDISK_BLOCK_SIZE as usize + len..],
-                &[0; RAMDISK_BLOCK_SIZE as usize][..]
-            );
-        };
-        const WRITE_LEN: usize = super::TEMP_VMO_SIZE * 3 + RAMDISK_BLOCK_SIZE as usize;
-        join!(
-            test_one(RAMDISK_BLOCK_SIZE, WRITE_LEN, 0xa3u8),
-            test_one(2 * RAMDISK_BLOCK_SIZE + WRITE_LEN as u64, WRITE_LEN, 0x7fu8)
-        );
-    }
-
-    // Implements dummy server which can be used by test cases to verify whether
-    // channel messages and fifo operations are being received - by using set_channel_handler or
-    // set_fifo_hander respectively
-    struct FakeBlockServer<'a> {
-        server_channel: Option<zx::Channel>,
-        channel_handler: Box<dyn Fn(&BlockRequest) -> bool + 'a>,
-        fifo_handler: Box<dyn Fn(BlockFifoRequest) -> BlockFifoResponse + 'a>,
-    }
-
-    impl<'a> FakeBlockServer<'a> {
-        // Creates a new FakeBlockServer given a channel to listen on.
-        //
-        // 'channel_handler' and 'fifo_handler' closures allow for customizing the way how the server
-        // handles requests received from channel or the fifo respectfully.
-        //
-        // 'channel_handler' receives a message before it is handled by the default implementation
-        // and can return 'true' to indicate all processing is done and no further processing of
-        // that message is required
-        //
-        // 'fifo_handler' takes as input a BlockFifoRequest and produces a response which the
-        // FakeBlockServer will send over the fifo.
-        fn new(
-            server_channel: zx::Channel,
-            channel_handler: impl Fn(&BlockRequest) -> bool + 'a,
-            fifo_handler: impl Fn(BlockFifoRequest) -> BlockFifoResponse + 'a,
-        ) -> FakeBlockServer<'a> {
-            FakeBlockServer {
-                server_channel: Some(server_channel),
-                channel_handler: Box::new(channel_handler),
-                fifo_handler: Box::new(fifo_handler),
-            }
-        }
-
-        // Runs the server
-        async fn run(&mut self) {
-            let server = fidl::endpoints::ServerEnd::<block::BlockMarker>::new(
-                self.server_channel.take().unwrap(),
-            );
-
-            // Set up a mock server.
-            let (server_fifo, client_fifo) =
-                zx::Fifo::create(16, std::mem::size_of::<BlockFifoRequest>())
-                    .expect("Fifo::create failed");
-            let maybe_server_fifo = std::sync::Mutex::new(Some(client_fifo));
-
-            let (fifo_future_abort, fifo_future_abort_registration) = AbortHandle::new_pair();
-            let fifo_future = Abortable::new(
-                async {
-                    let fifo = fasync::Fifo::from_fifo(server_fifo).expect("from_fifo failed");
-                    while let Some(request) = fifo.read_entry().await.expect("read_entry failed") {
-                        let response = self.fifo_handler.as_ref()(request);
-                        fifo.write_entries(std::slice::from_ref(&response))
-                            .await
-                            .expect("write_entries failed");
+            let mut bytes = [0u8; mem::size_of::<BlockFifoRequest>()];
+            loop {
+                match self.0.get_ref().read_old(&mut bytes) {
+                    Ok(_) => {
+                        // The FIFO carries the request as plain bytes; both ends agree on the
+                        // repr(C) layout, so reinterpret rather than field-by-field decode.
+                        return Poll::Ready(unsafe {
+                            std::ptr::read_unaligned(bytes.as_ptr() as *const BlockFifoRequest)
+                        });
                     }
-                },
-                fifo_future_abort_registration,
-            );
+                    Err(zx::Status::SHOULD_WAIT) => match self.0.need_readable(cx) {
+                        Poll::Ready(Ok(())) => (),
+                        Poll::Ready(Err(status)) => panic!("fifo wait failed: {}", status),
+                        Poll::Pending => return Poll::Pending,
+                    },
+                    Err(status) => panic!("fifo read failed: {}", status),
+                }
+            }
+        }
 
-            let channel_future = async {
-                server
-                    .into_stream()
-                    .expect("into_stream failed")
-                    .for_each(|request| async {
-                        let request = request.expect("unexpected fidl error");
+        // Waits for the next request while also driving `blocked`, which must make progress before
+        // that request can be sent.  A transaction blocked on the txnid pool is woken by the
+        // poller rather than by the test task, so it has to be polled again after the wakeup or
+        // its request is never queued.
+        async fn next_request_while_polling(
+            &self,
+            blocked: &mut BoxFuture<'_, StorageResult<()>>,
+        ) -> BlockFifoRequest {
+            poll_fn(|cx: &mut Context<'_>| {
+                assert!(blocked.as_mut().poll(cx).is_pending());
+                self.poll_next_request(cx)
+            })
+            .await
+        }
 
-                        // Give a chance for the test to register and potentially handle the event
-                        if self.channel_handler.as_ref()(&request) {
-                            return;
-                        }
-
-                        match request {
-                            BlockRequest::GetInfo { responder } => {
-                                let mut block_info = block::BlockInfo {
-                                    block_count: 1024,
-                                    block_size: 512,
-                                    max_transfer_size: 1024 * 1024,
-                                    flags: 0,
-                                    reserved: 0,
-                                };
-                                responder
-                                    .send(zx::sys::ZX_OK, Some(&mut block_info))
-                                    .expect("send failed");
-                            }
-                            BlockRequest::GetFifo { responder } => {
-                                responder
-                                    .send(zx::sys::ZX_OK, maybe_server_fifo.lock().unwrap().take())
-                                    .expect("send failed");
-                            }
-                            BlockRequest::AttachVmo { vmo: _, responder } => {
-                                let mut vmo_id = block::VmoId { id: 1 };
-                                responder
-                                    .send(zx::sys::ZX_OK, Some(&mut vmo_id))
-                                    .expect("send failed");
-                            }
-                            BlockRequest::CloseFifo { responder } => {
-                                fifo_future_abort.abort();
-                                responder.send(zx::sys::ZX_OK).expect("send failed");
-                            }
-                            _ => panic!("Unexpected message"),
-                        }
-                    })
-                    .await;
+        // Echoes a transaction's txnid back with the given block-server status.
+        fn respond(&self, txnid: u16, status: i32) {
+            let response = BlockFifoResponse { txnid, status, ..BlockFifoResponse::default() };
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    &response as *const BlockFifoResponse as *const u8,
+                    mem::size_of::<BlockFifoResponse>(),
+                )
             };
-
-            let _result = join!(fifo_future, channel_future);
-            //_result can be Err(Aborted) since FifoClose calls .abort but that's expected
+            assert_eq!(self.0.get_ref().write_old(bytes).unwrap(), bytes.len());
         }
     }
 
-    #[fasync::run_singlethreaded(test)]
-    async fn test_block_fifo_close_is_called() {
-        let close_called = std::sync::Mutex::new(false);
-        let (client, server) = zx::Channel::create().expect("Channel::create failed");
+    // Builds a client backed by a FIFO whose peer is under the test's control.  `txnids` is the
+    // pool the real client would have obtained from IOCTL_BLOCK_ALLOC_TXN.
+    fn connect(txnids: Vec<u16>) -> (RemoteBlockClient, FakeBlockServer) {
+        connect_with_depth(txnids, BLOCK_FIFO_MAX_DEPTH)
+    }
 
-        std::thread::spawn(move || {
-            let _remote_block_device =
-                RemoteBlockClientSync::new(client).expect("RemoteBlockDevice::new failed");
-            // The drop here should cause CloseFifo to be sent.
-        });
+    fn connect_with_depth(
+        txnids: Vec<u16>,
+        depth: usize,
+    ) -> (RemoteBlockClient, FakeBlockServer) {
+        let (client_fifo, server_fifo) =
+            zx::Fifo::create(depth, mem::size_of::<BlockFifoRequest>()).unwrap();
+        let client =
+            RemoteBlockClient::new(client_fifo, txnids, TEST_BLOCK_SIZE, TEST_BLOCK_COUNT).unwrap();
+        (client, FakeBlockServer(RWHandle::new(server_fifo).unwrap()))
+    }
 
-        let channel_handler = |request: &BlockRequest| -> bool {
-            if let BlockRequest::CloseFifo { .. } = request {
-                *close_called.lock().unwrap() = true;
-            }
-            false
-        };
-        FakeBlockServer::new(server, channel_handler, |_| unreachable!()).run().await;
+    #[test]
+    fn vmoid_take_invalidates_original_id() {
+        let vmo_id = VmoId::new(7);
+        let taken = vmo_id.take();
 
-        // After the server has finished running, we can check to see that close was called.
-        assert!(*close_called.lock().unwrap());
+        assert_eq!(taken.id(), 7);
+        assert_eq!(vmo_id.id(), BLOCK_VMOID_INVALID);
+        assert!(!vmo_id.is_valid());
+        assert_eq!(taken.into_id(), 7);
+    }
+
+    #[test]
+    fn fake_block_client_reads_and_writes_memory_slices() {
+        let client = FakeBlockClient::new(512, 4);
+        let pattern = vec![0x5a; 512];
+        let mut readback = vec![0; 512];
+
+        block_on(client.write_at(BufferSlice::from(&pattern[..]), 512)).unwrap();
+        block_on(client.read_at(MutableBufferSlice::from(&mut readback[..]), 512)).unwrap();
+
+        assert_eq!(readback, pattern);
+        assert_eq!(client.block_size(), 512);
+        assert_eq!(client.block_count(), 4);
+        assert!(client.is_connected());
+    }
+
+    #[test]
+    fn fake_block_client_rejects_unaligned_access() {
+        let client = FakeBlockClient::new(512, 4);
+        let pattern = vec![0x33; 512];
+        let mut readback = vec![0; 512];
+
+        assert!(block_on(client.write_at(BufferSlice::from(&pattern[..]), 1)).is_err());
+        assert!(block_on(client.read_at(MutableBufferSlice::from(&mut readback[..]), 1)).is_err());
+    }
+
+    #[test]
+    fn fake_block_client_vmo_path_copies_blocks() {
+        let client = FakeBlockClient::new(512, 4);
+        let vmo = zx::Vmo::create(1024).unwrap();
+        let vmo_id = block_on(client.attach_vmo(&vmo)).unwrap();
+        let pattern = vec![0xa5; 512];
+        let mut readback = vec![0; 512];
+
+        vmo.write(&pattern, 0).unwrap();
+        block_on(client.write_at(BufferSlice::new_with_vmo_id(&vmo_id, 0, 512), 0)).unwrap();
+        vmo.write(&vec![0; 512], 0).unwrap();
+        block_on(client.read_at(MutableBufferSlice::new_with_vmo_id(&vmo_id, 0, 512), 0)).unwrap();
+        vmo.read(&mut readback, 0).unwrap();
+
+        assert_eq!(readback, pattern);
+        block_on(client.detach_vmo(vmo_id)).unwrap();
+    }
+
+    #[test]
+    fn cache_flush_writes_dirty_blocks_to_device() {
+        let client = Arc::new(FakeBlockClient::new(512, 64));
+        let mut cache = block_on(Cache::new(client.clone())).unwrap();
+        let pattern = vec![0x7c; 1024];
+        let mut readback = vec![0; 1024];
+
+        block_on(cache.write_at(&pattern, 1024)).unwrap();
+        assert_eq!(cache.stats().write_count, 0);
+        block_on(cache.flush()).unwrap();
+        assert_eq!(cache.stats().write_count, 1);
+
+        block_on(client.read_at(MutableBufferSlice::from(&mut readback[..]), 1024)).unwrap();
+        assert_eq!(readback, pattern);
+        block_on(cache.close()).unwrap();
+    }
+
+    #[test]
+    fn cache_reuses_cached_reads() {
+        let client = Arc::new(FakeBlockClient::new(512, 64));
+        let pattern = vec![0x91; 512];
+        let mut cache = block_on(Cache::new(client.clone())).unwrap();
+        let mut first = vec![0; 512];
+        let mut second = vec![0; 512];
+
+        block_on(client.write_at(BufferSlice::from(&pattern[..]), 0)).unwrap();
+        block_on(cache.read_at(&mut first, 0)).unwrap();
+        block_on(cache.read_at(&mut second, 0)).unwrap();
+
+        assert_eq!(first, pattern);
+        assert_eq!(second, pattern);
+        assert_eq!(cache.stats().read_count, 1);
+        assert_eq!(cache.stats().cache_hits, 1);
+        block_on(cache.close()).unwrap();
     }
 
     #[fasync::run_singlethreaded(test)]
-    async fn test_block_flush_is_called() {
-        let (client, server) = zx::Channel::create().expect("Channel::create failed");
+    async fn send_tags_the_request_with_a_txnid_and_ends_the_transaction() {
+        let (client, server) = connect(vec![5]);
+        let mut detach = client.detach_vmo(VmoId::new(3));
 
-        futures::join!(
-            async {
-                let remote_block_device = RemoteBlockClient::new(client).await.expect("new failed");
+        assert!(futures::poll!(&mut detach).is_pending());
+        let request = server.next_request().await;
 
-                remote_block_device.flush().await.expect("flush failed");
-            },
-            async {
-                let flush_called = std::sync::Mutex::new(false);
-                let fifo_handler = |request: BlockFifoRequest| -> BlockFifoResponse {
-                    *flush_called.lock().unwrap() = true;
-                    assert_eq!(request.op_code, super::BLOCKIO_FLUSH);
-                    BlockFifoResponse {
-                        status: zx::Status::OK.into_raw(),
-                        request_id: request.request_id,
-                        ..Default::default()
-                    }
-                };
-                FakeBlockServer::new(server, |_| false, fifo_handler).run().await;
-                // After the server has finished running, we can check to see that close was called.
-                assert!(*flush_called.lock().unwrap());
-            }
-        );
+        assert_eq!(request.txnid, 5);
+        assert_eq!(request.vmoid, 3);
+        // The 2018 server only emits a response once it sees BLOCKIO_TXN_END, so send() must set
+        // it while leaving the opcode itself intact.
+        assert_eq!(request.opcode, BLOCKIO_CLOSE_VMO | BLOCKIO_TXN_END);
+
+        server.respond(request.txnid, zx::Status::OK.into_raw());
+        detach.await.unwrap();
     }
 
     #[fasync::run_singlethreaded(test)]
-    async fn test_trace_flow_ids_set() {
-        let (client, server) = zx::Channel::create().expect("Channel::create failed");
-
-        futures::join!(
-            async {
-                let remote_block_device = RemoteBlockClient::new(client).await.expect("new failed");
-                remote_block_device.flush().await.expect("flush failed");
-            },
-            async {
-                let flow_id: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
-                let fifo_handler = |request: BlockFifoRequest| -> BlockFifoResponse {
-                    if request.trace_flow_id > 0 {
-                        *flow_id.lock().unwrap() = Some(request.trace_flow_id);
-                    }
-                    BlockFifoResponse {
-                        status: zx::Status::OK.into_raw(),
-                        request_id: request.request_id,
-                        ..Default::default()
-                    }
-                };
-                FakeBlockServer::new(server, |_| false, fifo_handler).run().await;
-                // After the server has finished running, verify the trace flow ID was set to some value.
-                assert!(flow_id.lock().unwrap().is_some());
-            }
+    async fn write_at_describes_the_transfer_in_blocks() {
+        let (client, server) = connect(vec![1]);
+        let vmo_id = VmoId::new(4);
+        let mut write = client.write_at(
+            BufferSlice::new_with_vmo_id(&vmo_id, 2 * TEST_BLOCK_SIZE as u64, TEST_BLOCK_SIZE as u64),
+            3 * TEST_BLOCK_SIZE as u64,
         );
+
+        assert!(futures::poll!(&mut write).is_pending());
+        let request = server.next_request().await;
+
+        assert_eq!(request.opcode, BLOCKIO_WRITE | BLOCKIO_TXN_END);
+        assert_eq!(request.length, 1);
+        assert_eq!(request.vmo_offset, 2);
+        assert_eq!(request.dev_offset, 3);
+
+        server.respond(request.txnid, zx::Status::OK.into_raw());
+        write.await.unwrap();
+        let _ = vmo_id.into_id();
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn responses_are_demultiplexed_by_txnid() {
+        let (client, server) = connect(vec![1, 2]);
+        let mut first = client.detach_vmo(VmoId::new(1));
+        let mut second = client.detach_vmo(VmoId::new(2));
+
+        // Both transactions are in flight before either is answered.
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        let first_request = server.next_request().await;
+        let second_request = server.next_request().await;
+        assert_ne!(first_request.txnid, second_request.txnid);
+
+        // Answer out of order, and give the two transactions different outcomes: each caller must
+        // see the status echoed with its own txnid, not whichever response arrived first.
+        server.respond(second_request.txnid, zx::Status::OK.into_raw());
+        second.await.unwrap();
+        assert!(futures::poll!(&mut first).is_pending());
+
+        server.respond(first_request.txnid, zx::Status::IO.into_raw());
+        assert!(first.await.is_err());
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn an_exhausted_txnid_pool_applies_backpressure() {
+        let (client, server) = connect(vec![9]);
+        let mut first = client.detach_vmo(VmoId::new(1));
+        assert!(futures::poll!(&mut first).is_pending());
+        let first_request = server.next_request().await;
+        assert_eq!(first_request.txnid, 9);
+
+        // The pool is empty, so the second transaction cannot even be queued yet.
+        let mut second = client.detach_vmo(VmoId::new(2));
+        assert!(futures::poll!(&mut second).is_pending());
+
+        server.respond(first_request.txnid, zx::Status::OK.into_raw());
+        first.await.unwrap();
+
+        // Releasing the txnid wakes the waiter, which reuses it.
+        assert!(futures::poll!(&mut second).is_pending());
+        let second_request = server.next_request().await;
+        assert_eq!(second_request.txnid, 9);
+        server.respond(second_request.txnid, zx::Status::OK.into_raw());
+        second.await.unwrap();
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn a_cancelled_send_holds_its_txnid_until_the_response_drains() {
+        let (client, server) = connect(vec![7]);
+        let mut cancelled = client.detach_vmo(VmoId::new(1));
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        let request = server.next_request().await;
+        assert_eq!(request.txnid, 7);
+
+        // Cancel the caller while its response is still outstanding.  Handing txnid 7 straight
+        // back to the pool here would let the next transaction be matched to this stale response.
+        drop(cancelled);
+        let mut next = client.detach_vmo(VmoId::new(2));
+        assert!(futures::poll!(&mut next).is_pending());
+
+        // Draining the abandoned response makes the txnid safe to reuse.
+        server.respond(request.txnid, zx::Status::OK.into_raw());
+        let next_request = server.next_request_while_polling(&mut next).await;
+        assert_eq!(next_request.txnid, 7);
+        server.respond(next_request.txnid, zx::Status::OK.into_raw());
+        next.await.unwrap();
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn a_cancelled_send_reclaims_a_txnid_whose_response_already_arrived() {
+        let (client, server) = connect(vec![1, 2]);
+        let mut cancelled = client.detach_vmo(VmoId::new(1));
+        let mut other = client.detach_vmo(VmoId::new(2));
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        assert!(futures::poll!(&mut other).is_pending());
+        let cancelled_request = server.next_request().await;
+        let other_request = server.next_request().await;
+
+        // Answer the transaction that is about to be cancelled first.  Completing the second
+        // transaction proves the poller has drained both responses in FIFO order, so the first
+        // one has been recorded by the time the caller goes away.
+        server.respond(cancelled_request.txnid, zx::Status::OK.into_raw());
+        server.respond(other_request.txnid, zx::Status::OK.into_raw());
+        other.await.unwrap();
+        drop(cancelled);
+
+        // Both txnids are back in the pool: two more transactions can be in flight at once.
+        let mut third = client.detach_vmo(VmoId::new(3));
+        let mut fourth = client.detach_vmo(VmoId::new(4));
+        assert!(futures::poll!(&mut third).is_pending());
+        assert!(futures::poll!(&mut fourth).is_pending());
+        let third_request = server.next_request().await;
+        let fourth_request = server.next_request().await;
+        assert_ne!(third_request.txnid, fourth_request.txnid);
+
+        server.respond(third_request.txnid, zx::Status::OK.into_raw());
+        server.respond(fourth_request.txnid, zx::Status::OK.into_raw());
+        third.await.unwrap();
+        fourth.await.unwrap();
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn requests_queue_while_the_fifo_is_full() {
+        // One element of FIFO capacity, so the second request cannot be written until the server
+        // has drained the first and the poller is woken to flush the queue.
+        let (client, server) = connect_with_depth(vec![1, 2], 1);
+        let mut first = client.detach_vmo(VmoId::new(1));
+        let mut second = client.detach_vmo(VmoId::new(2));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+
+        let first_request = server.next_request().await;
+        let second_request = server.next_request().await;
+        assert_ne!(first_request.txnid, second_request.txnid);
+
+        // The response direction is just as narrow, so answer one transaction at a time.
+        server.respond(first_request.txnid, zx::Status::OK.into_raw());
+        first.await.unwrap();
+        server.respond(second_request.txnid, zx::Status::OK.into_raw());
+        second.await.unwrap();
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn closing_the_client_cancels_in_flight_transactions() {
+        let (client, server) = connect(vec![1]);
+        let mut in_flight = client.detach_vmo(VmoId::new(1));
+        assert!(futures::poll!(&mut in_flight).is_pending());
+        server.next_request().await;
+
+        client.close().await.unwrap();
+
+        assert!(in_flight.await.is_err());
+        assert!(!client.is_connected());
+        // A transaction started after the FIFO is gone fails rather than waiting for a txnid.
+        assert!(client.detach_vmo(VmoId::new(2)).await.is_err());
     }
 }

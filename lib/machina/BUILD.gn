@@ -250,7 +250,7 @@ executable("machina_unittests") {
     "virtio_queue_fake.cc",
     "virtio_queue_fake.h",
     "virtio_queue_waiter-unittest.cc",
-#    "virtio_vsock-unittest.cc",
+    "virtio_vsock-unittest.cc",
     "volatile_write_block_dispatcher-unittest.cc",
     "watchdog-unittest.cc",
   ]
@@ -265,6 +265,7 @@ executable("machina_unittests") {
   deps = [
     ":machina",
     "//garnet/public/lib/fsl",
+    "//garnet/public/lib/gtest",
     "//third_party/googletest:gtest",
     "//zircon/public/lib/ddk",
     "//zircon/public/lib/fbl",

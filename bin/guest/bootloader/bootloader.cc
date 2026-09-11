@@ -112,6 +112,8 @@ static zx_status_t load_image_from_file(machina::Guest& guest,
     return ZX_ERR_IO;
   }
 
+  *out_offset = payload.offset();
+  *out_size = file_size;
   return ZX_OK;
 }
 

@@ -217,6 +217,23 @@ shared_library("machina") {
   configs -= [ "//build/config:symbol_visibility_hidden" ]
 }
 
+# Hand-written FIDL client for the out-of-process virtio device protocol.
+# Isolated from the heavy machina target: it depends only on zx and
+# emits the standard FIDL v2 wire so the VMM can drive the ported Rust devices
+# without a modern C++ FIDL runtime.
+source_set("virtio_fidl_client") {
+  sources = [
+    "virtio_device_client.cc",
+    "virtio_device_client.h",
+    "virtio_fidl_v2.cc",
+    "virtio_fidl_v2.h",
+  ]
+
+  public_deps = [
+    "//zircon/public/lib/zx",
+  ]
+}
+
 executable("machina_unittests") {
   testonly = true
 

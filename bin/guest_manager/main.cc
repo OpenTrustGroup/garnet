@@ -23,6 +23,12 @@
 
 const std::string kDefaultVmmConfigPath = "/system/data/guest_manager.pb.txt";
 
+// The guest table an image may ship in place of the default one. The CI image
+// carries a table of its own, because the guests it runs need configurations
+// written for the emulator rather than for a target. Only that image includes
+// the file, so every other image falls through to the default.
+const std::string kCiVmmConfigPath = "/system/data/guest_manager_ci.pb.txt";
+
 static constexpr char kRprocConfigFilePath[] = "/system/data/rproc.pb.txt";
 static constexpr char kResourcePath[] = "/dev/misc/sysinfo";
 static constexpr char kGuestMemoryAllocator[] =
@@ -126,8 +132,13 @@ int main(int argc, char** argv) {
     }
   }
 
+  const std::string& vmm_config_path = file_exists(kCiVmmConfigPath.c_str())
+                                           ? kCiVmmConfigPath
+                                           : kDefaultVmmConfigPath;
+  FXL_LOG(INFO) << "guest_manager config: " << vmm_config_path;
+
   auto vmm_manager = GuestManagerImpl::BuildFromFile(
-      application_context.get(), loop.async(), kDefaultVmmConfigPath,
+      application_context.get(), loop.async(), vmm_config_path,
       machina::WatchdogPolicy(platform_features.wdt_sink_enabled()));
 
   vmm_manager->LaunchGuests();

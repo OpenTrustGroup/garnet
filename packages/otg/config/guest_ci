@@ -1,0 +1,8 @@
+{
+    "resources": [
+        {
+            "bootfs_path": "data/guest_manager_ci.pb.txt",
+            "file": "garnet/bin/guest_manager/data/guest_manager_ci.pb.txt"
+        }
+    ]
+}

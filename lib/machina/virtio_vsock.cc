@@ -666,8 +666,11 @@ bool VirtioVsock::EraseOnErrorLocked(ConnectionKey key, zx_status_t status) {
 }
 
 void VirtioVsock::WaitOnQueueLocked(ConnectionKey key) {
+  // Every connection shares the one rx queue waiter, so from the second
+  // connection on the waiter is usually already armed. That is the normal case
+  // and not a failure of this connection, which must stay queued either way.
   zx_status_t status = rx_stream_.WaitOnQueue();
-  if (EraseOnErrorLocked(key, status)) {
+  if (status != ZX_ERR_ALREADY_EXISTS && EraseOnErrorLocked(key, status)) {
     FXL_LOG(ERROR) << "Failed to wait on queue " << status;
     return;
   }
@@ -792,10 +795,13 @@ void VirtioVsock::HandleRxQueue(zx_status_t status, uint16_t index) {
     rx_queue()->Return(index, used + sizeof(*header));
     index_valid = false;
     status = conn->WaitOnReceive(status);
-    if (EraseOnErrorLocked(*curr, status)) {
-      readable_.erase(curr);
-      continue;
-    }
+    EraseOnErrorLocked(*curr, status);
+    // A connection leaves |readable_| once it has been muxed. The receive wait
+    // re-armed above is level triggered, so a connection whose socket still
+    // holds data is queued again; leaving it here instead would mux it on every
+    // round and spend an rx descriptor on a zero length packet each time its
+    // socket has already been drained.
+    readable_.erase(curr);
   }
 
   if (index_valid) {

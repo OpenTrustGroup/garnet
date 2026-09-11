@@ -2,7 +2,8 @@
     "packages": {
         "bin_test_package": "//garnet/bin/guest/vmm/device/virtio_vsock:bin_test_package",
         "virtio_rng": "//garnet/bin/guest/vmm/device/virtio_rng:virtio_rng",
-        "virtio_vsock": "//garnet/bin/guest/vmm/device/virtio_vsock:virtio_vsock"
+        "virtio_vsock": "//garnet/bin/guest/vmm/device/virtio_vsock:virtio_vsock",
+        "vmm_integration_tests": "//garnet/bin/guest:vmm_integration_tests"
     },
     "labels": [
         "//garnet/lib/rust/crates/machina-virtio-device:machina_virtio_device",

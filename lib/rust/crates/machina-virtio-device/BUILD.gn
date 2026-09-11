@@ -1,0 +1,41 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+#
+# Track A import of the F6 //src/virtualization/lib/machina-virtio-device Rust
+# crate: the Fuchsia glue (bell/notify, guest memory, device lifecycle) that
+# hosts a virtio-device over the fuchsia.virtualization.hardware protocol
+# Runs on the shim fuchsia_async / fuchsia_zircon / fidl runtime and the
+# build-time hardware binding.
+#
+# Upstream crate/dir is "machina-virtio-device"; the 2018 modern_rustc does not
+# normalize '-' to '_' in crate names (documented gap), so the gn target + crate
+# name use the underscore form. Consumers `use machina_virtio_device`.
+
+import("//build/rust/rustc_library.gni")
+
+rustc_library("machina_virtio_device") {
+  testonly = true
+  edition = "2018"
+  configs = [ "//build/config/rust/lints:allow_unused_imports" ]
+
+  sources = [
+    "src/bell.rs",
+    "src/lib.rs",
+    "src/mem.rs",
+    "src/notify.rs",
+  ]
+
+  deps = [
+    "//garnet/lib/modern_fidl:fidl_fuchsia_virtualization_hardware",
+    "//garnet/lib/rust/crates/fidl:fidl",
+    "//garnet/lib/rust/crates/fuchsia_async:fuchsia_async",
+    "//garnet/lib/rust/crates/shim/fuchsia_runtime",
+    "//garnet/lib/rust/crates/shim/parking_lot",
+    "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon",
+    "//garnet/lib/rust/crates/virtio-device:virtio_device",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:futures",
+
+    "//third_party/rust_crates:thiserror",
+    "//third_party/rust_crates:thiserror-impl",
+  ]
+}

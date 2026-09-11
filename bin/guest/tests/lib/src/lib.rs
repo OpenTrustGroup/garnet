@@ -30,7 +30,9 @@
 mod enclosed_guest;
 mod guest_console;
 mod old_wire;
-mod openddk_manager;
+// Public because this tree cannot boot a guest, so the manager client is what a
+// test here can drive on its own; see //garnet/bin/guest/tests/openddk_manager_test.
+pub mod openddk_manager;
 pub mod openddk_vsock;
 
 pub use enclosed_guest::{

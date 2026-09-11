@@ -1,0 +1,79 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+#
+# Track A import of the F31 //src/virtualization/bin/vmm/device/virtio_vsock Rust
+# device: the out-of-process vsock device that serves the guest's virtqueues over
+# fuchsia.virtualization.hardware.VirtioVsock AND the host-facing
+# fuchsia.virtualization.HostVsockEndpoint. Runs on the ot-141 real fidl/async
+# runtime and the ported virtio-device / machina-virtio-device crates.
+
+import("//build/package.gni")
+import("//build/rust/rustc_binary.gni")
+
+rustc_binary("bin") {
+  name = "virtio_vsock"
+  configs = [ "//build/config/rust/lints:allow_deprecated" ]
+  output_name = "virtio_vsock"
+  # testonly because it depends on the testonly virtio / hardware binding crates.
+  testonly = true
+  edition = "2021"
+
+  # Builds the inline #[cfg(test)] modules as :bin_test and packages them as
+  # :bin_test_package under /system/test/rust (see the modern rustc build rules).
+  with_unit_tests = true
+
+  sources = [
+    "src/connection.rs",
+    "src/connection_states.rs",
+    "src/device.rs",
+    "src/main.rs",
+    "src/port_manager.rs",
+    "src/wire.rs",
+  ]
+
+  deps = [
+    "//garnet/lib/modern_fidl:fidl_fuchsia_virtualization",
+    "//garnet/lib/modern_fidl:fidl_fuchsia_virtualization_hardware",
+    "//garnet/lib/rust/crates/fidl:fidl",
+    "//garnet/lib/rust/crates/fuchsia_async:fuchsia_async",
+    "//garnet/lib/rust/crates/machina-virtio-device:machina_virtio_device",
+    "//garnet/lib/rust/crates/shim/bitflags",
+    "//garnet/lib/rust/crates/shim/fuchsia_component",
+    "//garnet/lib/rust/crates/shim/fuchsia:fuchsia($host_toolchain)",
+    "//garnet/lib/rust/crates/shim/fuchsia_runtime",
+    "//garnet/lib/rust/crates/shim/fuchsia_syslog",
+    "//garnet/lib/rust/crates/shim/zerocopy",
+    "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon",
+    "//garnet/lib/rust/crates/shim/zircon/zx",
+    "//garnet/lib/rust/crates/virtio-device:virtio_device",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:async-lock",
+    "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:log",
+    "//third_party/rust_crates:num-derive($host_toolchain)",
+    "//third_party/rust_crates:num-traits",
+  ]
+
+  test_deps = [
+    # PollExt for the tests' Poll assertions.
+    "//garnet/lib/rust/crates/async_utils:async_utils",
+  ]
+}
+
+# CFv1 component package. The VMM controller (VirtioVsockProxy) launches this
+# URL and drives it over fuchsia.virtualization.hardware.VirtioVsock; the host
+# connects to fuchsia.virtualization.HostVsockEndpoint on its outgoing dir.
+package("virtio_vsock") {
+  testonly = true
+
+  deps = [ ":bin" ]
+
+  binary = rebase_path(get_label_info(":bin", "target_out_dir") + "/virtio_vsock",
+                       root_build_dir)
+
+  meta = [
+    {
+      path = rebase_path("meta/virtio_vsock.cmx")
+      dest = "virtio_vsock.cmx"
+    },
+  ]
+}

@@ -26,12 +26,15 @@ extern "C" {
         request: zx::sys::zx_handle_t,
     ) -> zx::sys::zx_status_t;
 
-    // zx_status_t fdio_ns_get_installed(fdio_ns_t** ns);
-    fn fdio_ns_get_installed(out: *mut *mut std::os::raw::c_void) -> zx::sys::zx_status_t;
-    // zx_status_t fdio_ns_connect(fdio_ns_t* ns, const char* path, uint32_t flags,
-    //                             zx_handle_t request);
-    fn fdio_ns_connect(
-        ns: *mut std::os::raw::c_void,
+    // zx_status_t fdio_clone_root(zx_handle_t* handles, uint32_t* types);
+    fn fdio_clone_root(
+        handles: *mut zx::sys::zx_handle_t,
+        types: *mut u32,
+    ) -> zx::sys::zx_status_t;
+    // zx_status_t fdio_open_at(zx_handle_t dir, const char* path, uint32_t flags,
+    //                          zx_handle_t request);
+    fn fdio_open_at(
+        dir: zx::sys::zx_handle_t,
         path: *const std::os::raw::c_char,
         flags: u32,
         request: zx::sys::zx_handle_t,
@@ -67,27 +70,43 @@ pub mod file {
     /// example a pkgfs blob -- rejects a writable open by closing the channel,
     /// which surfaces later as a broken pipe on the first read; opening
     /// read-only avoids that.
+    ///
+    /// The rights-carrying open is `fdio_ns_connect`, which needs the process's
+    /// root namespace, and this tree's fdio has no way to hand that out: it
+    /// predates `fdio_ns_get_installed`. So the root is reached the other way
+    /// available here, as a cloned directory handle, and the open is done
+    /// against it.
     pub fn open_readonly_in_namespace<M: ProtocolMarker>(
         path: &str,
         request: ServerEnd<M>,
     ) -> Result<(), anyhow::Error> {
         // ZX_FS_RIGHT_READABLE from zircon/system/public/zircon/device/vfs.h.
         const ZX_FS_RIGHT_READABLE: u32 = 0x0000_0001;
-        let c_path = std::ffi::CString::new(path)?;
+        // FDIO_MAX_HANDLES from zircon/system/ulib/fdio/include/fdio/limits.h.
+        const FDIO_MAX_HANDLES: usize = 3;
+
+        // The path is resolved against a directory rather than against the
+        // namespace, so the leading separator has to go.
+        let c_path = std::ffi::CString::new(path.trim_start_matches('/'))?;
         let raw = request.into_channel().into_raw();
-        // SAFETY: fdio_ns_get_installed yields the process-global namespace and
-        // does not take the handle; fdio_ns_connect consumes `raw` on both
-        // success and failure, so it is only reclaimed on the earlier error.
+        let mut handles = [zx::sys::ZX_HANDLE_INVALID; FDIO_MAX_HANDLES];
+        let mut types = [0u32; FDIO_MAX_HANDLES];
+        // SAFETY: fdio_clone_root writes at most FDIO_MAX_HANDLES entries and
+        // returns how many, and those handles become ours to close. fdio_open_at
+        // borrows the directory and consumes `raw` on both success and failure,
+        // so `raw` is only reclaimed on the earlier error.
         let status = unsafe {
-            let mut ns: *mut std::os::raw::c_void = std::ptr::null_mut();
-            let got = fdio_ns_get_installed(&mut ns);
-            if got != zx::sys::ZX_OK {
+            let got = fdio_clone_root(handles.as_mut_ptr(), types.as_mut_ptr());
+            if got <= 0 {
                 drop(zx::Handle::from_raw(raw));
-                return Err(anyhow::anyhow!("fdio_ns_get_installed failed: {}", got));
+                return Err(anyhow::anyhow!("fdio_clone_root failed: {}", got));
             }
-            fdio_ns_connect(ns, c_path.as_ptr(), ZX_FS_RIGHT_READABLE, raw)
+            let status = fdio_open_at(handles[0], c_path.as_ptr(), ZX_FS_RIGHT_READABLE, raw);
+            for handle in handles.iter().take(got as usize) {
+                drop(zx::Handle::from_raw(*handle));
+            }
+            status
         };
-        zx::Status::ok(status)
-            .map_err(|s| anyhow::anyhow!("fdio_ns_connect({}) failed: {}", path, s))
+        zx::Status::ok(status).map_err(|s| anyhow::anyhow!("fdio_open_at({}) failed: {}", path, s))
     }
 }

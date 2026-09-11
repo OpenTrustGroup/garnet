@@ -1,0 +1,38 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+#
+# Track A import of the F6 //src/virtualization/lib/virtio-device Rust crate: the
+# generic virtio queue / ring / descriptor-chain abstractions every Rust virtio
+# device builds on. Deps are third-party crates plus the parking_lot
+# shim; this crate touches no FIDL/async runtime.
+
+import("//build/rust/rustc_library.gni")
+
+# Upstream crate/dir is "virtio-device"; the 2018 modern_rustc does not normalize
+# '-' to '_' in crate names (a documented gap that upstream's rustc_library
+# handles), so the gn target and crate name use the underscore form rustc
+# requires. The directory keeps the upstream name; consumers `use virtio_device`.
+rustc_library("virtio_device") {
+  # testonly because it depends on the testonly shim crates (parking_lot). Same
+  # convention as fxfs_lib / vfs_lib / the modern FIDL bindings; the virtio-rng
+  # spike device is test-packaged too.
+  testonly = true
+  edition = "2018"
+
+  sources = [
+    "src/chain.rs",
+    "src/fake_queue.rs",
+    "src/lib.rs",
+    "src/mem.rs",
+    "src/queue.rs",
+    "src/ring.rs",
+    "src/util.rs",
+  ]
+
+  deps = [
+    "//garnet/lib/rust/crates/shim/parking_lot",
+    "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:libc",
+    "//third_party/rust_crates:thiserror",
+    "//third_party/rust_crates:thiserror-impl",
+  ]
+}

@@ -1,0 +1,6 @@
+{
+    "packages": {},
+    "labels": [
+        "//garnet/lib/rust/crates/virtio-device:virtio_device"
+    ]
+}

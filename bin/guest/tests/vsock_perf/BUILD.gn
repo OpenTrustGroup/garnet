@@ -1,0 +1,54 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Guest vsock micro-benchmark driver (a port of F31 lib/cli/src/vsockperf.rs).
+# Boots a Linux guest through each guest manager in the tree, runs the guest
+# util's micro_benchmark over the console, and measures vsock latency and
+# throughput. A perf tool rather than a routine CI gate -- the guest moves tens
+# of GiB, impractical under emulation -- so it is packaged but not registered as
+# a required qemu_all test.
+
+import("//build/package.gni")
+import("//build/rust/rustc_binary.gni")
+
+rustc_binary("vsock_perf") {
+  testonly = true
+  output_dir = target_out_dir
+  edition = "2021"
+  source_root = "vsock_perf.rs"
+  sources = [ "vsock_perf.rs" ]
+
+  deps = [
+    "//garnet/bin/guest/tests/lib:guest_test",
+    "//garnet/lib/modern_fidl:fidl_fuchsia_virtualization",
+    "//garnet/lib/rust/crates/fidl:fidl",
+    "//garnet/lib/rust/crates/fuchsia_async:fuchsia_async",
+    "//garnet/lib/rust/crates/shim/fuchsia_syslog",
+    "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:log",
+  ]
+
+  rustflags = [
+    "--test",
+    "-Zpanic_abort_tests",
+  ]
+}
+
+package("vsock_perf_package") {
+  testonly = true
+  deprecated_system_image = true
+
+  deps = [ ":vsock_perf" ]
+
+  tests = [
+    {
+      name = rebase_path(
+              get_label_info(":vsock_perf", "target_out_dir") + "/vsock_perf",
+              root_build_dir)
+      dest = "rust/vsock_perf"
+    },
+  ]
+}

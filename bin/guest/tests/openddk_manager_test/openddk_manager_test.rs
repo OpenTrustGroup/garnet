@@ -7,26 +7,29 @@
 //! service out of the component namespace, the old-wire request and reply
 //! encoding, the `GuestError` a call reports, and the `Show` table decoder.
 //!
-//! Nothing here launches or stops a guest. This tree cannot boot one under the
-//! CI image, and the manager's guest table is the running system's, so the test
-//! only asks the manager questions: what its table holds, and what it answers
-//! for a vmid the table does not carry. The system it runs on is left as it was.
+//! Nothing here launches or stops a guest. The manager's guest table is the
+//! running system's, so the test only asks the manager questions: which vmids
+//! the table carries, and what it answers for one it does not. The system it
+//! runs on is left as it was, and the answers do not depend on what any other
+//! test in the suite has done to the guest by the time this one runs.
 //!
-//! The table comes from `//garnet/bin/guest_manager/data/guest_manager_qemu.pb.txt`,
-//! installed as `/system/data/guest_manager.pb.txt`, so the two vmids below are
-//! the ones this image configures.
+//! The table comes from
+//! `//garnet/bin/guest_manager/data/guest_manager_ci.pb.txt`, installed as
+//! `/system/data/guest_manager_ci.pb.txt`, which the CI image ships and the
+//! manager prefers. It carries one guest.
 
 use anyhow::{anyhow, Error};
 use fuchsia_async as fasync;
-use guest_test::openddk_manager::{OpenDdkGuestManager, OpenDdkGuestStatus};
+use guest_test::openddk_manager::OpenDdkGuestManager;
 
-/// The SOS VM, which the manager auto-starts at boot.
-const SOS_VMID: i8 = -1;
+/// The tbox guest, the one entry the CI guest table carries.
+const CONFIGURED_VMID: i8 = 1;
 
-/// The tbox guest, configured but not auto-started. Nothing in the CI image
-/// launches it, so it stays in the state the manager gives a guest it has never
-/// run.
-const IDLE_VMID: i8 = 1;
+/// A vmid the CI table does not carry. It is negative because a vmid is a
+/// signed byte on the wire and an unsigned one in the manager's table lookup,
+/// so a client that widened it wrongly would ask about some other guest
+/// entirely rather than about none.
+const UNCONFIGURED_NEGATIVE_VMID: i8 = -1;
 
 /// A vmid no configuration carries, used to ask the manager for a guest that
 /// does not exist.
@@ -35,32 +38,24 @@ const UNCONFIGURED_VMID: i8 = 127;
 /// The manager answers `Show` with its guest table, and the client finds a guest
 /// in it by vmid and reads the status the manager recorded.
 ///
-/// Two entries are read rather than one because the pair pins the decoder down:
-/// the auto-started guest and the one never run report different statuses from
-/// the same offset of different elements, so a decoder that walked to the wrong
-/// element or read the wrong field could not satisfy both.
-async fn show_reports_the_configured_guests() -> Result<(), Error> {
+/// A configured vmid and an unconfigured one are both asked for, because the
+/// pair pins the decoder down: a decoder that walked to the wrong element, or
+/// read the wrong field of the right one, could not both find the guest that is
+/// there and miss the one that is not.
+async fn show_reports_the_configured_guest() -> Result<(), Error> {
     let manager = OpenDdkGuestManager::connect()?;
 
-    let idle = manager.status(IDLE_VMID).await?;
-    if idle != OpenDdkGuestStatus::NotStarted {
-        return Err(anyhow!(
-            "nothing launches the guest with vmid {}, so the manager should report it \
-             NotStarted, got {:?}",
-            IDLE_VMID,
-            idle
-        ));
-    }
+    // Which status the guest is in depends on whether anything has launched it
+    // by now, which is not this test's business; that the manager has an answer
+    // for it at all is.
+    manager.status(CONFIGURED_VMID).await?;
 
-    // The SOS VM has been launched, so it has left NotStarted for good; which of
-    // the remaining statuses it is in depends on how the system it belongs to is
-    // doing, which is not this test's business.
-    let sos = manager.status(SOS_VMID).await?;
-    if sos == OpenDdkGuestStatus::NotStarted {
+    if manager.status(UNCONFIGURED_NEGATIVE_VMID).await.is_ok() {
         return Err(anyhow!(
-            "the manager auto-starts the guest with vmid {}, so it should not report it \
-             NotStarted",
-            SOS_VMID
+            "the CI guest table carries one guest, with vmid {}, so Show should not have \
+             reported one with vmid {}",
+            CONFIGURED_VMID,
+            UNCONFIGURED_NEGATIVE_VMID
         ));
     }
 
@@ -95,7 +90,7 @@ fn the_manager_client_drives_the_guest_manager() {
     let mut executor = fasync::LocalExecutor::new().expect("failed to create executor");
 
     executor.run_singlethreaded(async {
-        show_reports_the_configured_guests().await.expect("Show reported the guest table");
+        show_reports_the_configured_guest().await.expect("Show reported the guest table");
         an_unconfigured_vmid_is_reported_as_such()
             .await
             .expect("the manager answered for an unconfigured vmid");

@@ -1,0 +1,19 @@
+# The guest table for the CI image, which guest_manager prefers over
+# guest_manager_qemu.pb.txt when it is present. The product table beside this
+# one is left alone, so nothing a product image boots changes.
+#
+# It carries one guest, tbox, and starts nothing at boot. A CI session has no
+# use for SOS -- no test drives it, and a guest nothing drives still costs a
+# vmm, its vcpu and the memory it runs in for the length of the suite -- so it
+# is left out of this table rather than configured and ignored. The guest tests
+# launch the guest they want.
+
+guest_configs {
+  vmid: 1,
+  name: "tbox",
+  default_cfg: "tbox.lua",
+  bootloader: "tbox_bootloader.pb.txt",
+  memory: "grt,tbox-reserved",
+  auto_start: false,
+  log_level: 0,
+}

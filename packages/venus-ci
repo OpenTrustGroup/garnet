@@ -12,6 +12,7 @@
         "garnet/packages/otg/config/modern_rust_crates",
         "garnet/packages/otg/config/zenoh_crates",
         "garnet/packages/otg/config/fxfs",
-        "garnet/packages/otg/config/virtio_devices"
+        "garnet/packages/otg/config/virtio_devices",
+        "garnet/packages/otg/config/guest_ci"
     ]
 }

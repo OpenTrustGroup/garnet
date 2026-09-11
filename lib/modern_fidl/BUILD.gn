@@ -167,8 +167,17 @@ modern_fidl("fuchsia.fxfs") {
   ]
 }
 
-# TODO(OT-143): fuchsia.virtualization.hardware arrives with the virtio device
-# work. Its .fidl sources are not in this tree yet.
+# The virtio device-hardware protocol. device.fidl uses fuchsia.virtualization
+# for the guest control-plane types (HostVsockEndpoint, Listener), so it depends
+# on that library in addition to zx.
+modern_fidl("fuchsia.virtualization.hardware") {
+  testonly = true
+  sources = [ "fuchsia.virtualization.hardware/device.fidl" ]
+  public_deps = [
+    ":zx",
+    ":fuchsia.virtualization",
+  ]
+}
 
 # Build-check aggregate of the build-time modern FIDL bindings, so a single
 # ninja target covers every generated rlib. zx is a fidlc-only dependency that

@@ -54,6 +54,13 @@ class VirtioDevice {
   zx_status_t NotifyGuest();
   zx_status_t NotifyGuest(uint32_t queue_index);
 
+  // Invoked when the driver has accepted features and set the device into a
+  // 'Ready' state.
+  //
+  // Devices can place logic here that depends on the set of negotiated
+  // features with the driver.
+  virtual void OnDeviceReady() {}
+
   // Alloc msix interrupt for virtio queue and configuration.
   virtual zx_status_t AllocMsixInterrupt(uint16_t index, uint32_t irq) { return ZX_OK; }
 

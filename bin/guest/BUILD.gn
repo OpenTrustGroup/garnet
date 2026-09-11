@@ -52,6 +52,33 @@ source_set("vmm_controller_teardown") {
   ]
 }
 
+# The guest-side halves of the out-of-process virtio devices: an ordinary
+# virtio PCI device to the guest, a FIDL client to the device component. Kept
+# out of ":lib" because it is testonly, following the device components it
+# drives.
+source_set("virtio_proxy") {
+  testonly = true
+
+  sources = [
+    "virtio_component_device.h",
+    "virtio_rng_proxy.cc",
+    "virtio_rng_proxy.h",
+    "virtio_vsock_proxy.cc",
+    "virtio_vsock_proxy.h",
+  ]
+
+  public_deps = [
+    "//garnet/lib/machina",
+    "//garnet/lib/machina:virtio_fidl_client",
+    "//garnet/public/lib/app/cpp",
+    "//garnet/public/lib/fxl",
+    "//garnet/public/lib/svc/cpp",
+    "//zircon/public/lib/fbl",
+  ]
+
+  defines = [ "_ALL_SOURCE=1" ]
+}
+
 executable("bin") {
   output_name = "guest"
 
@@ -154,6 +181,44 @@ package("guest_tests") {
   tests = [
     {
       name = "guest_unittests"
+    },
+  ]
+}
+
+# The out-of-process virtio integration tests launch the device components, so
+# they need fuchsia.sys.Launcher. This tree's appmgr hands /svc only to the
+# urls it names in need_svc(), so the tests run as a plain binary from the
+# shell, whose namespace already carries /svc, rather than as a component.
+executable("vmm_integration_test_bin") {
+  testonly = true
+  output_name = "vmm_integration_tests"
+
+  sources = [
+    "virtio_rng_proxy-integration-test.cc",
+    "virtio_vsock_proxy-integration-test.cc",
+  ]
+
+  deps = [
+    ":virtio_proxy",
+    "//garnet/public/lib/fsl",
+    "//third_party/googletest:gtest_main",
+    "//zircon/public/lib/fbl",
+  ]
+
+  defines = [ "_ALL_SOURCE=1" ]
+}
+
+package("vmm_integration_tests") {
+  testonly = true
+  system_image = true
+
+  deps = [
+    ":vmm_integration_test_bin",
+  ]
+
+  tests = [
+    {
+      name = "vmm_integration_tests"
     },
   ]
 }

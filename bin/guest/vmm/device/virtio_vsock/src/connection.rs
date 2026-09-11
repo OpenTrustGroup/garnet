@@ -387,7 +387,7 @@ mod tests {
     #[fuchsia::test]
     async fn client_initiated_connection_dropped_without_response() {
         let (control_tx, _control_rx) = mpsc::unbounded::<VirtioVsockHeader>();
-        let (proxy, mut stream) = create_proxy_and_stream::<HostVsockEndpointMarker>();
+        let (proxy, mut stream) = create_proxy_and_stream::<HostVsockEndpointMarker>().unwrap();
 
         // Drop the connection immediately after creating it. This simulates the guest and device
         // going away before the connection is established.
@@ -524,8 +524,8 @@ mod tests {
     #[fuchsia::test]
     fn guest_initiated_and_client_closed_connection() {
         let (control_tx, mut control_rx) = mpsc::unbounded::<VirtioVsockHeader>();
-        let mut executor = fasync::TestExecutor::new();
-        let (proxy, mut stream) = create_proxy_and_stream::<HostVsockAcceptorMarker>();
+        let mut executor = fasync::TestExecutor::new().unwrap();
+        let (proxy, mut stream) = create_proxy_and_stream::<HostVsockAcceptorMarker>().unwrap();
 
         let response_fut = proxy.accept(1, 2, 3);
         let connection = Rc::new(VsockConnection::new_guest_initiated(
@@ -545,7 +545,7 @@ mod tests {
         if let Poll::Ready(val) = executor.run_until_stalled(&mut stream.try_next()) {
             let (_, _, _, responder) =
                 val.unwrap().unwrap().into_accept().expect("received unexpected message on stream");
-            responder.send(Ok(device_socket)).expect("failed to send response");
+            responder.send(&mut Ok(device_socket)).expect("failed to send response");
         } else {
             panic!("Expected future to be ready");
         };
@@ -595,8 +595,8 @@ mod tests {
     #[fuchsia::test]
     fn client_initiated_connection_write_data_to_port() {
         let (control_tx, mut control_rx) = mpsc::unbounded::<VirtioVsockHeader>();
-        let mut executor = fasync::TestExecutor::new();
-        let (proxy, mut stream) = create_proxy_and_stream::<HostVsockEndpointMarker>();
+        let mut executor = fasync::TestExecutor::new().unwrap();
+        let (proxy, mut stream) = create_proxy_and_stream::<HostVsockEndpointMarker>().unwrap();
 
         // Stall on waiting for a FIDL response.
         let mut connect_fut = proxy.connect(12345);

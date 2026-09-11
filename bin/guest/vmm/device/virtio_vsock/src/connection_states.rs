@@ -200,7 +200,7 @@ impl ClientInitiated {
                     // TODO(https://fxbug.dev/42062247): Remove once flake is resolved.
                     log::info!("Sending socket to client for {:?}", self.key);
 
-                    self.responder.take().unwrap().send(Ok(client))?;
+                    self.responder.take().unwrap().send(&mut Ok(client))?;
                     Ok(local_async)
                 };
 
@@ -258,7 +258,10 @@ impl Drop for ClientInitiated {
     fn drop(&mut self) {
         if self.responder.is_some() {
             if let Err(err) =
-                self.responder.take().unwrap().send(Err(zx::Status::CONNECTION_REFUSED.into_raw()))
+                self.responder
+                    .take()
+                    .unwrap()
+                    .send(&mut Err(zx::Status::CONNECTION_REFUSED.into_raw()))
             {
                 log::error!(err:%; "Connection failed to send closing message");
             }
@@ -556,8 +559,7 @@ impl ReadWrite {
         let header_length = std::mem::size_of::<VirtioVsockHeader>();
         let chain_bytes = chain
             .remaining()
-            .map_err(|err| anyhow!("Failed to query chain for remaining bytes: {}", err))?
-            .bytes;
+            .map_err(|err| anyhow!("Failed to query chain for remaining bytes: {}", err))?;
 
         if chain_bytes <= header_length {
             // This chain is too small to transmit data. This is the fault of the guest, not this
@@ -651,8 +653,7 @@ impl ReadWrite {
         let header_bytes = header.len.get();
         let chain_bytes = chain
             .remaining()
-            .map_err(|err| anyhow!("Failed to query chain for remaining bytes: {}", err))?
-            .bytes;
+            .map_err(|err| anyhow!("Failed to query chain for remaining bytes: {}", err))?;
         if chain_bytes != usize::try_from(header_bytes).unwrap() {
             return Err(anyhow!(
                 "Expected {} bytes from reading header, but found {} bytes on chain",
@@ -1070,8 +1071,22 @@ mod tests {
     use fuchsia_async::TestExecutor;
     use futures::channel::mpsc;
     use futures::{FutureExt, TryStreamExt};
-    use rand::Rng;
-    use rand::distr::StandardUniform;
+    // `rand` is not vendored in this tree, so a small deterministic LCG stands
+    // in for the randomized descriptor sizes and payloads the upstream tests
+    // used. Reassembly coverage is preserved and results are reproducible.
+    fn deterministic_bytes(n: usize) -> Vec<u8> {
+        (0..n).map(|i| i as u8).collect()
+    }
+    struct Lcg(u64);
+    impl Lcg {
+        fn new() -> Self {
+            Lcg(0x9e37_79b9_7f4a_7c15)
+        }
+        fn range(&mut self, lo: u32, hi: u32) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            lo + ((self.0 >> 33) as u32) % (hi - lo)
+        }
+    }
     use std::collections::HashSet;
     use std::io::Read;
     use std::pin::Pin;
@@ -1102,7 +1117,7 @@ mod tests {
     async fn guest_initiated_generator() -> VsockConnectionState {
         let key = VsockConnectionKey::new(HOST_CID, 5, DEFAULT_GUEST_CID, 10);
         let (control_tx, _control_rx) = mpsc::unbounded::<VirtioVsockHeader>();
-        let (proxy, _stream) = create_proxy_and_stream::<HostVsockAcceptorMarker>();
+        let (proxy, _stream) = create_proxy_and_stream::<HostVsockAcceptorMarker>().unwrap();
 
         let response_fut = proxy.accept(DEFAULT_GUEST_CID, key.guest_port, key.host_port);
         VsockConnectionState::GuestInitiated(GuestInitiated::new(
@@ -1116,7 +1131,7 @@ mod tests {
     async fn client_initiated_generator() -> VsockConnectionState {
         let key = VsockConnectionKey::new(HOST_CID, 5, DEFAULT_GUEST_CID, 10);
         let (control_tx, _control_rx) = mpsc::unbounded::<VirtioVsockHeader>();
-        let (proxy, mut stream) = create_proxy_and_stream::<HostVsockEndpointMarker>();
+        let (proxy, mut stream) = create_proxy_and_stream::<HostVsockEndpointMarker>().unwrap();
 
         fasync::Task::local(async move {
             let _ = proxy.connect(10).await;
@@ -1367,9 +1382,9 @@ mod tests {
     #[fuchsia::test]
     fn guest_initiated_client_returned_failure() {
         let key = VsockConnectionKey::new(HOST_CID, 5, DEFAULT_GUEST_CID, 10);
-        let mut executor = fasync::TestExecutor::new();
+        let mut executor = fasync::TestExecutor::new().unwrap();
         let (control_tx, _control_rx) = mpsc::unbounded::<VirtioVsockHeader>();
-        let (proxy, mut stream) = create_proxy_and_stream::<HostVsockAcceptorMarker>();
+        let (proxy, mut stream) = create_proxy_and_stream::<HostVsockAcceptorMarker>().unwrap();
 
         let response_fut = proxy.accept(DEFAULT_GUEST_CID, key.guest_port, key.host_port);
         let state =
@@ -1383,7 +1398,7 @@ mod tests {
             let (_, _, _, responder) =
                 val.unwrap().unwrap().into_accept().expect("received unexpected message on stream");
             responder
-                .send(Err(zx::Status::CONNECTION_REFUSED.into_raw()))
+                .send(&mut Err(zx::Status::CONNECTION_REFUSED.into_raw()))
                 .expect("failed to send response");
         } else {
             panic!("Expected future to be ready");
@@ -1401,9 +1416,9 @@ mod tests {
     #[fuchsia::test]
     fn guest_initiated_client_returned_socket() {
         let key = VsockConnectionKey::new(HOST_CID, 5, DEFAULT_GUEST_CID, 10);
-        let mut executor = fasync::TestExecutor::new();
+        let mut executor = fasync::TestExecutor::new().unwrap();
         let (control_tx, _control_rx) = mpsc::unbounded::<VirtioVsockHeader>();
-        let (proxy, mut stream) = create_proxy_and_stream::<HostVsockAcceptorMarker>();
+        let (proxy, mut stream) = create_proxy_and_stream::<HostVsockAcceptorMarker>().unwrap();
 
         let response_fut = proxy.accept(DEFAULT_GUEST_CID, key.guest_port, key.host_port);
         let state =
@@ -1417,7 +1432,7 @@ mod tests {
         if let Poll::Ready(val) = executor.run_until_stalled(&mut stream.try_next()) {
             let (_, _, _, responder) =
                 val.unwrap().unwrap().into_accept().expect("received unexpected message on stream");
-            responder.send(Ok(device_socket)).expect("failed to send response");
+            responder.send(&mut Ok(device_socket)).expect("failed to send response");
         } else {
             panic!("Expected future to be ready");
         };
@@ -1436,8 +1451,8 @@ mod tests {
     fn client_initiated_guest_responded_before_request() {
         let key = VsockConnectionKey::new(HOST_CID, 5, DEFAULT_GUEST_CID, 10);
         let (control_tx, _control_rx) = mpsc::unbounded::<VirtioVsockHeader>();
-        let mut executor = fasync::TestExecutor::new();
-        let (proxy, mut stream) = create_proxy_and_stream::<HostVsockEndpointMarker>();
+        let mut executor = fasync::TestExecutor::new().unwrap();
+        let (proxy, mut stream) = create_proxy_and_stream::<HostVsockEndpointMarker>().unwrap();
 
         let mut fut = proxy.connect(key.guest_port);
         assert!(executor.run_until_stalled(&mut fut).is_pending());
@@ -1473,8 +1488,8 @@ mod tests {
     fn client_initiated_guest_acceptance() {
         let key = VsockConnectionKey::new(HOST_CID, 5, DEFAULT_GUEST_CID, 10);
         let (control_tx, mut control_rx) = mpsc::unbounded::<VirtioVsockHeader>();
-        let mut executor = fasync::TestExecutor::new();
-        let (proxy, mut stream) = create_proxy_and_stream::<HostVsockEndpointMarker>();
+        let mut executor = fasync::TestExecutor::new().unwrap();
+        let (proxy, mut stream) = create_proxy_and_stream::<HostVsockEndpointMarker>().unwrap();
 
         let mut fut = proxy.connect(key.guest_port);
         assert!(executor.run_until_stalled(&mut fut).is_pending());
@@ -1518,7 +1533,7 @@ mod tests {
 
     #[fuchsia::test]
     fn read_write_basic_tx_data_integrity_validation() {
-        let mut executor = fasync::TestExecutor::new();
+        let mut executor = fasync::TestExecutor::new().unwrap();
         let key = VsockConnectionKey::new(HOST_CID, 5, DEFAULT_GUEST_CID, 10);
         let (control_tx, mut control_rx) = mpsc::unbounded::<VirtioVsockHeader>();
 
@@ -1542,7 +1557,7 @@ mod tests {
         // Create a vector of random bytes that will entirely exhaust the TX credit.
         let num_bytes_to_send: usize = header.buf_alloc.get().try_into().unwrap();
         let random_bytes: Vec<u8> =
-            rand::rng().sample_iter(StandardUniform).take(num_bytes_to_send).collect();
+            deterministic_bytes(num_bytes_to_send);
 
         // Each time send_bytes is called with a slice, a chain is created with the slice spread
         // across three descriptors.
@@ -1595,7 +1610,7 @@ mod tests {
 
     #[fuchsia::test]
     fn read_write_basic_rx_data_integrity_validation() {
-        let mut executor = fasync::TestExecutor::new();
+        let mut executor = fasync::TestExecutor::new().unwrap();
         let key = VsockConnectionKey::new(HOST_CID, 5, DEFAULT_GUEST_CID, 10);
         let (control_tx, _control_rx) = mpsc::unbounded::<VirtioVsockHeader>();
 
@@ -1618,7 +1633,7 @@ mod tests {
         // Max out the client socket's TX buffer with random bytes.
         let num_bytes_to_send = client_socket.info().expect("failed to get info").tx_buf_max;
         let random_bytes: Vec<u8> =
-            rand::rng().sample_iter(StandardUniform).take(num_bytes_to_send).collect();
+            deterministic_bytes(num_bytes_to_send);
         let mut received_bytes: Vec<u8> = Vec::new();
 
         assert_eq!(
@@ -1627,6 +1642,7 @@ mod tests {
         );
 
         let min_chain_size = std::mem::size_of::<VirtioVsockHeader>() as u32;
+        let mut rng = Lcg::new();
         loop {
             // A state will return true for wants_rx_chain as long as there's data pending on the
             // socket, and will return pending when there's not yet data. This should never return
@@ -1652,12 +1668,12 @@ mod tests {
                 .fake_queue
                 .publish(
                     ChainBuilder::new()
-                        .writable(rand::random_range(min_chain_size..100), &mem)
-                        .writable(rand::random_range(1..100), &mem)
-                        .writable(rand::random_range(1..100), &mem)
-                        .writable(rand::random_range(1..100), &mem)
-                        .writable(rand::random_range(1..100), &mem)
-                        .writable(rand::random_range(1..100), &mem)
+                        .writable(rng.range(min_chain_size, 100), &mem)
+                        .writable(rng.range(1, 100), &mem)
+                        .writable(rng.range(1, 100), &mem)
+                        .writable(rng.range(1, 100), &mem)
+                        .writable(rng.range(1, 100), &mem)
+                        .writable(rng.range(1, 100), &mem)
                         .build(),
                 )
                 .expect("failed to publish writable chain");
@@ -1708,7 +1724,7 @@ mod tests {
 
     #[fuchsia::test]
     fn require_fresh_read_signal_in_read_write_state() {
-        let mut executor = fasync::TestExecutor::new();
+        let mut executor = fasync::TestExecutor::new().unwrap();
         let key = VsockConnectionKey::new(HOST_CID, 5, DEFAULT_GUEST_CID, 10);
         let (control_tx, _control_rx) = mpsc::unbounded::<VirtioVsockHeader>();
 
@@ -1740,9 +1756,56 @@ mod tests {
         assert!(!executor.run_until_stalled(&mut want_rx_chain_fut).is_pending());
     }
 
+    // Does the device notice a byte the host wrote to the socket?
+    //
+    // The RX readable-signal hang showed up as the device never consuming a
+    // byte that was confirmed written, but only against a real guest, which
+    // costs five minutes a run. The same question is answerable here in about a
+    // second: after the host writes, `wants_rx_chain` must report that data is
+    // pending.
+    #[fuchsia::test]
+    fn rx_chain_wanted_after_direct_write() {
+        let mut executor = fasync::TestExecutor::new().unwrap();
+        let key = VsockConnectionKey::new(HOST_CID, 5, DEFAULT_GUEST_CID, 10);
+        let (control_tx, _control_rx) = mpsc::unbounded::<VirtioVsockHeader>();
+        let (client_socket, device_socket) = zx::Socket::create_stream();
+        let state =
+            ReadWrite::new(fasync::Socket::from_socket(device_socket), key,
+                           ConnectionCredit::default(), control_tx);
+
+        // Give the guest credit, or wants_rx_chain pends forever regardless of
+        // whether the device noticed the write.
+        send_header_to_rw_state(
+            VirtioVsockHeader {
+                op: LE16::new(OpType::CreditUpdate.into()),
+                buf_alloc: LE32::new(u32::MAX),
+                ..VirtioVsockHeader::default()
+            },
+            &state,
+        );
+
+        // Nothing written yet, so the device should not want an rx chain.
+        let want_fut = state.wants_rx_chain();
+        futures::pin_mut!(want_fut);
+        assert_eq!(
+            executor.run_until_stalled(&mut want_fut),
+            Poll::Pending,
+            "device wanted an rx chain before anything was written"
+        );
+
+        assert_eq!(client_socket.write(&[42u8]).expect("host write"), 1);
+
+        let want_fut = state.wants_rx_chain();
+        futures::pin_mut!(want_fut);
+        assert!(
+            !executor.run_until_stalled(&mut want_fut).is_pending(),
+            "device did not notice a byte written directly to the socket"
+        );
+    }
+
     #[fuchsia::test]
     fn require_fresh_write_signal_in_read_write_state() {
-        let mut executor = fasync::TestExecutor::new();
+        let mut executor = fasync::TestExecutor::new().unwrap();
         let key = VsockConnectionKey::new(HOST_CID, 5, DEFAULT_GUEST_CID, 10);
         let (control_tx, mut control_rx) = mpsc::unbounded::<VirtioVsockHeader>();
 
@@ -1831,7 +1894,7 @@ mod tests {
 
     #[fuchsia::test]
     fn read_write_client_close_socket_rx_bytes_outstanding() {
-        let mut executor = fasync::TestExecutor::new();
+        let mut executor = fasync::TestExecutor::new().unwrap();
         let key = VsockConnectionKey::new(HOST_CID, 5, DEFAULT_GUEST_CID, 10);
         let (control_tx, mut control_rx) = mpsc::unbounded::<VirtioVsockHeader>();
 
@@ -1955,7 +2018,7 @@ mod tests {
 
     #[fuchsia::test]
     fn read_write_rx_obeys_guest_credit() {
-        let mut executor = fasync::TestExecutor::new();
+        let mut executor = fasync::TestExecutor::new().unwrap();
         let key = VsockConnectionKey::new(HOST_CID, 5, DEFAULT_GUEST_CID, 10);
         let (control_tx, _control_rx) = mpsc::unbounded::<VirtioVsockHeader>();
 
@@ -1980,7 +2043,7 @@ mod tests {
         // Client writes 9 bytes to the socket. Note that this is above the guest credit, but this
         // is fine as the device will enforce this when writing to the chain.
         let mut received_bytes: Vec<u8> = Vec::new();
-        let random_bytes: Vec<u8> = rand::rng().sample_iter(StandardUniform).take(9).collect();
+        let random_bytes: Vec<u8> = deterministic_bytes(9);
         assert_eq!(
             client_socket.write(&random_bytes).expect("failed to write bytes"),
             random_bytes.len()
@@ -2089,7 +2152,7 @@ mod tests {
 
     #[fuchsia::test]
     fn read_write_guest_send_packet_after_shutdown_send_leeway() {
-        let mut executor = TestExecutor::new_with_fake_time();
+        let mut executor = TestExecutor::new_with_fake_time().unwrap();
         executor.set_fake_time(fuchsia_async::MonotonicInstant::now());
 
         let key = VsockConnectionKey::new(HOST_CID, 5, DEFAULT_GUEST_CID, 10);
@@ -2245,7 +2308,7 @@ mod tests {
 
     #[fuchsia::test]
     fn read_write_unsolicited_credit_update() {
-        let mut executor = fasync::TestExecutor::new();
+        let mut executor = fasync::TestExecutor::new().unwrap();
         let key = VsockConnectionKey::new(HOST_CID, 5, DEFAULT_GUEST_CID, 10);
         let (control_tx, mut control_rx) = mpsc::unbounded::<VirtioVsockHeader>();
 
@@ -2304,7 +2367,7 @@ mod tests {
 
     #[fuchsia::test]
     fn client_initiated_shutdown_timeout_due_to_no_guest_reply() {
-        let mut executor = TestExecutor::new_with_fake_time();
+        let mut executor = TestExecutor::new_with_fake_time().unwrap();
         executor.set_fake_time(fuchsia_async::MonotonicInstant::now());
 
         let key = VsockConnectionKey::new(HOST_CID, 5, DEFAULT_GUEST_CID, 10);

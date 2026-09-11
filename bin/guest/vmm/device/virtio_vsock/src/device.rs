@@ -158,15 +158,25 @@ impl VsockDevice {
                     if let Some(connection) = connection {
                         connection.handle_guest_tx(op, header, chain).await
                     } else {
-                        if op == OpType::Reset {
-                            // Ignore spurious Reset packets for non-existent connections.
-                            Ok(())
-                        } else {
-                            Err(anyhow!(
+                        match op {
+                            // A connection is removed only after its shutdown sent the guest a
+                            // reset packet, but the guest may still have TX packets it queued
+                            // before it processed that reset. These are the same stragglers a
+                            // still-open connection drops in ClientInitiatedShutdown, so drop them
+                            // silently here too. Erroring instead force-closes and re-sends a reset
+                            // for every packet: under the single-VCPU TCG guest, which is slow to
+                            // converge on the reset, that per-packet reset floods the unbounded
+                            // control channel (hundreds of MB) and starves the device loop from
+                            // delivering the original reset, deadlocking teardown.
+                            OpType::Reset
+                            | OpType::ReadWrite
+                            | OpType::CreditUpdate
+                            | OpType::CreditRequest => Ok(()),
+                            op => Err(anyhow!(
                                 "Received spurious {:?} packet for non-existent connection: {:?}",
                                 op,
                                 key
-                            ))
+                            )),
                         }
                     }
                 }
@@ -242,10 +252,10 @@ impl VsockDevice {
     ) -> Result<(), Error> {
         let result = match chain.remaining() {
             Ok(remaining) => {
-                if remaining.bytes < mem::size_of::<VirtioVsockHeader>() {
+                if remaining < mem::size_of::<VirtioVsockHeader>() {
                     Err(anyhow!(
                         "Writable chain ({}) is smaller than a vsock header ({})",
-                        remaining.bytes,
+                        remaining,
                         mem::size_of::<VirtioVsockHeader>()
                     ))
                 } else {
@@ -367,7 +377,7 @@ impl VsockDevice {
                 log::error!(
                     "Exhausted all ephemeral ports when handling a client initiated connection"
                 );
-                return responder.send(Err(err.into_raw()));
+                return responder.send(&mut Err(err.into_raw()));
             }
 
             let key =
@@ -583,9 +593,10 @@ mod tests {
     ) {
         match request {
             HostVsockEndpointRequest::Listen { port, acceptor, responder } => {
-                let result = device.listen(port, acceptor.into_proxy());
+                let result =
+                    device.listen(port, acceptor.into_proxy().expect("into_proxy requires an executor"));
                 responder
-                    .send(result.map_err(|err| err.into_raw()))
+                    .send(&mut result.map_err(|err| err.into_raw()))
                     .expect("failed to send listen response");
             }
             HostVsockEndpointRequest::Connect { guest_port, responder } => device
@@ -596,7 +607,7 @@ mod tests {
     }
 
     fn serve_host_vsock_endpoints(device: Rc<VsockDevice>) -> HostVsockEndpointProxy {
-        let (proxy, stream) = create_proxy_and_stream::<HostVsockEndpointMarker>();
+        let (proxy, stream) = create_proxy_and_stream::<HostVsockEndpointMarker>().unwrap();
         fasync::Task::local(async move {
             stream
                 .for_each_concurrent(None, |request| {
@@ -695,8 +706,8 @@ mod tests {
     fn malformed_rx_chain_doesnt_consume_packet() {
         let guest_port = 123;
         let header_size = mem::size_of::<VirtioVsockHeader>() as u32;
-        let mut executor = fasync::TestExecutor::new();
-        let (proxy, mut stream) = create_proxy_and_stream::<HostVsockEndpointMarker>();
+        let mut executor = fasync::TestExecutor::new().unwrap();
+        let (proxy, mut stream) = create_proxy_and_stream::<HostVsockEndpointMarker>().unwrap();
 
         let device = VsockDevice::new();
 
@@ -827,11 +838,39 @@ mod tests {
     }
 
     #[fuchsia::test]
+    async fn drop_straggler_packet_for_unknown_connection() {
+        // A ReadWrite packet for a connection that was already removed is a straggler the
+        // guest queued before processing the connection's reset. The device must drop it
+        // silently rather than send another reset; re-sending a reset per straggler is what
+        // floods the control channel and deadlocks teardown under the slow TCG guest.
+        let host_port = 123;
+        let guest_port = 456;
+        let device = VsockDevice::new();
+
+        let mut control_packets =
+            device.control_packet_rx.take().expect("No control packet rx channel");
+
+        let mem = IdentityDriverMem::new();
+        let mut state = TestQueue::new(32, &mem);
+
+        // Send a readable chain with a ReadWrite for a non-existent connection.
+        let header = simple_guest_to_host_header(guest_port, host_port, 0, OpType::ReadWrite);
+        let header_bytes = header.as_bytes();
+        state.fake_queue.publish(ChainBuilder::new().readable(header_bytes, &mem).build()).unwrap();
+        let chain = ReadableChain::new(state.queue.next_chain().unwrap(), &mem);
+        device.handle_tx_queue(chain).await.unwrap();
+        state.fake_queue.next_used().unwrap();
+
+        // No control packet (in particular, no reset) should have been queued for the guest.
+        assert!(control_packets.try_next().is_err());
+    }
+
+    #[fuchsia::test]
     fn guest_rx_from_two_client_initiated_connections() {
         let guest_port = 12345;
         let header_size = mem::size_of::<VirtioVsockHeader>() as u32;
-        let mut executor = fasync::TestExecutor::new();
-        let (proxy, mut stream) = create_proxy_and_stream::<HostVsockEndpointMarker>();
+        let mut executor = fasync::TestExecutor::new().unwrap();
+        let (proxy, mut stream) = create_proxy_and_stream::<HostVsockEndpointMarker>().unwrap();
 
         let device = VsockDevice::new();
 
@@ -976,7 +1015,7 @@ mod tests {
         let device = VsockDevice::new();
         let device_proxy = serve_host_vsock_endpoints(device.clone());
 
-        let (client_end, mut client_stream) = create_request_stream::<HostVsockAcceptorMarker>();
+        let (client_end, mut client_stream) = create_request_stream::<HostVsockAcceptorMarker>().unwrap();
 
         device_proxy
             .listen(host_port, client_end)
@@ -1035,7 +1074,7 @@ mod tests {
         assert_eq!(port, host_port);
 
         let (_client_socket, device_socket) = zx::Socket::create_stream();
-        responder.send(Ok(device_socket)).expect("failed to send response to device");
+        responder.send(&mut Ok(device_socket)).expect("failed to send response to device");
 
         // The device sent a reply to the guest.
         let mem = IdentityDriverMem::new();
@@ -1081,7 +1120,7 @@ mod tests {
         let device = VsockDevice::new();
         let device_proxy = serve_host_vsock_endpoints(device.clone());
 
-        let (client_end1, client_stream1) = create_request_stream::<HostVsockAcceptorMarker>();
+        let (client_end1, client_stream1) = create_request_stream::<HostVsockAcceptorMarker>().unwrap();
 
         let result = device_proxy
             .listen(12345, client_end1)
@@ -1090,7 +1129,7 @@ mod tests {
         assert!(result.is_ok());
 
         // Already listening on port 12345.
-        let (client_end2, _client_stream2) = create_request_stream::<HostVsockAcceptorMarker>();
+        let (client_end2, _client_stream2) = create_request_stream::<HostVsockAcceptorMarker>().unwrap();
         let result = device_proxy
             .listen(12345, client_end2)
             .await
@@ -1102,7 +1141,7 @@ mod tests {
 
         // Now that the first client has stopped listening on the port, another client can register
         // as a listener.
-        let (client_end3, _client_stream3) = create_request_stream::<HostVsockAcceptorMarker>();
+        let (client_end3, _client_stream3) = create_request_stream::<HostVsockAcceptorMarker>().unwrap();
         let result = device_proxy
             .listen(12345, client_end3)
             .await

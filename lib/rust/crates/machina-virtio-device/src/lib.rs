@@ -22,8 +22,9 @@ pub use notify::NotifyEvent;
 use {
     fidl_fuchsia_virtualization_hardware::{
         StartInfo, VirtioDeviceReadyResponder, VirtioDeviceRequest, VirtioDeviceRequestStream,
+        VirtioQueueConfig,
     },
-    fuchsia_zircon::{self as zx},
+    fuchsia_zircon::{self as zx, HandleBased},
     futures::{task::AtomicWaker, Stream, TryFutureExt, TryStreamExt},
     parking_lot::Mutex,
     std::{
@@ -200,6 +201,9 @@ pub fn builder_from_start_info(
     DeviceBuilder::new(
         guest
             .map(|guest| {
+                // StartInfo already carries a typed zx::Guest (the modern FIDL
+                // binding maps the guest handle field to it), which
+                // GuestBellTrap::new borrows directly.
                 GuestBellTrap::new(&guest, zx::GPAddr(trap.addr as usize), trap.size as usize)
             })
             .transpose()?,
@@ -241,7 +245,11 @@ pub async fn config_builder_from_stream<'a, N: Clone, M: DriverMem, Q: QueueChec
 ) -> Result<(Device<'a, N>, VirtioDeviceReadyResponder), DeviceError> {
     while let Some(msg) = stream.try_next().await? {
         match msg {
-            VirtioDeviceRequest::ConfigureQueue { queue, size, desc, avail, used, responder } => {
+            VirtioDeviceRequest::ConfigureQueue { config, responder } => {
+                // The real fuchsia.virtualization.hardware binding wraps the queue
+                // parameters in a VirtioQueueConfig struct rather than passing them
+                // as flat method arguments.
+                let VirtioQueueConfig { queue, size, desc, avail, used } = config;
                 queues.check_queue(queue, builder.configured_queues()).map_err(Into::into)?;
                 builder = builder.add_queue(QueueConfig { queue, size, desc, avail, used })?;
                 responder.send()?;

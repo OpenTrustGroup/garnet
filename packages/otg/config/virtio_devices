@@ -1,5 +1,7 @@
 {
-    "packages": {},
+    "packages": {
+        "virtio_rng": "//garnet/bin/guest/vmm/device/virtio_rng:virtio_rng"
+    },
     "labels": [
         "//garnet/lib/rust/crates/machina-virtio-device:machina_virtio_device",
         "//garnet/lib/rust/crates/virtio-device:virtio_device"

@@ -1,0 +1,57 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+#
+# Track A import of the F6 //src/virtualization/bin/vmm/device/virtio_rng Rust
+# device: the entropy device that answers the
+# fuchsia.virtualization.hardware.VirtioRng protocol. It hosts itself as a CFv1
+# outgoing service directory through the extended fuchsia_component shim
+# ServiceFs and runs on the shim fuchsia_async / fidl / virtio runtime.
+
+import("//build/package.gni")
+import("//build/rust/rustc_binary.gni")
+
+rustc_binary("bin") {
+  name = "virtio_rng"
+  output_name = "virtio_rng"
+  # testonly because it depends on the testonly virtio / shim crates; the device
+  # is test-packaged for the QEMU image like the other porting spikes.
+  testonly = true
+  edition = "2018"
+
+  sources = [ "src/main.rs" ]
+
+  deps = [
+    "//garnet/lib/modern_fidl:fidl_fuchsia_virtualization_hardware",
+    "//garnet/lib/rust/crates/machina-virtio-device:machina_virtio_device",
+    "//garnet/lib/rust/crates/fidl:fidl",
+    "//garnet/lib/rust/crates/fuchsia_async:fuchsia_async",
+    "//garnet/lib/rust/crates/shim/fuchsia_component",
+    "//garnet/lib/rust/crates/shim/fuchsia_syslog",
+    "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon",
+    "//garnet/lib/rust/crates/virtio-device:virtio_device",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:futures",
+
+  ]
+}
+
+# CFv1 component package. The VMM controller launches this URL and
+# connects to fuchsia.virtualization.hardware.VirtioRng on the outgoing
+# directory the device serves through the fuchsia_component shim ServiceFs.
+package("virtio_rng") {
+  testonly = true
+
+  deps = [ ":bin" ]
+
+  # The 2018 modern_rustc places the linked binary in the target's out dir
+  # rather than the legacy rust_crates/ root, so reference it there (same form
+  # the modern rust test packages in this tree use).
+  binary = rebase_path(get_label_info(":bin", "target_out_dir") + "/virtio_rng",
+                       root_build_dir)
+
+  meta = [
+    {
+      path = rebase_path("meta/virtio_rng.cmx")
+      dest = "virtio_rng.cmx"
+    },
+  ]
+}

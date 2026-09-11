@@ -3,5 +3,9 @@
         "garnet/packages/otg/experimental/linux_guest",
         "garnet/packages/otg/experimental/zircon_guest"
     ],
-    "packages": {}
+    "packages": {
+        "vsock_test_package": "//garnet/bin/guest/tests/vsock_test:vsock_test_package",
+        "vsock_perf_package": "//garnet/bin/guest/tests/vsock_perf:vsock_perf_package",
+        "zenoh_vsock_e2e_test_package": "//garnet/bin/guest/tests/zenoh_vsock_e2e_test:zenoh_vsock_e2e_test_package"
+    }
 }

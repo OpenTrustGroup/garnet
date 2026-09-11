@@ -39,7 +39,10 @@ rustc_binary("vsock_perf") {
 
 package("vsock_perf_package") {
   testonly = true
-  deprecated_system_image = true
+
+  # This tree's package() still spells the flag system_image; upstream renamed
+  # it to deprecated_system_image.
+  system_image = true
 
   deps = [ ":vsock_perf" ]
 

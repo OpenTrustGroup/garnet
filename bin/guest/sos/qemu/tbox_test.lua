@@ -36,6 +36,12 @@ sos_config:setVgicPaddr(0x8000000, 0x80a0000)
 -- with ETXTBSY ("Text file busy"). ramfs has no such limit.
 sos_config:setCmdline("console=hvc0 rootfstype=ramfs INITTAB=/etc/inittab.guest_test")
 
+-- The out-of-process virtio-vsock device, whose HostVsockEndpoint can open a
+-- connection to the guest as well as accept one. The host guest tests drive this
+-- guest and need both directions; nothing in the QEMU image needs the
+-- in-process device, whose own tests run without a guest.
+sos_config:setVsockDevice("proxy")
+
 -- vgic percpu_interrupt
 sos_config:setVgicPercpuIrq(15)
 

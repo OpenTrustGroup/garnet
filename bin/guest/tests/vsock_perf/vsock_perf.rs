@@ -3,17 +3,20 @@
 // found in the LICENSE file.
 
 //! Guest vsock micro-benchmark driver: a port of F31
-//! `src/virtualization/lib/cli/src/vsockperf.rs`. It boots a Linux guest via the
-//! harness, triggers the guest util's `micro_benchmark` over the console
+//! `src/virtualization/lib/cli/src/vsockperf.rs`. It attaches to a Linux guest
+//! via the harness, triggers the guest util's `micro_benchmark` over the console
 //! (mirroring F31's `get_console` + command write), accepts the guest's nine
 //! vsock streams on `HOST_PORT`, and measures round-trip latency and throughput.
 //! It does that once per guest manager in the tree, so the numbers can be read
 //! against the manager that set the guest up.
 //!
-//! This is a perf tool, not a routine CI gate: the guest moves ~tens of GiB
-//! (128 MiB x N per stream), which is impractical under emulation. It asserts the
-//! data-corruption check passes and logs the measured percentiles as plain lines
-//! (upstream's prettytable is not available here).
+//! Upstream moves tens of GiB (128 MiB x 100 per stream), which is impractical
+//! under emulation, so the transfer is sized from THROUGHPUT_SIZE_BYTES and
+//! THROUGHPUT_ITERATIONS below and the util is told to match. What CI gets from
+//! the run is the nine concurrent streams and the flow control they exercise,
+//! not the rate; it asserts the data-corruption check passes and logs the
+//! measured percentiles as plain lines (upstream's prettytable is not available
+//! here).
 
 use anyhow::{anyhow, Error};
 use fidl::endpoints::create_request_stream;
@@ -29,7 +32,16 @@ use std::fmt;
 use std::time::Duration;
 
 const LATENCY_CHECK_SIZE_BYTES: usize = 4096;
-const THROUGHPUT_SIZE_BYTES: usize = (1 << 20) * 128;
+
+// Each throughput iteration moves THROUGHPUT_SIZE_BYTES in each direction, and
+// each test runs THROUGHPUT_ITERATIONS of them (the multi-stream test half as
+// many, as upstream does). Upstream moves 128 MiB a hundred times, which a guest
+// under emulation cannot finish inside a CI timeout, so the util takes both
+// numbers as arguments and both sides are sized from here. The rates the run
+// reports are therefore emulation rates; what is worth gating on is the
+// concurrency and the flow control the transfers exercise.
+const THROUGHPUT_SIZE_BYTES: usize = 1 << 20;
+const THROUGHPUT_ITERATIONS: usize = 6;
 
 const HOST_PORT: u32 = 8500;
 const CONTROL_STREAM: u32 = 8501;
@@ -49,7 +61,6 @@ const MULTI_STREAM_MAGIC_NUM5: u8 = 128;
 const SINGLE_STREAM_BIDIRECTIONAL: u32 = 8509;
 const SINGLE_STREAM_BIDIRECTIONAL_MAGIC_NUM: u8 = 129;
 
-const SHELL_READY_MARKER: &str = "=== LINUX_GUEST SHELL READY ===";
 /// The test utility the guest runs, and its subcommand.
 const UTIL: &str = "virtio_vsock_test_util";
 const UTIL_ARG: &str = "micro_benchmark";
@@ -270,7 +281,7 @@ async fn run_single_stream_bidirectional_test(
     let total_size = THROUGHPUT_SIZE_BYTES;
     let mut rx: Vec<u64> = Vec::new();
     let mut tx: Vec<u64> = Vec::new();
-    for _ in 0..100 {
+    for _ in 0..THROUGHPUT_ITERATIONS {
         let before = now();
         let (write_finish, read_finish) = try_join!(
             write_single_stream(total_size, &mut write_socket),
@@ -297,7 +308,7 @@ async fn run_single_stream_unidirectional_round_trip_test(
     wait_for_magic_numbers(HashSet::from([SINGLE_STREAM_MAGIC_NUM]), control_socket).await?;
     let total_size = THROUGHPUT_SIZE_BYTES;
     let mut durations: Vec<u64> = Vec::new();
-    for _ in 0..100 {
+    for _ in 0..THROUGHPUT_ITERATIONS {
         let before = now();
         write_read_high_throughput(total_size, &mut data_socket).await?;
         durations.push(delta_nanos(before, now()));
@@ -332,7 +343,7 @@ async fn run_multi_stream_unidirectional_round_trip_test(
     .await?;
     let total_size = THROUGHPUT_SIZE_BYTES;
     let mut durations: Vec<u64> = Vec::new();
-    for _ in 0..50 {
+    for _ in 0..(THROUGHPUT_ITERATIONS / 2) {
         let before = now();
         try_join!(
             write_read_high_throughput(total_size, &mut s1),
@@ -382,28 +393,40 @@ async fn run_latency_test(
 
 #[test]
 fn linux_guest_vsock_perf() {
-    let mut executor = fasync::LocalExecutor::new().expect("failed to create executor");
     syslog::init().expect("failed to initialize syslog");
 
-    executor.run_singlethreaded(async {
-        // Measured once per guest manager. The managers only set the guest up;
-        // once the endpoint is bound the samples cross the same device and the
-        // same guest, so two similar sets of numbers is the expected result and
-        // a pair that differ is the finding.
-        for backend in guest_test::ALL_BACKENDS {
-            log::info!("vsock_perf: measuring against the {:?} manager", backend);
-            measure(backend).await;
-        }
-    });
+    // Run the benchmark on a thread of its own with a large stack. The future
+    // this builds nests the whole benchmark, and the multi-stream test joins
+    // five transfers each holding a page-sized buffer across an await, so the
+    // composed future is far larger than the 256 KiB a thread is given by
+    // default; on the default stack it faults on the guard page partway through.
+    let thread = std::thread::Builder::new()
+        .name("vsock_perf".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let mut executor = fasync::LocalExecutor::new().expect("failed to create executor");
+            executor.run_singlethreaded(async {
+                // Measured once per guest manager. The managers only set the guest up;
+                // once the endpoint is bound the samples cross the same device and the
+                // same guest, so two similar sets of numbers is the expected result and
+                // a pair that differ is the finding.
+                for backend in guest_test::ALL_BACKENDS {
+                    log::info!("vsock_perf: measuring against the {:?} manager", backend);
+                    measure(backend).await;
+                }
+            });
+        })
+        .expect("failed to spawn the benchmark thread");
+    thread.join().expect("benchmark thread panicked");
 }
 
-/// Boots a guest through `backend`, runs the benchmark over it and logs the
-/// numbers.
+/// Attaches to the guest through `backend`, runs the benchmark over it and logs
+/// the numbers. The guest is left running for the tests that follow.
 async fn measure(backend: GuestBackendKind) {
     let guest = LinuxGuest::new();
     let mut instance = GuestInstance::start_with(backend, &guest)
         .await
-        .expect("GuestInstance::start_with (GuestManager.Launch) failed");
+        .expect("GuestInstance::start_with (attaching to the running guest) failed");
 
     // Listen on 8500 for the guest's nine benchmark streams before triggering it.
     let endpoint = instance.get_host_vsock_endpoint().await.expect("host vsock endpoint");
@@ -416,18 +439,23 @@ async fn measure(backend: GuestBackendKind) {
         .map_err(zx::Status::from_raw)
         .expect("Listen returned an error");
 
-    // Boot to the shell, then start the micro benchmark over the console.
+    // Reach the shell, then start the micro benchmark over the console.
     let mut console = instance
         .console()
         .on_timeout(Duration::from_secs(120), || Err(anyhow!("timed out awaiting console")))
         .await
         .expect("guest console served by the vmm");
     console
-        .wait_for_marker(SHELL_READY_MARKER)
-        .on_timeout(Duration::from_secs(180), || Err(anyhow!("guest never reached its shell")))
+        .wait_for_shell(Duration::from_secs(180))
         .await
         .expect("guest shell ready");
-    let command = guest.test_util_command(UTIL, &[UTIL_ARG]).join(" ");
+    // The util sizes its transfers from what the host asks for, so both ends
+    // agree on how much a throughput iteration moves.
+    let iterations = THROUGHPUT_ITERATIONS.to_string();
+    let bytes = THROUGHPUT_SIZE_BYTES.to_string();
+    let command = guest
+        .test_util_command(UTIL, &[UTIL_ARG, "--iterations", &iterations, "--bytes", &bytes])
+        .join(" ");
     console.send_command(&command).await.expect("send micro_benchmark command");
 
     // Accept the nine expected streams, keyed by the guest's source port.
@@ -466,38 +494,80 @@ async fn measure(backend: GuestBackendKind) {
         .await
         .expect("accepted all benchmark streams");
 
+    let mut control = active.remove(&CONTROL_STREAM).unwrap();
+    let latency = active.remove(&LATENCY_CHECK_STREAM).unwrap();
+    let bidirectional = active.remove(&SINGLE_STREAM_BIDIRECTIONAL).unwrap();
+    let single_stream = active.remove(&SINGLE_STREAM_THROUGHPUT).unwrap();
+    let multi_stream1 = active.remove(&MULTI_STREAM_THROUGHPUT1).unwrap();
+    let multi_stream2 = active.remove(&MULTI_STREAM_THROUGHPUT2).unwrap();
+    let multi_stream3 = active.remove(&MULTI_STREAM_THROUGHPUT3).unwrap();
+    let multi_stream4 = active.remove(&MULTI_STREAM_THROUGHPUT4).unwrap();
+    let multi_stream5 = active.remove(&MULTI_STREAM_THROUGHPUT5).unwrap();
+
+    // Each throughput test takes its socket by value, so the connection would be
+    // closed the moment that test returned. The device announces the end of its
+    // send direction as soon as it sees the client close, even while bytes it
+    // has not yet handed to the guest are still buffered; a guest reader that
+    // drains its own queue first then takes that announcement for end of file
+    // and stops short of the transfer. Under emulation the device is the slow
+    // side and loses that race every time. Only the latency check needs the
+    // close, because it echoes until end of file; the throughput tests each move
+    // an agreed number of bytes and end on their own. So hold a duplicate handle
+    // of every throughput socket until the whole benchmark is done.
+    let keep_open: Vec<zx::Socket> = [
+        &bidirectional,
+        &single_stream,
+        &multi_stream1,
+        &multi_stream2,
+        &multi_stream3,
+        &multi_stream4,
+        &multi_stream5,
+    ]
+    .iter()
+    .map(|socket| {
+        socket
+            .as_ref()
+            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+            .expect("duplicate benchmark socket")
+    })
+    .collect();
+
     let mut m = Measurements::default();
     let bench = async {
-        run_latency_test(active.remove(&LATENCY_CHECK_STREAM).unwrap(), &mut m).await?;
-        run_single_stream_bidirectional_test(
-            active.remove(&SINGLE_STREAM_BIDIRECTIONAL).unwrap(),
-            active.get_mut(&CONTROL_STREAM).unwrap(),
-            &mut m,
-        )
-        .await?;
-        run_single_stream_unidirectional_round_trip_test(
-            active.remove(&SINGLE_STREAM_THROUGHPUT).unwrap(),
-            active.get_mut(&CONTROL_STREAM).unwrap(),
-            &mut m,
-        )
-        .await?;
+        run_latency_test(latency, &mut m).await?;
+        run_single_stream_bidirectional_test(bidirectional, &mut control, &mut m).await?;
+        run_single_stream_unidirectional_round_trip_test(single_stream, &mut control, &mut m)
+            .await?;
         run_multi_stream_unidirectional_round_trip_test(
-            active.remove(&MULTI_STREAM_THROUGHPUT1).unwrap(),
-            active.remove(&MULTI_STREAM_THROUGHPUT2).unwrap(),
-            active.remove(&MULTI_STREAM_THROUGHPUT3).unwrap(),
-            active.remove(&MULTI_STREAM_THROUGHPUT4).unwrap(),
-            active.remove(&MULTI_STREAM_THROUGHPUT5).unwrap(),
-            active.get_mut(&CONTROL_STREAM).unwrap(),
+            multi_stream1,
+            multi_stream2,
+            multi_stream3,
+            multi_stream4,
+            multi_stream5,
+            &mut control,
             &mut m,
         )
         .await?;
         Ok::<(), Error>(())
     };
-    bench.await.expect("vsock microbenchmark");
+    if let Err(err) = bench.await {
+        // A host-side failure here is usually the consequence of the guest util
+        // giving up: it prints its own error and exits, which closes every
+        // stream and leaves the host reporting only the end of a socket. The
+        // console is the one place the util's message appears, so report it
+        // alongside the host error rather than failing with half the story.
+        let guest_output = console
+            .read_some()
+            .on_timeout(Duration::from_secs(5), || Ok("<nothing within 5s>".to_string()))
+            .await
+            .unwrap_or_else(|err| format!("<unavailable: {}>", err));
+        panic!("vsock microbenchmark: {:#}; guest console said: {:?}", err, guest_output);
+    }
 
-    // Return the manager to idle so the next backend, and the next
-    // sequentially-run guest test, can Launch.
-    instance.stop().await.expect("guest stopped cleanly via ForceShutdown");
+    // The benchmark is over, so let the guest util see every stream close and
+    // exit.
+    drop(keep_open);
+    drop(control);
 
     m.log();
     assert_eq!(m.data_corruption, Some(true), "vsock data-corruption check passed");

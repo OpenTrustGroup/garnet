@@ -53,9 +53,6 @@ const PAYLOAD: &str = "hello from the guest";
 /// `EnclosedGuest::test_util_command`.
 const PEER_UTIL: &str = "zenoh_vsock_peer";
 
-/// Printed by the guest's init just before it starts the shell.
-const SHELL_READY_MARKER: &str = "=== LINUX_GUEST SHELL READY ===";
-
 /// Booting a Linux guest and paging a zenoh build off a romfs is slow under TCG.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(240);
 /// Once the guest is running, everything else is a handful of round trips.
@@ -140,20 +137,14 @@ fn publish_a_sample_over_vsock(backend: GuestBackendKind) {
                 }
 
                 let result = async {
-                    // Attach to the console before waiting on anything else. The
-                    // guest is already booting, and the shell marker is a single
-                    // line on a stream nobody replays: a console attached after
-                    // it has gone by waits for it forever.
+                    // Attach to the console before waiting on anything else, so
+                    // that whatever the guest says while the zenoh side comes up
+                    // is on the stream this test reads.
                     let mut console = instance
                         .console()
                         .on_timeout(BOOT_TIMEOUT, || Err(anyhow!("no console from the vmm")))
                         .await?;
-                    console
-                        .wait_for_marker(SHELL_READY_MARKER)
-                        .on_timeout(BOOT_TIMEOUT, || {
-                            Err(anyhow!("guest never reached its shell"))
-                        })
-                        .await?;
+                    console.wait_for_shell(BOOT_TIMEOUT).await?;
 
                     // Only dial once the Fuchsia side is listening.
                     listening_rx
@@ -180,13 +171,10 @@ fn publish_a_sample_over_vsock(backend: GuestBackendKind) {
                     }
                 };
 
-                // The peer publishes from inside the guest, so the guest has to
-                // outlive the sample. Stopping it here without waiting kills the
-                // vmm within milliseconds of the command reaching the shell, and
-                // the subscriber then waits out its whole deadline for a sample
-                // nothing is left to send. Wait for the zenoh side to finish,
-                // then shut down: a guest left running outlives the test and
-                // fails every later one with AlreadyRunning.
+                // The peer publishes from inside the guest, so this side waits
+                // for the zenoh side to finish rather than returning as soon as
+                // the command has been sent. The guest itself is left running:
+                // it is the guest every test here attaches to.
                 if let Some(console) = console.as_mut() {
                     // Keep reading the guest console while the zenoh side works.
                     // A console nobody reads fills up and blocks the peer
@@ -226,7 +214,6 @@ fn publish_a_sample_over_vsock(backend: GuestBackendKind) {
                         eprintln!("guest (partial): {}", pending.trim());
                     }
                 }
-                let _ = instance.stop().await;
             });
         })
         .expect("spawn the guest harness thread");

@@ -21,11 +21,14 @@
 //!
 //! Known gap: without CFv2 realm isolation (upstream uses RealmBuilder to get a
 //! fresh manager per test), the sequentially-run test binaries share the manager
-//! singletons sysmgr starts, each of which runs a single guest at a time. Each
-//! test tears its guest down (`GuestInstance::stop`, `GuestManager.ForceShutdown`)
-//! so the next `Launch` succeeds; a test that crashes without tearing down its vmm
-//! could leave the manager running and make the next `Launch` return
-//! `AlreadyRunning`.
+//! singletons sysmgr starts, each of which runs a single guest at a time. On the
+//! open-ddk path the tests share the guest too: the first of them launches it,
+//! the rest attach to it, and none of them stops it, because under QEMU stopping
+//! a guest that has run never completes (see
+//! `wait_until_openddk_guest_running`). A test on the modern path tears its own
+//! guest down (`GuestInstance::stop`, `GuestManager.ForceShutdown`) so the next
+//! `Launch` succeeds; one that crashes without tearing down its vmm could leave
+//! the manager running and make the next `Launch` return `AlreadyRunning`.
 
 mod enclosed_guest;
 mod guest_console;

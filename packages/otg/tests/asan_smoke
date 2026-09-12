@@ -1,0 +1,5 @@
+{
+    "packages": {
+        "asan_smoke": "//garnet/bin/asan_smoke:asan_smoke"
+    }
+}

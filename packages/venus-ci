@@ -14,6 +14,7 @@
         "garnet/packages/otg/config/fxfs",
         "garnet/packages/otg/config/rust_coverage",
         "garnet/packages/otg/config/virtio_devices",
-        "garnet/packages/otg/config/guest_ci"
+        "garnet/packages/otg/config/guest_ci",
+        "garnet/packages/otg/tests/asan_smoke"
     ]
 }

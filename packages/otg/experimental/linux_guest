@@ -2,5 +2,8 @@
     "imports": [
         "garnet/packages/otg/prod/guest_runner"
     ],
-    "packages": {}
+    "packages": {},
+    "labels": [
+        "//garnet/bin/guest/tests/virtio_vsock_test_util(//build/toolchain:linux_arm64)"
+    ]
 }

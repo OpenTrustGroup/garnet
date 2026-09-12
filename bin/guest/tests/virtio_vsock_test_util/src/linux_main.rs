@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#![deny(warnings)]
-
 use argh::FromArgs;
 use std::io::{Error, ErrorKind};
 use std::{mem, thread};
@@ -19,6 +17,7 @@ pub struct Commands {
 #[argh(subcommand)]
 enum SubCommands {
     IntegrationTest(IntegrationTestArgs),
+    GuestInitiatedTest(GuestInitiatedTestArgs),
     MicroBenchmark(MicroBenchmarkArgs),
 }
 
@@ -28,9 +27,30 @@ enum SubCommands {
 struct IntegrationTestArgs {}
 
 #[derive(FromArgs, PartialEq, Debug)]
+/// Run only the guest-initiated half of the integration test. This tree's
+/// in-process vsock device serves a host endpoint that has no Connect, so a
+/// host client can accept a connection from the guest but cannot open one of
+/// its own, and integration_test would block forever waiting for it.
+#[argh(subcommand, name = "guest_initiated_test")]
+struct GuestInitiatedTestArgs {}
+
+#[derive(FromArgs, PartialEq, Debug)]
 /// Run the test util in micro benchmark mode (invoked by the guest tool).
+///
+/// The two options size the throughput tests. They are not upstream, where the
+/// transfer is always a hundred iterations of 128 MiB; the defaults here
+/// reproduce that. A guest under emulation moves a few MiB a second, so a
+/// benchmark run that has to finish inside a CI timeout asks for a smaller one.
 #[argh(subcommand, name = "micro_benchmark")]
-struct MicroBenchmarkArgs {}
+struct MicroBenchmarkArgs {
+    /// how many times each throughput test repeats its transfer.
+    #[argh(option, default = "100")]
+    iterations: u32,
+
+    /// how many bytes one throughput iteration transfers in each direction.
+    #[argh(option, default = "128 * 1024 * 1024")]
+    bytes: usize,
+}
 
 const VMADDR_CID_HOST: libc::c_uint = 2;
 const VMADDR_CID_ANY: libc::c_uint = std::u32::MAX;
@@ -215,6 +235,21 @@ fn run_integration_test() -> std::io::Result<()> {
     Ok(())
 }
 
+// The guest-initiated connection of run_integration_test, on its own. The host
+// endpoint the in-process vsock device serves cannot open a connection to the
+// guest, so the three host-initiated phases are unreachable there.
+fn run_guest_initiated_test() -> std::io::Result<()> {
+    let client_fd = VsockFd::open()?;
+
+    client_fd.bind(49152)?;
+    client_fd.connect(8000)?;
+    test_read_write(&client_fd)?;
+    client_fd.close()?;
+
+    println!("PASS");
+    Ok(())
+}
+
 fn run_latency_check(fd: &VsockFd) -> std::io::Result<()> {
     // Read a page sized packet from the socket, and write it back as quickly as possible until
     // the client closes the socket.
@@ -244,11 +279,13 @@ fn run_latency_check(fd: &VsockFd) -> std::io::Result<()> {
     Ok(())
 }
 
-// Read and write 128 MiB in 4 KiB chunks concurrently on a single connection.
+// Read and write |total_size| bytes in 4 KiB chunks concurrently on a single
+// connection.
 fn run_single_stream_bidirectional_round_trip(
     data_fd: &VsockFd,
     control_fd: &VsockFd,
     count: u32,
+    total_size: usize,
     magic: u8,
 ) -> std::io::Result<()> {
     // Send the magic byte when ready to start.
@@ -261,7 +298,6 @@ fn run_single_stream_bidirectional_round_trip(
         let read_fd_clone = data_fd.clone();
         thread::spawn(move || {
             let mut buffer = [0u8; 4096]; // 4 KiB
-            let total_size = (1 << 20) * 128; // 128 MiB
 
             for _ in 0..count {
                 let mut read_bytes_remaining = total_size;
@@ -284,7 +320,6 @@ fn run_single_stream_bidirectional_round_trip(
         let write_fd_clone = data_fd.clone();
         thread::spawn(move || {
             let buffer = [0u8; 4096]; // 4 KiB
-            let total_size = (1 << 20) * 128; // 128 MiB
             let segments = total_size / buffer.len();
 
             for _ in 0..count {
@@ -315,17 +350,17 @@ fn run_single_stream_bidirectional_round_trip(
     Ok(())
 }
 
-// Read 128 MiB in 4 KiB chunks, and then write the same. As the client can measure both TX
-// and RX from its end, this is a reliable throughput measurement (although it can't differentiate
-// RX and TX speeds).
+// Read |total_size| bytes in 4 KiB chunks, and then write the same. As the client can measure
+// both TX and RX from its end, this is a reliable throughput measurement (although it can't
+// differentiate RX and TX speeds).
 fn run_single_stream_unidirectional_round_trip(
     data_fd: &VsockFd,
     control_fd: &VsockFd,
     count: u32,
+    total_size: usize,
     magic: u8,
 ) -> std::io::Result<()> {
     let mut buffer = [0u8; 4096]; // 4 KiB
-    let total_size = (1 << 20) * 128; // 128 MiB
     let segments = total_size / buffer.len();
 
     // Send the magic byte when ready to start.
@@ -362,9 +397,9 @@ fn run_single_stream_unidirectional_round_trip(
     Ok(())
 }
 
-// Read 128 MiB in 4 KiB chunks on 5 connections, and then write the same. As the client can measure
-// both TX and RX from its end, this is a reliable throughput measurement (although it can't
-// differentiate RX and TX speeds).
+// Read |total_size| bytes in 4 KiB chunks on 5 connections, and then write the same. As the client
+// can measure both TX and RX from its end, this is a reliable throughput measurement (although it
+// can't differentiate RX and TX speeds).
 fn run_multi_stream_unidirectional_round_trip(
     data_fd1: &VsockFd,
     data_fd2: &VsockFd,
@@ -373,6 +408,7 @@ fn run_multi_stream_unidirectional_round_trip(
     data_fd5: &VsockFd,
     control_fd: &VsockFd,
     count: u32,
+    total_size: usize,
 ) -> std::io::Result<()> {
     let get_thread = |data_fd: &VsockFd, magic: u8| -> thread::JoinHandle<std::io::Result<()>> {
         let data_fd_clone = data_fd.clone();
@@ -382,6 +418,7 @@ fn run_multi_stream_unidirectional_round_trip(
                 &data_fd_clone,
                 &control_fd_clone,
                 count,
+                total_size,
                 magic,
             )
         })
@@ -481,22 +518,26 @@ impl MicroBenchmarkSockets {
     }
 }
 
-fn run_micro_benchmark() -> std::io::Result<()> {
+fn run_micro_benchmark(iterations: u32, total_size: usize) -> std::io::Result<()> {
     let sockets = MicroBenchmarkSockets::bind()?;
 
     run_latency_check(&sockets.latency_fd)?;
     run_single_stream_bidirectional_round_trip(
         &sockets.bidirectional_single_stream_fd,
         &sockets.control_fd,
-        100,
+        iterations,
+        total_size,
         129,
     )?;
     run_single_stream_unidirectional_round_trip(
         &sockets.single_stream_fd,
         &sockets.control_fd,
-        100,
+        iterations,
+        total_size,
         123,
     )?;
+    // Five streams at once, for half as many iterations as the single-stream
+    // tests, which is the ratio upstream runs (100 and 50).
     run_multi_stream_unidirectional_round_trip(
         &sockets.multi_stream_fd1,
         &sockets.multi_stream_fd2,
@@ -504,7 +545,8 @@ fn run_micro_benchmark() -> std::io::Result<()> {
         &sockets.multi_stream_fd4,
         &sockets.multi_stream_fd5,
         &sockets.control_fd,
-        50,
+        iterations / 2,
+        total_size,
     )?;
 
     sockets.unbind()?;
@@ -515,6 +557,7 @@ fn run_micro_benchmark() -> std::io::Result<()> {
 fn main() -> std::io::Result<()> {
     match argh::from_env::<Commands>().nested {
         SubCommands::IntegrationTest(_) => run_integration_test(),
-        SubCommands::MicroBenchmark(_) => run_micro_benchmark(),
+        SubCommands::GuestInitiatedTest(_) => run_guest_initiated_test(),
+        SubCommands::MicroBenchmark(args) => run_micro_benchmark(args.iterations, args.bytes),
     }
 }

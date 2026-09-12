@@ -15,6 +15,9 @@ use {
     virtio_device::chain::WritableChain,
 };
 
+// The 2018 kernel draws at most this many bytes from the cprng per call.
+const ZX_CPRNG_DRAW_MAX_LEN: usize = 256;
+
 async fn run_virtio_rng(mut con: VirtioRngRequestStream) -> Result<(), anyhow::Error> {
     // Receive start info as first message.
     let (start_info, responder) = con
@@ -42,11 +45,27 @@ async fn run_virtio_rng(mut con: VirtioRngRequestStream) -> Result<(), anyhow::E
     let write_chain = |chain| -> Result<(), anyhow::Error> {
         let mut iter = WritableChain::new(chain, &guest_mem)?;
         while let Some(mem) = iter.next().transpose()? {
-            unsafe {
-                zx::sys::zx_cprng_draw(
-                    mem.try_mut_ptr().ok_or(anyhow!("Invalid descriptor address"))?,
-                    mem.len(),
-                );
+            let ptr: *mut u8 = mem.try_mut_ptr().ok_or(anyhow!("Invalid descriptor address"))?;
+            // The 2018 kernel reports the bytes drawn through a trailing
+            // out-param and caps each call at ZX_CPRNG_DRAW_MAX_LEN, so a
+            // descriptor wider than that takes more than one draw. Upstream's
+            // single two-argument call both under-fills the buffer and leaves
+            // the out-param as whatever the caller left in x2, which the kernel
+            // then stores through.
+            let mut filled: usize = 0;
+            while filled < mem.len() {
+                let chunk = std::cmp::min(mem.len() - filled, ZX_CPRNG_DRAW_MAX_LEN);
+                let mut actual: usize = 0;
+                let status =
+                    unsafe { zx::sys::zx_cprng_draw(ptr.add(filled), chunk, &mut actual) };
+                if status != 0 || actual == 0 {
+                    return Err(anyhow!(
+                        "Failed to draw from the cprng: status {}, drew {} bytes",
+                        status,
+                        actual
+                    ));
+                }
+                filled += actual;
             }
             iter.add_written(mem.len() as u32);
         }

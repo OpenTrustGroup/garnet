@@ -252,7 +252,16 @@ extern "C" {
         // mismatch against the linked vDSO, so it must be declared.
         read_status: *mut zx_status_t,
     ) -> zx_status_t;
-    pub fn zx_cprng_draw(buffer: *mut u8, buffer_size: usize);
+    pub fn zx_cprng_draw(
+        buffer: *mut u8,
+        buffer_size: usize,
+        // Same ABI/arity story as zx_channel_call above: the 2018 kernel
+        // reports the number of bytes drawn through a trailing out-param,
+        // and caps each call at ZX_CPRNG_DRAW_MAX_LEN. The modern
+        // two-argument form leaves this as whatever is in x2, which the
+        // kernel then stores through.
+        actual: *mut usize,
+    ) -> zx_status_t;
     pub fn zx_deadline_after(nanoseconds: zx_duration_t) -> zx_time_t;
     pub fn zx_debug_write(buffer: *const u8, buffer_size: usize) -> zx_status_t;
     pub fn zx_event_create(options: u32, out: *mut zx_handle_t) -> zx_status_t;

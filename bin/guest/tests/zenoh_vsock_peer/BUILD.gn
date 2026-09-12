@@ -1,0 +1,33 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/rust/rustc_binary.gni")
+
+# Guest-side zenoh peer for the Linux guest: opens a zenoh session to the
+# Fuchsia side over vsock and publishes or subscribes on it. Built as a native
+# rustc_binary in the linux_arm64 guest toolchain (//build/toolchain), which
+# cross-compiles and statically links it for the arm64 Linux guest against the
+# aarch64 glibc sysroot (see //build/config/rust:linux_bin_link), alongside
+# virtio_vsock_test_util. The REE image build (//build/bazel/ree) copies it into
+# the guest rootfs at /test_utils, where the host test invokes it over the guest
+# console.
+#
+# Linux has AF_VSOCK and a pnet_datalink backend, so the zenoh crates build here
+# against the real tokio-vsock and pnet_datalink rather than the Fuchsia shims;
+# //third_party/rust-crates/mirrors/zenoh picks between them on is_fuchsia.
+rustc_binary("zenoh_vsock_peer") {
+  edition = "2021"
+  source_root = "src/linux_main.rs"
+  sources = [ "src/linux_main.rs" ]
+  deps = [
+    "//third_party/rust-crates/mirrors/zenoh:zenoh",
+    "//third_party/rust_crates:argh",
+    "//third_party/rust_crates:tokio",
+  ]
+
+  # The guest rootfs is a cpio archive unpacked into guest memory, so the symbol
+  # table is worth dropping: it is more than half the binary and nothing in the
+  # guest reads it. Debug this one by rebuilding without the flag.
+  rustflags = [ "-Cstrip=symbols" ]
+}

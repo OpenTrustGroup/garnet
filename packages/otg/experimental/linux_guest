@@ -4,6 +4,7 @@
     ],
     "packages": {},
     "labels": [
-        "//garnet/bin/guest/tests/virtio_vsock_test_util(//build/toolchain:linux_arm64)"
+        "//garnet/bin/guest/tests/virtio_vsock_test_util(//build/toolchain:linux_arm64)",
+        "//garnet/bin/guest/tests/zenoh_vsock_peer(//build/toolchain:linux_arm64)"
     ]
 }

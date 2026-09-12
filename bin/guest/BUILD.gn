@@ -54,11 +54,9 @@ source_set("vmm_controller_teardown") {
 
 # The guest-side halves of the out-of-process virtio devices: an ordinary
 # virtio PCI device to the guest, a FIDL client to the device component. Kept
-# out of ":lib" because it is testonly, following the device components it
-# drives.
+# out of ":lib" because only the vmm binary and the integration tests drive
+# these, and ":lib" is shared with the tools.
 source_set("virtio_proxy") {
-  testonly = true
-
   sources = [
     "virtio_component_device.h",
     "virtio_rng_proxy.cc",
@@ -130,6 +128,7 @@ executable("bin_sos") {
 
   deps = [
     ":lib",
+    ":virtio_proxy",
     ":vmm_controller_teardown",
     "//garnet/lib/block_locator",
     "//zircon/system/public:public",

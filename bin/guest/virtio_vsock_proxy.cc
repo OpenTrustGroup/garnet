@@ -45,7 +45,8 @@ zx_status_t VirtioVsockProxy::Start(uint32_t guest_cid) {
   // device is also given the guest context id; initial host listeners are empty
   // and added later over HostVsockEndpoint.
   status = client_->Start(/*trap_addr=*/0, /*trap_size=*/0, zx::guest(),
-                          std::move(event), std::move(vmo), guest_cid);
+                          std::move(event), std::move(vmo),
+                          this->phys_mem().phys_base(), guest_cid);
   if (status != ZX_OK) {
     FXL_LOG(ERROR) << "Failed to start virtio_vsock device: " << status;
     return status;

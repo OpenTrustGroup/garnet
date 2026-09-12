@@ -48,7 +48,7 @@ class VirtioRngClient : public VirtioDeviceClient {
   using VirtioDeviceClient::VirtioDeviceClient;
 
   zx_status_t Start(uint64_t trap_addr, uint64_t trap_size, zx::guest guest,
-                    zx::event event, zx::vmo vmo);
+                    zx::event event, zx::vmo vmo, uint64_t phys_base);
 };
 
 // Adds the VirtioVsock.Start method. Beyond the base VirtioDevice Start inputs
@@ -60,7 +60,8 @@ class VirtioVsockClient : public VirtioDeviceClient {
   using VirtioDeviceClient::VirtioDeviceClient;
 
   zx_status_t Start(uint64_t trap_addr, uint64_t trap_size, zx::guest guest,
-                    zx::event event, zx::vmo vmo, uint32_t guest_cid);
+                    zx::event event, zx::vmo vmo, uint64_t phys_base,
+                    uint32_t guest_cid);
 };
 
 // Hand-written client for the fuchsia.virtualization.HostVsockEndpoint protocol

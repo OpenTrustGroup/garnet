@@ -40,6 +40,14 @@ type StartInfo = resource struct {
     event zx.handle:EVENT;
     /// The VMO used to represent guest physical memory.
     vmo zx.handle:VMO;
+    /// The guest physical address the first byte of `vmo` is mapped at.
+    ///
+    /// Not an upstream field. A guest in this tree is given a reserved physical
+    /// range rather than memory based at zero, so a driver address is this base
+    /// plus an offset into `vmo` (machina::PhysMem::phys_base). Upstream devices
+    /// treat a driver address as a VMO offset directly, which holds only while
+    /// this is zero.
+    phys_base zx.gpaddr;
 };
 
 /// Configuration for a single virtqueue.

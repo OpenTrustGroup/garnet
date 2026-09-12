@@ -21,6 +21,7 @@ use {
 // object is dropped.
 pub struct GuestMem {
     mapping: Option<(usize, usize)>,
+    phys_base: usize,
 }
 
 impl Drop for GuestMem {
@@ -39,7 +40,17 @@ impl GuestMem {
     /// its mappings populated through [`give_vmo`](#give_vmo).
     pub fn new() -> GuestMem {
         // Initially no mapping.
-        GuestMem { mapping: None }
+        GuestMem { mapping: None, phys_base: 0 }
+    }
+
+    /// Record the guest physical address the memory VMO is mapped at.
+    ///
+    /// A guest in this tree is given a reserved physical range rather than memory based at zero,
+    /// so a driver address is this base plus an offset into the VMO. The base comes from the
+    /// `StartInfo` message; it is zero for a guest whose memory starts at address zero, which is
+    /// the only case upstream has.
+    pub fn set_phys_base(&mut self, phys_base: usize) {
+        self.phys_base = phys_base;
     }
 
     /// Initialize a [`GuestMem`] with a [`zx::Vmo`]
@@ -74,8 +85,11 @@ impl DriverMem for GuestMem {
             // - We will not unmap this range until drop, hence the borrow and lifetime on this
             //   function ensure it remains valid.
             let mem = unsafe { DeviceRange::new(base..(base + len)) };
+            // Guest physical addresses do not start at zero here, so the offset into the mapping
+            // is the driver address less the base the VMO is mapped at. See set_phys_base.
+            let offset = driver.0.start.checked_sub(self.phys_base)?;
             // From all the memory attempt to split out the range requested.
-            Some(mem.split_at(driver.0.start)?.1.split_at(driver.len())?.0)
+            Some(mem.split_at(offset)?.1.split_at(driver.len())?.0)
         })
     }
 }

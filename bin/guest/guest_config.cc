@@ -1210,6 +1210,7 @@ zx_status_t GuestConfigParser::ParseConfigFromLua(const std::string& cfg_path, G
     .addFunction("setWakeupIrq", &GuestConfig::setWakeupIrq)
     .addFunction("setVteeNotifierIrq", &GuestConfig::setVteeNotifierIrq)
     .addFunction("setVsockIrqs", &GuestConfig::setVsockIrqs)
+    .addFunction("setVsockDevice", &GuestConfig::setVsockDevice)
     .addFunction("setApuIrqs", &GuestConfig::setApuIrqs)
     .addFunction("setTipcVqNotifierIrq", &GuestConfig::setTipcVqNotifierIrq)
     .addFunction("setVhmIrq", &GuestConfig::setVhmIrq)

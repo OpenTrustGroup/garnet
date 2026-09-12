@@ -73,6 +73,11 @@ class VirtioDevice {
   const PhysMem& phys_mem() { return phys_mem_; }
   uint16_t num_queues() const { return num_queues_; }
 
+  // Whether the driver has enabled MSI-X. A queue interrupt must then name the
+  // queue it belongs to, through NotifyGuest(queue_index), because the driver
+  // waits on a per-queue vector rather than on the legacy interrupt line.
+  bool msix_enabled();
+
   // ISR flag values.
   enum IsrFlags : uint8_t {
     // Interrupt is caused by a queue.
@@ -96,6 +101,14 @@ class VirtioDevice {
     fbl::AutoLock lock(&mutex_);
     features_ |= features;
   }
+
+  // Withdraws device features. The bus advertises a common set on behalf of
+  // every device (see |kVirtioBusFeatures|); a device that cannot implement one
+  // of them drops it here, before the driver reads the feature bits.
+  void remove_device_features(uint32_t features) {
+    fbl::AutoLock lock(&mutex_);
+    features_ &= ~features;
+  }
   bool has_device_features(uint32_t features) {
     fbl::AutoLock lock(&mutex_);
     return (features_ & features) == features;
@@ -105,6 +118,12 @@ class VirtioDevice {
   bool has_enabled_features(uint32_t features) {
     fbl::AutoLock lock(&mutex_);
     return (features_ & driver_features_ & features) == features;
+  }
+
+  // The features the driver accepted of those the device offered.
+  uint32_t negotiated_features() {
+    fbl::AutoLock lock(&mutex_);
+    return features_ & driver_features_;
   }
 
   PciDevice* pci_device() {

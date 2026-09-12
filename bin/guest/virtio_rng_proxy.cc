@@ -36,7 +36,8 @@ zx_status_t VirtioRngProxy::Start() {
   // The guest handle is omitted (invalid): the 2018 VMM owns the notify path and
   // forwards kicks over FIDL, so the device does not set up a bell trap.
   status = client_->Start(/*trap_addr=*/0, /*trap_size=*/0, zx::guest(),
-                          std::move(event), std::move(vmo));
+                          std::move(event), std::move(vmo),
+                          this->phys_mem().phys_base());
   if (status != ZX_OK) {
     FXL_LOG(ERROR) << "Failed to start virtio_rng device: " << status;
     return status;

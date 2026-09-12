@@ -196,8 +196,9 @@ pub fn builder_from_start_info(
     info: StartInfo,
     mem: &mut GuestMem,
 ) -> Result<DeviceBuilder<NotifyEvent>, DeviceError> {
-    let StartInfo { trap, guest, event, vmo } = info;
+    let StartInfo { trap, guest, event, vmo, phys_base } = info;
     mem.give_vmo(vmo)?;
+    mem.set_phys_base(phys_base as usize);
     DeviceBuilder::new(
         guest
             .map(|guest| {

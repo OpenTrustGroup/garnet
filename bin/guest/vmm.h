@@ -9,6 +9,7 @@
 #include "garnet/bin/guest/guest_features.h"
 #include "garnet/bin/guest/tee-smc.h"
 #include "garnet/bin/guest/host_vsock_endpoint_impl.h"
+#include "garnet/bin/guest/virtio_vsock_proxy.h"
 #include "garnet/lib/machina/fdt_utils.h"
 #include "garnet/lib/machina/interrupt_controller.h"
 #include "garnet/lib/machina/ipc_message.h"
@@ -117,7 +118,11 @@ class Vmm : public GuestController {
   machina::Uart uart_;
   std::unique_ptr<machina::VirtioConsole> console_;
   zx::socket console_socket_;
+  // Exactly one of these is created, per the guest's setVsockDevice(). The
+  // in-process device is served by |host_vsock_endpoint_|; the out-of-process
+  // one serves its own endpoint, which GetHostVsockEndpoint forwards to.
   std::unique_ptr<machina::VirtioVsock> vsock_;
+  std::unique_ptr<VirtioVsockProxy> vsock_proxy_;
   HostVsockEndpointImpl host_vsock_endpoint_;
 
   std::unique_ptr<VmlogSrv> vmlog_sink_;

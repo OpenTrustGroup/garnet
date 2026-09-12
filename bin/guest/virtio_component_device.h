@@ -52,7 +52,7 @@ class VirtioComponentDevice
         return;
       }
     }
-    zx_status_t status = device_client_->Ready(0);
+    zx_status_t status = device_client_->Ready(this->negotiated_features());
     if (status != ZX_OK) {
       FXL_LOG(ERROR) << "Failed to ready device: " << status;
       return;
@@ -90,7 +90,16 @@ class VirtioComponentDevice
                         component::ApplicationLauncher* launcher)
       : machina::VirtioDeviceBase<VIRTIO_ID, NUM_QUEUES, ConfigType>(phys_mem),
         async_(async),
-        launcher_(launcher) {}
+        launcher_(launcher) {
+    // The bus offers VIRTIO_F_RING_EVENT_IDX for every device, but a device
+    // component cannot honour it: the virtio-device crate never publishes an
+    // avail event index (see |needs_notification| in
+    // //garnet/lib/rust/crates/virtio-device/src/ring.rs). A driver that
+    // negotiated the feature would read that index as zero and, by
+    // vring_need_event, suppress every kick after the first, so the device would
+    // see one notification and then stop being told about new descriptors.
+    this->remove_device_features(1u << VIRTIO_F_RING_EVENT_IDX);
+  }
 
   // Launches |url| and connects to |service_path| in its outgoing directory,
   // returning the service channel. Also creates the interrupt event and
@@ -182,7 +191,17 @@ class VirtioComponentDevice
     }
     event_.signal(ZX_USER_SIGNAL_ALL, 0);
     this->add_isr_flags(machina::VirtioDevice::VIRTIO_ISR_QUEUE);
-    this->NotifyGuest();
+    if (this->msix_enabled()) {
+      // The interrupt event says only that some queue advanced, not which one,
+      // while a driver that has enabled MSI-X waits on a per-queue vector. So
+      // interrupt every queue; virtio drivers tolerate a spurious queue
+      // interrupt, which is also what a shared MSI-X vector would deliver.
+      for (uint16_t i = 0; i < this->num_queues(); ++i) {
+        this->NotifyGuest(i);
+      }
+    } else {
+      this->NotifyGuest();
+    }
     return ASYNC_WAIT_AGAIN;
   }
 

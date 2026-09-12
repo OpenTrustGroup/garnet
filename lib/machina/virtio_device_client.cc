@@ -46,10 +46,11 @@ zx_status_t VirtioDeviceClient::Ready(uint32_t negotiated_features) {
 
 zx_status_t VirtioRngClient::Start(uint64_t trap_addr, uint64_t trap_size,
                                    zx::guest guest, zx::event event,
-                                   zx::vmo vmo) {
+                                   zx::vmo vmo, uint64_t phys_base) {
   // StartInfo { trap{addr u64@0, size u64@8}, guest handle@16, event handle@20,
-  // vmo handle@24 } — 32 bytes with 4 bytes of trailing padding. Handles encode
-  // as inline presence markers; the table order is guest, event, vmo.
+  // vmo handle@24, phys_base u64@32 } — 40 bytes, the u64 forcing 4 bytes of
+  // padding after the handles. Handles encode as inline presence markers; the
+  // table order is guest, event, vmo.
   V2Message message(kVirtioRngStartOrdinal);
   message.WriteU64(trap_addr);
   message.WriteU64(trap_size);
@@ -58,6 +59,7 @@ zx_status_t VirtioRngClient::Start(uint64_t trap_addr, uint64_t trap_size,
   message.WriteU32(kHandlePresent);  // event is a required handle.
   message.WriteU32(kHandlePresent);  // vmo is a required handle.
   message.WritePadding(4);
+  message.WriteU64(phys_base);
   if (has_guest) {
     message.AddHandle(guest.release());
   }
@@ -68,13 +70,15 @@ zx_status_t VirtioRngClient::Start(uint64_t trap_addr, uint64_t trap_size,
 
 zx_status_t VirtioVsockClient::Start(uint64_t trap_addr, uint64_t trap_size,
                                      zx::guest guest, zx::event event,
-                                     zx::vmo vmo, uint32_t guest_cid) {
+                                     zx::vmo vmo, uint64_t phys_base,
+                                     uint32_t guest_cid) {
   // VirtioVsock.Start(StartInfo start_info, uint32 guest_cid,
   // vector<Listener> listeners). Request struct layout (FIDL v2):
   //   StartInfo { trap{addr u64@0, size u64@8}, guest handle@16, event handle@20,
-  //     vmo handle@24 } — 32 bytes with 4 bytes of trailing padding;
-  //   guest_cid u32@32 with 4 bytes of padding;
-  //   listeners vector { count u64@40, present u64@48 } — 16 bytes.
+  //     vmo handle@24, phys_base u64@32 } — 40 bytes, the u64 forcing 4 bytes of
+  //     padding after the handles;
+  //   guest_cid u32@40 with 4 bytes of padding;
+  //   listeners vector { count u64@48, present u64@56 } — 16 bytes.
   // The listeners vector is sent empty (but present); dynamic host listeners are
   // registered later over HostVsockEndpoint rather than at Start.
   V2Message message(kVirtioVsockStartOrdinal);
@@ -85,6 +89,7 @@ zx_status_t VirtioVsockClient::Start(uint64_t trap_addr, uint64_t trap_size,
   message.WriteU32(kHandlePresent);  // event is a required handle.
   message.WriteU32(kHandlePresent);  // vmo is a required handle.
   message.WritePadding(4);
+  message.WriteU64(phys_base);
   message.WriteU32(guest_cid);
   message.WritePadding(4);
   // Empty present vector: element count 0 with an all-ones data-present marker.

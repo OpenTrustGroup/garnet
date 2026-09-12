@@ -2421,8 +2421,41 @@ zx_status_t Vmm::Initialize(virtualization::Config vmm_cfg,
     }
   }
 
-  if (features_.virtio_vsock_enabled()) {
-    // Setup virtio-vsock
+  // Setup virtio-vsock. Either device presents the same virtio PCI device to
+  // the guest; they differ in who services the queues and in which vsock
+  // protocols the host side speaks. The guest picks one with setVsockDevice()
+  // in its lua configuration.
+  //
+  // Every guest self-identifies as DEFAULT_GUEST_CID and the host demuxes
+  // guests by their per-vmm HostVsockEndpoint rather than a shared CID
+  // namespace, so concurrent guests sharing this CID do not collide.
+  // TODO(OT-157): Allocate a unique CID per guest before a shared host vsock
+  // namespace, guest-to-guest vsock, or CID-based guest routing is needed.
+  if (!features_.virtio_vsock_enabled()) {
+    FXL_LOG(INFO) << "virtio-vsock disabled by /features";
+  } else if (cfg_.vsock_device_kind() == machina::VsockDeviceKind::PROXY) {
+    FXL_LOG(INFO) << "virtio-vsock BE (out-of-process)";
+    vsock_proxy_ = std::make_unique<VirtioVsockProxy>(
+        guest_.phys_mem(), guest_.device_async(),
+        application_context_->launcher().get());
+    if (!vsock_proxy_) {
+      return ZX_ERR_NO_MEMORY;
+    }
+
+    status = bus_.Connect(vsock_proxy_->pci_device());
+    if (status != ZX_OK) {
+      FXL_LOG(ERROR) << "Failed to connect virtio-vsock devices to pci bus: "
+                      << status;
+      return status;
+    }
+
+    status = vsock_proxy_->Start(virtualization::DEFAULT_GUEST_CID);
+    if (status != ZX_OK) {
+      FXL_LOG(ERROR) << "Failed to start virtio-vsock device component: "
+                      << status;
+      return status;
+    }
+  } else {
     FXL_LOG(INFO) << "virtio-vsock BE";
     vsock_ = std::make_unique<machina::VirtioVsock>(guest_.phys_mem(),
                                                     guest_.device_async());
@@ -2443,6 +2476,14 @@ zx_status_t Vmm::Initialize(virtualization::Config vmm_cfg,
   }
 
   if (features_.gzfs_enabled()) {
+    // gzfs listens on |host_vsock_endpoint_|, which only the in-process device
+    // feeds. Refuse the combination rather than hand gzfs an endpoint no
+    // device is driving.
+    if (vsock_proxy_) {
+      FXL_LOG(ERROR) << "gzfs requires the in-process virtio-vsock device";
+      return ZX_ERR_NOT_SUPPORTED;
+    }
+
     gzfs_vsock_srv_ = std::make_unique<GzFsVsockService>(guest_.vmid());
     if (!gzfs_vsock_srv_) {
       FXL_LOG(ERROR) << "Failed to create gzfs vsock service instance: "
@@ -2983,6 +3024,21 @@ void Vmm::GetHostVsockEndpoint(
   if (!features_.virtio_vsock_enabled()) {
     FXL_LOG(WARNING) << "virtio-vsock is disabled";
     request.TakeChannel().reset();
+    return;
+  }
+
+  // The out-of-process device serves HostVsockEndpoint itself, so hand it the
+  // request channel rather than binding it here. The channel carries whichever
+  // of the two vsock protocols the device speaks; the client on the far end
+  // picks the one matching the device its guest names, so this method only
+  // routes the channel and never speaks on it.
+  if (vsock_proxy_) {
+    zx_status_t status =
+        vsock_proxy_->ForwardHostVsockEndpoint(request.TakeChannel());
+    if (status != ZX_OK) {
+      FXL_LOG(ERROR) << "Failed to forward HostVsockEndpoint to the device: "
+                     << status;
+    }
     return;
   }
 

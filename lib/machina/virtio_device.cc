@@ -68,6 +68,10 @@ zx_status_t VirtioDevice::NotifyGuest(uint32_t queue_index) {
   return NotifyGuest();
 }
 
+bool VirtioDevice::msix_enabled() {
+  return transport_ == Transport::PCI && pci_->msix_enabled();
+}
+
 zx_status_t VirtioDevice::Kick(uint16_t kicked_queue) {
   if (kicked_queue >= num_queues_) {
     return ZX_ERR_OUT_OF_RANGE;

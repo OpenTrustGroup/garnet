@@ -225,6 +225,13 @@ enum class GuestDisplay {
   NONE,
 };
 
+// Which of the two virtio-vsock implementations the vmm runs. See
+// GuestConfig::setVsockDevice() for what each one offers the host.
+enum class VsockDeviceKind {
+  PROXY,
+  LEGACY,
+};
+
 static inline std::string get_policy_string(MemoryPolicy policy) {
   switch (policy) {
     case MemoryPolicy::kDemand:

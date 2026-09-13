@@ -2,32 +2,58 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# Target integration test that boots a Linux guest carrying the zenoh romfs and
-# receives a zenoh sample from it over real virtio-vsock, rather than the fake
-# HostVsockEndpoint the rust_smoke zenoh tests use, against every guest manager
-# in the tree. Packaged under /system/test/rust so fx ci-run executes it in QEMU.
+# Target integration tests that boot a Linux guest carrying the zenoh romfs and
+# run the whole zenoh transaction matrix against it over real virtio-vsock,
+# rather than the fake HostVsockEndpoint the rust_smoke zenoh tests use, against
+# every guest manager in the tree. One binary runs the matrix once; the other
+# repeats the cycle under sustained traffic. Both are packaged under
+# /system/test/rust so fx ci-run executes them in QEMU.
 
 import("//build/package.gni")
 import("//build/rust/rustc_binary.gni")
+
+# The two binaries are the same test program run to different depths, so they
+# share their sources and their dependencies.
+zenoh_vsock_test_sources = [
+  "harness.rs",
+  "matrix.rs",
+]
+
+zenoh_vsock_test_deps = [
+  "//garnet/bin/guest/tests/lib:guest_test",
+  "//garnet/lib/modern_fidl:fidl_fuchsia_virtualization",
+  "//garnet/lib/rust/crates/fidl:fidl",
+  "//garnet/lib/rust/crates/fuchsia_async:fuchsia_async",
+  "//garnet/lib/rust/crates/shim/tokio_vsock",
+  "//third_party/rust-crates/mirrors/zenoh:zenoh",
+  "//third_party/rust_crates:anyhow",
+  "//third_party/rust_crates:futures",
+  "//third_party/rust_crates:tokio",
+]
 
 rustc_binary("zenoh_vsock_e2e_test") {
   testonly = true
   output_dir = target_out_dir
   edition = "2021"
   source_root = "zenoh_vsock_e2e_test.rs"
-  sources = [ "zenoh_vsock_e2e_test.rs" ]
+  sources = zenoh_vsock_test_sources + [ "zenoh_vsock_e2e_test.rs" ]
 
-  deps = [
-    "//garnet/bin/guest/tests/lib:guest_test",
-    "//garnet/lib/modern_fidl:fidl_fuchsia_virtualization",
-    "//garnet/lib/rust/crates/fidl:fidl",
-    "//garnet/lib/rust/crates/fuchsia_async:fuchsia_async",
-    "//garnet/lib/rust/crates/shim/tokio_vsock",
-    "//third_party/rust-crates/mirrors/zenoh:zenoh",
-    "//third_party/rust_crates:anyhow",
-    "//third_party/rust_crates:futures",
-    "//third_party/rust_crates:tokio",
+  deps = zenoh_vsock_test_deps
+
+  rustflags = [
+    "--test",
+    "-Zpanic_abort_tests",
   ]
+}
+
+rustc_binary("zenoh_vsock_stress_test") {
+  testonly = true
+  output_dir = target_out_dir
+  edition = "2021"
+  source_root = "zenoh_vsock_stress_test.rs"
+  sources = zenoh_vsock_test_sources + [ "zenoh_vsock_stress_test.rs" ]
+
+  deps = zenoh_vsock_test_deps
 
   rustflags = [
     "--test",
@@ -42,7 +68,10 @@ package("zenoh_vsock_e2e_test_package") {
   # it to deprecated_system_image.
   system_image = true
 
-  deps = [ ":zenoh_vsock_e2e_test" ]
+  deps = [
+    ":zenoh_vsock_e2e_test",
+    ":zenoh_vsock_stress_test",
+  ]
 
   tests = [
     {
@@ -51,6 +80,13 @@ package("zenoh_vsock_e2e_test_package") {
                   "/zenoh_vsock_e2e_test",
               root_build_dir)
       dest = "rust/zenoh_vsock_e2e_test"
+    },
+    {
+      name = rebase_path(
+              get_label_info(":zenoh_vsock_stress_test", "target_out_dir") +
+                  "/zenoh_vsock_stress_test",
+              root_build_dir)
+      dest = "rust/zenoh_vsock_stress_test"
     },
   ]
 }

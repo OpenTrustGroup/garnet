@@ -30,7 +30,7 @@
 //! see `tokio_runtime_spike` for why an `AsyncFd` registration fires once and
 //! then goes silent.
 
-use fidl::endpoints::{create_request_stream, ClientEnd};
+use fidl::endpoints::{create_request_stream, ClientEnd, Proxy};
 use fidl_fuchsia_virtualization::{
     HostVsockAcceptorMarker, HostVsockAcceptorRequest, HostVsockAcceptorRequestStream,
     HostVsockEndpointMarker, HostVsockEndpointProxy,
@@ -109,13 +109,34 @@ enum Command {
         accepted: mpsc::UnboundedSender<(zx::Socket, VsockAddr)>,
         reply: oneshot::Sender<io::Result<()>>,
     },
+    Forget {
+        cid: u32,
+        generation: u64,
+    },
+}
+
+/// An installed endpoint, and which installation of its cid it is.
+///
+/// Context IDs are handed out by the vmm and reused once a guest departs, so a
+/// watcher that reports a closed channel late must be able to say which guest
+/// it is reporting for.
+struct Endpoint {
+    proxy: HostVsockEndpointProxy,
+    generation: u64,
 }
 
 /// Registers the endpoint that serves guests with context ID `cid`.
 ///
-/// The embedder calls this once per guest, before any link to that guest is
-/// created. Nothing here reaches for `guest_manager`, so a test can install a
-/// fake endpoint instead.
+/// Called once per guest by whatever launched it -- that is the only party
+/// holding an endpoint to register. The registration is per guest, not per
+/// port: it covers every port, dialled or bound, in either direction, so
+/// nothing has to be added here when a session picks one.
+///
+/// There is no matching uninstall. The registration retires itself when the
+/// guest departs; see [`Command::Forget`]'s arm in [`dispatch`].
+///
+/// Nothing here reaches for `guest_manager`, so a test can install a fake
+/// endpoint instead.
 pub fn install_endpoint(cid: u32, endpoint: ClientEnd<HostVsockEndpointMarker>) {
     // Delivery failure means the control thread is gone, which only happens if
     // the process is shutting down; a later connect reports it properly.
@@ -126,12 +147,17 @@ fn control() -> &'static mpsc::UnboundedSender<Command> {
     static CONTROL: OnceLock<mpsc::UnboundedSender<Command>> = OnceLock::new();
     CONTROL.get_or_init(|| {
         let (tx, rx) = mpsc::unbounded();
+        // The loop's own handle, for the watchers it spawns. They cannot reach
+        // for `control()` themselves: they run on the thread this closure is
+        // still constructing, and a `OnceLock` re-entered before it is
+        // initialized deadlocks.
+        let own = tx.clone();
         std::thread::Builder::new()
             .name("vsock-fidl".to_string())
             .spawn(move || {
                 let mut executor = fasync::LocalExecutor::new()
                     .expect("vsock control thread needs a fuchsia_async executor");
-                executor.run_singlethreaded(control_loop(rx));
+                executor.run_singlethreaded(control_loop(rx, own));
             })
             .expect("spawn the vsock control thread");
         tx
@@ -143,15 +169,18 @@ fn control() -> &'static mpsc::UnboundedSender<Command> {
 /// Long-running work (a Connect round trip, an acceptor's whole lifetime) is
 /// pushed into `tasks` rather than awaited inline, so one slow guest cannot stop
 /// the loop from serving another.
-async fn control_loop(rx: mpsc::UnboundedReceiver<Command>) {
+async fn control_loop(rx: mpsc::UnboundedReceiver<Command>, own: mpsc::UnboundedSender<Command>) {
     let mut rx = rx.fuse();
-    let mut endpoints: HashMap<u32, HostVsockEndpointProxy> = HashMap::new();
+    let mut endpoints: HashMap<u32, Endpoint> = HashMap::new();
     let mut tasks: FuturesUnordered<LocalBoxFuture<'static, ()>> = FuturesUnordered::new();
+    let mut generation: u64 = 0;
 
     loop {
         futures::select! {
             command = rx.next() => match command {
-                Some(command) => dispatch(command, &mut endpoints, &mut tasks),
+                Some(command) => {
+                    dispatch(command, &mut endpoints, &mut tasks, &mut generation, &own)
+                }
                 None => return,
             },
             () = tasks.select_next_some() => {}
@@ -161,26 +190,53 @@ async fn control_loop(rx: mpsc::UnboundedReceiver<Command>) {
 
 fn dispatch(
     command: Command,
-    endpoints: &mut HashMap<u32, HostVsockEndpointProxy>,
+    endpoints: &mut HashMap<u32, Endpoint>,
     tasks: &mut FuturesUnordered<LocalBoxFuture<'static, ()>>,
+    generation: &mut u64,
+    own: &mpsc::UnboundedSender<Command>,
 ) {
     match command {
-        // An endpoint stays installed for the life of the process: nothing
-        // prunes a proxy whose guest has departed, so a stale entry surfaces as
-        // a FIDL error on the next Connect or Listen rather than as a missing
-        // endpoint. Guests are long-lived and the map is small, so this trades
-        // a worse error message for not having to watch every channel.
+        // An endpoint is registered once and retired here rather than by the
+        // embedder, because the shim can see the departure for itself and the
+        // embedder cannot see all of them: destroying a guest destroys the
+        // vmm's HostVsockEndpointImpl and with it the server end of this
+        // channel, and a guest that dies on its own closes it just the same,
+        // which no teardown path would have covered. So each installation gets
+        // a watcher that waits for PEER_CLOSED and asks for the entry back.
+        //
+        // Leaving stale entries instead is not merely untidy: a VMADDR_CID_ANY
+        // listen would fan out over departed guests, which is why `bind`
+        // refuses that locator outright.
         Command::Install { cid, endpoint } => match endpoint.into_proxy() {
             Ok(proxy) => {
-                endpoints.insert(cid, proxy);
+                *generation += 1;
+                let installed = *generation;
+                endpoints.insert(cid, Endpoint { proxy: proxy.clone(), generation: installed });
+                let own = own.clone();
+                tasks.push(
+                    async move {
+                        let _ = proxy.on_closed().await;
+                        let _ =
+                            own.unbounded_send(Command::Forget { cid, generation: installed });
+                    }
+                    .boxed_local(),
+                );
             }
             Err(err) => {
                 log_err(format!("vsock: endpoint for cid {} is unusable: {}", cid, err));
             }
         },
+        // Only if this cid has not been installed again in the meantime. A cid
+        // is reused once its guest departs, so a watcher reporting the old
+        // guest must not evict the one that took its number.
+        Command::Forget { cid, generation } => {
+            if endpoints.get(&cid).map_or(false, |installed| installed.generation == generation) {
+                endpoints.remove(&cid);
+            }
+        }
         Command::Connect { addr, reply } => {
             let proxy = match endpoints.get(&addr.cid()) {
-                Some(proxy) => proxy.clone(),
+                Some(installed) => installed.proxy.clone(),
                 None => {
                     let _ = reply.send(Err(other(format!(
                         "no vsock endpoint installed for cid {}; call install_endpoint first",
@@ -196,36 +252,26 @@ fn dispatch(
                 .boxed_local(),
             );
         }
+        // One endpoint, because `bind` has already refused the one locator that
+        // could name more than one.
         Command::Listen { addr, accepted, reply } => {
-            // A listen on VMADDR_CID_ANY means "from any guest", but Listen is
-            // per-endpoint here, so register one acceptor per installed guest
-            // and let them share the accepted queue. Only the guests installed
-            // by the time bind() runs are covered; a guest installed later is
-            // not accepted from until something binds again.
-            let targets: Vec<HostVsockEndpointProxy> = if addr.cid() == VMADDR_CID_ANY {
-                endpoints.values().cloned().collect()
-            } else {
-                endpoints.get(&addr.cid()).cloned().into_iter().collect()
+            let proxy = match endpoints.get(&addr.cid()) {
+                Some(installed) => installed.proxy.clone(),
+                None => {
+                    let _ = reply.send(Err(other(format!(
+                        "no vsock endpoint installed for cid {}; call install_endpoint first",
+                        addr.cid()
+                    ))));
+                    return;
+                }
             };
-            if targets.is_empty() {
-                let _ = reply.send(Err(other(format!(
-                    "no vsock endpoint installed for cid {}; call install_endpoint first",
-                    addr.cid()
-                ))));
-                return;
-            }
-            let mut reply = Some(reply);
-            for proxy in targets {
-                let accepted = accepted.clone();
-                let reply = reply.take();
-                let port = addr.port();
-                tasks.push(
-                    async move {
-                        listen(&proxy, port, accepted, reply).await;
-                    }
-                    .boxed_local(),
-                );
-            }
+            let port = addr.port();
+            tasks.push(
+                async move {
+                    listen(&proxy, port, accepted, reply).await;
+                }
+                .boxed_local(),
+            );
         }
     }
 }
@@ -249,16 +295,16 @@ async fn listen(
     proxy: &HostVsockEndpointProxy,
     port: u32,
     accepted: mpsc::UnboundedSender<(zx::Socket, VsockAddr)>,
-    reply: Option<oneshot::Sender<io::Result<()>>>,
+    reply: oneshot::Sender<io::Result<()>>,
 ) {
     let mut requests = match register(proxy, port).await {
         Ok(requests) => requests,
         Err(err) => {
-            answer(reply, Err(err), port);
+            let _ = reply.send(Err(err));
             return;
         }
     };
-    answer(reply, Ok(()), port);
+    let _ = reply.send(Ok(()));
 
     while let Some(request) = requests.next().await {
         let HostVsockAcceptorRequest::Accept { src_cid, src_port, responder, .. } = match request {
@@ -301,22 +347,6 @@ async fn register(
         .map_err(|err| other(format!("Listen({}) FIDL call: {}", port, err)))?
         .map_err(|raw| other(format!("Listen({}) returned {:?}", port, zx::Status::from_raw(raw))))?;
     Ok(requests)
-}
-
-/// Hands a listen result to `bind()`, or logs it when this acceptor is one of
-/// the extra ones a `VMADDR_CID_ANY` listen registered: bind() has a single
-/// result to give, so only the first acceptor carries the reply.
-fn answer(reply: Option<oneshot::Sender<io::Result<()>>>, result: io::Result<()>, port: u32) {
-    match reply {
-        Some(reply) => {
-            let _ = reply.send(result);
-        }
-        None => {
-            if let Err(err) = result {
-                log_err(format!("vsock: extra listen on {} failed: {}", port, err));
-            }
-        }
-    }
 }
 
 // The control thread runs before syslog is necessarily initialized and has no
@@ -409,6 +439,23 @@ pub struct VsockListener {
 
 impl VsockListener {
     pub fn bind(addr: VsockAddr) -> io::Result<VsockListener> {
+        if addr.cid() == VMADDR_CID_ANY {
+            // Linux serves this out of one kernel-wide vsock address space, so
+            // "any guest" is a standing statement there. Here a listen is a
+            // Listen call on one guest's HostVsockEndpoint, so the most this
+            // could mean is "the guests installed at this instant" -- a set
+            // that silently excludes every guest installed afterwards, and
+            // that spreads one bind() result over several registrations. A
+            // locator naming an explicit context id is the supported form;
+            // refuse rather than bind a subset the caller cannot predict.
+            let err = other(
+                "a vsock listen on VMADDR_CID_ANY is not supported on Fuchsia; \
+                 name the guest's context id in the locator",
+            );
+            // zenoh's new_listener discards this error, so say it here as well.
+            log_err(format!("vsock: {}", err));
+            return Err(err);
+        }
         let (accepted_tx, accepted_rx) = mpsc::unbounded();
         let (reply_tx, reply_rx) = oneshot::channel();
         control()

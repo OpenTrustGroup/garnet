@@ -1,0 +1,5 @@
+{
+    "packages": {
+        "profile_dump": "//garnet/bin/coverage/profile_dump:profile_dump"
+    }
+}

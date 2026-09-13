@@ -1541,6 +1541,11 @@ Vmm::~Vmm() {
   FXL_DCHECK(!nested_environment_created_ || shutdown_started_);
   interrupt_controller_.Shutdown();
   guest_.Join();
+  // The devices this VMM owns are destroyed below and as this body returns,
+  // and each of them cancels the waits it began on the guest's loops. Stop
+  // those loops while the devices are still alive, so that no worker thread
+  // is dispatching a wait that a device is about to cancel.
+  guest_.StopDeviceLoops();
   vsmmus_.clear();
   pci_blocks_.clear();
   mmio_blocks_.clear();

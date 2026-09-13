@@ -296,6 +296,12 @@ class Guest {
   // Waits for all VCPUs associated with the guest to finish executing.
   zx_status_t Join();
 
+  // Stops the loops the devices dispatch on, and waits for their threads to
+  // finish. A device destructor cancels the waits it began, and a wait cannot
+  // be cancelled while another thread may be dispatching it, so this must run
+  // after the VCPUs have been joined and before any device is destroyed.
+  void StopDeviceLoops();
+
   const VcpuArray& vcpus() const { return vcpus_; }
   const std::vector<machina::VmemSpec>& vmems() const { return vmems_; }
 

@@ -1284,6 +1284,19 @@ zx_status_t Guest::Join() {
   return status;
 }
 
+void Guest::StopDeviceLoops() {
+  // Quit the loops rather than shut them down: a shutdown hands every wait
+  // that is still pending to its handler with ZX_ERR_CANCELED, which the waits
+  // here are not written to expect. Quitting leaves them pending, so the
+  // cancel a device performs as it is destroyed still finds its wait, and
+  // joining the threads first guarantees that no handler is running while that
+  // cancel happens.
+  device_loop_.Quit();
+  device_loop_.JoinThreads();
+  trapbell_loop_.Quit();
+  trapbell_loop_.JoinThreads();
+}
+
 // constexpr size_t kDumpStackSize = 2048;
 constexpr size_t kDumpBufferSize = 1024;
 

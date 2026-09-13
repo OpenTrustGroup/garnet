@@ -5,9 +5,10 @@
 # Target integration tests that boot a Linux guest carrying the zenoh romfs and
 # run the whole zenoh transaction matrix against it over real virtio-vsock,
 # rather than the fake HostVsockEndpoint the rust_smoke zenoh tests use, against
-# every guest manager in the tree. One binary runs the matrix once; the other
-# repeats the cycle under sustained traffic. Both are packaged under
-# /system/test/rust so fx ci-run executes them in QEMU.
+# every guest manager in the tree. One binary runs the matrix once; the second
+# repeats the cycle under sustained traffic; the third boots two guests and
+# routes between them on Fuchsia. All are packaged under /system/test/rust so
+# fx ci-run executes them in QEMU.
 
 import("//build/package.gni")
 import("//build/rust/rustc_binary.gni")
@@ -46,6 +47,24 @@ rustc_binary("zenoh_vsock_e2e_test") {
   ]
 }
 
+rustc_binary("zenoh_vsock_2vm_e2e_test") {
+  testonly = true
+  output_dir = target_out_dir
+  edition = "2021"
+  source_root = "zenoh_vsock_2vm_e2e_test.rs"
+  sources = [
+    "two_vm.rs",
+    "zenoh_vsock_2vm_e2e_test.rs",
+  ]
+
+  deps = zenoh_vsock_test_deps
+
+  rustflags = [
+    "--test",
+    "-Zpanic_abort_tests",
+  ]
+}
+
 rustc_binary("zenoh_vsock_stress_test") {
   testonly = true
   output_dir = target_out_dir
@@ -69,6 +88,7 @@ package("zenoh_vsock_e2e_test_package") {
   system_image = true
 
   deps = [
+    ":zenoh_vsock_2vm_e2e_test",
     ":zenoh_vsock_e2e_test",
     ":zenoh_vsock_stress_test",
   ]
@@ -80,6 +100,13 @@ package("zenoh_vsock_e2e_test_package") {
                   "/zenoh_vsock_e2e_test",
               root_build_dir)
       dest = "rust/zenoh_vsock_e2e_test"
+    },
+    {
+      name = rebase_path(
+              get_label_info(":zenoh_vsock_2vm_e2e_test", "target_out_dir") +
+                  "/zenoh_vsock_2vm_e2e_test",
+              root_build_dir)
+      dest = "rust/zenoh_vsock_2vm_e2e_test"
     },
     {
       name = rebase_path(

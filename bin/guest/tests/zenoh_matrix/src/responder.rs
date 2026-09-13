@@ -89,7 +89,7 @@ fn lossy(payload: &ZBytes) -> String {
 
 /// What the guest published, what this side performed, and the handles that
 /// keep the declarations alive.
-pub struct Host {
+pub struct Responder {
     session: Session,
     /// Every sample under `rec/**` and `narrow/**`, in arrival order.
     records: Arc<Mutex<Vec<Record>>>,
@@ -108,8 +108,8 @@ pub struct Host {
     _token: LivelinessToken,
 }
 
-/// Declares everything the guest talks to, `ready/host` last.
-pub async fn declare(session: Session) -> Result<Host, String> {
+/// Declares everything the driver talks to, `ready/host` last.
+pub async fn declare(session: Session) -> Result<Responder, String> {
     let records = Arc::new(Mutex::new(Vec::new()));
     let narrow = Arc::new(Mutex::new(Vec::new()));
     let liveliness = Arc::new(Mutex::new(Vec::new()));
@@ -237,7 +237,7 @@ pub async fn declare(session: Session) -> Result<Host, String> {
         }
     });
 
-    Ok(Host { session, records, narrow, liveliness, reports, verdicts, done, _token: token })
+    Ok(Responder { session, records, narrow, liveliness, reports, verdicts, done, _token: token })
 }
 
 /// What a queryable answers with.
@@ -404,10 +404,10 @@ async fn step<T>(what: &str, fut: impl std::future::Future<Output = T>) -> Resul
         .map_err(|_| format!("{} did not finish in {:?}", what, STEP_TIMEOUT))
 }
 
-impl Host {
-    /// Waits until the guest's `ready` queryable answers, which proves every
+impl Responder {
+    /// Waits until the driver's `ready` queryable answers, which proves every
     /// declaration it made before that queryable has been processed here.
-    pub async fn wait_for_guest(&self) -> Result<(), String> {
+    pub async fn wait_for_driver(&self) -> Result<(), String> {
         let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
         loop {
             let replies = self

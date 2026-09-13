@@ -2161,10 +2161,21 @@ zx_status_t Vmm::Initialize(virtualization::Config vmm_cfg,
                 << (int32_t)vmm_cfg.vmid;
 
   guest_.SetUserVmid(vmm_cfg.vmid);
-  status = guest_.TeeVmCreate(vmm_cfg.vmid);
-  if (status != ZX_OK) {
-    FXL_LOG(ERROR) << "Tee vm create failed " << status;
-    return status;
+
+  // Only a guest that reaches the TEE is announced to it. A guest configured
+  // without a vTEE notifier IRQ has no way to call into the TEE, so telling the
+  // TEE about it buys nothing and costs the matching VM_DESTROYED secure call
+  // when the guest is torn down -- which under QEMU does not return once the
+  // guest's vcpus have run, and strands the vmm. The TEE ignores a destroy for
+  // a VM it was never told about, so a guest skipped here can be stopped.
+  if (cfg_.vtee_notifier_irq() != 0) {
+    status = guest_.TeeVmCreate(vmm_cfg.vmid);
+    if (status != ZX_OK) {
+      FXL_LOG(ERROR) << "Tee vm create failed " << status;
+      return status;
+    }
+  } else {
+    FXL_LOG(INFO) << "No vTEE configured, skipping tee vm create";
   }
 
   if (!cfg_.reg_access().empty()) {

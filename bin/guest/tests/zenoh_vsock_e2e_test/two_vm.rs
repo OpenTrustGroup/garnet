@@ -46,6 +46,9 @@ const PEER_UTIL: &str = "zenoh_vsock_peer";
 const SMOKE_KEY: &str = "otg/2vm/smoke";
 const SMOKE_PAYLOAD: &str = "hello-from-the-other-guest";
 
+/// What both ends of the matrix say when they found nothing wrong.
+const CLEAN: &str = "0 case(s) failed";
+
 /// Booting two Linux guests at once under TCG is slower than booting one.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(300);
 /// What one step of the run is given once both guests are up.
@@ -127,10 +130,25 @@ fn router_config(cids: &[u32]) -> zenoh::Config {
     config
 }
 
-/// Boots both guests, routes between them, and destroys them again.
+/// Boots both guests, runs everything this test has between them, and destroys
+/// them again.
+///
+/// One sample first, because a single put that does not arrive says what is
+/// wrong far more plainly than twenty cases that all fail, and then the whole
+/// transaction matrix in both directions. Both run inside one pair of boots:
+/// booting a guest is most of what this test costs.
 ///
 /// Panics with what went wrong, which is how a `#[test]` fails.
-pub fn run_smoke(backend: GuestBackendKind) {
+pub fn run(backend: GuestBackendKind) {
+    boot_and(backend, |first, second| {
+        smoke(first, second)?;
+        matrix(first, second)
+    })
+}
+
+/// Boots both guests, opens the router, runs `work` between them, and destroys
+/// them again.
+fn boot_and(backend: GuestBackendKind, work: fn(&Side, &Side) -> Result<(), String>) {
     // The second guest waits on this until the first has booted.
     let (gate, gated) = std_mpsc::channel();
     let (first_thread, first) = spawn_guest(backend, Slot::First, None);
@@ -162,7 +180,7 @@ pub fn run_smoke(backend: GuestBackendKind) {
                     .expect("opening the router session hung")
                     .expect("open the router session");
 
-                let result = smoke(&first, &second);
+                let result = work(&first, &second);
 
                 // Release both guests before reporting: a panic here must not
                 // strand a running vmm.
@@ -170,7 +188,7 @@ pub fn run_smoke(backend: GuestBackendKind) {
                 let _ = second.commands.send(Command::Finish);
                 let _ = session.close().await;
                 if let Err(err) = result {
-                    panic!("the two-guest smoke failed: {}", err);
+                    panic!("the two-guest run failed: {}", err);
                 }
             });
         })
@@ -192,14 +210,59 @@ pub fn run_smoke(backend: GuestBackendKind) {
 /// The subscriber is declared first and its own console line is what says the
 /// declaration has been made, so the publisher never runs against a router that
 /// has nothing to route to.
+///
+/// The subscriber is bounded to the one sample it is here for. A subscriber left
+/// running keeps the guest shell, and the next command this test types would go
+/// to it rather than to the shell; waiting for the line it prints on its way out
+/// makes the shell's return the test's own step rather than a matter of timing.
 fn smoke(first: &Side, second: &Side) -> Result<(), String> {
-    run_peer(second, Slot::Second, &["--subscribe", SMOKE_KEY])?;
+    run_peer(second, Slot::Second, &["--subscribe", SMOKE_KEY, "--samples", "1"])?;
     await_line(second, Slot::Second, &format!("subscribed to {}", SMOKE_KEY))?;
 
     run_peer(first, Slot::First, &["--publish", SMOKE_KEY, "--payload", SMOKE_PAYLOAD])?;
     await_line(first, Slot::First, &format!("published {}", SMOKE_PAYLOAD))?;
 
     await_line(second, Slot::Second, &format!("received {}", SMOKE_PAYLOAD))?;
+    await_line(second, Slot::Second, "subscriber finished")?;
+    Ok(())
+}
+
+/// Runs the whole transaction matrix from one guest to the other, and then
+/// again with the roles swapped, so every case crosses the router in both
+/// directions.
+fn matrix(first: &Side, second: &Side) -> Result<(), String> {
+    round(first, Slot::First, second, Slot::Second)?;
+    round(second, Slot::Second, first, Slot::First)
+}
+
+/// One run of the matrix, driven from `driver` and answered by `responder`.
+///
+/// The responder is started first and its own console line is what says its
+/// declarations have been made. The driver would otherwise open against a
+/// routing domain that has nothing in it, wait out its handshake and report
+/// every case as failed.
+fn round(
+    driver: &Side,
+    driver_slot: Slot,
+    responder: &Side,
+    responder_slot: Slot,
+) -> Result<(), String> {
+    run_peer(responder, responder_slot, &["--respond"])?;
+    await_line(responder, responder_slot, "responding")?;
+
+    run_peer(driver, driver_slot, &["--scenario", "all"])?;
+    let driven = await_line(driver, driver_slot, "matrix finished")?;
+    let answered = await_line(responder, responder_slot, "responder finished")?;
+
+    // Both ends count the cases they found fault with, and a case is green only
+    // when neither did. The failures themselves are on the console lines this
+    // test forwards to stderr, which libtest prints when it fails.
+    if !driven.contains(CLEAN) {
+        return Err(format!("{:?} drove the matrix: {}", driver_slot, driven));
+    }
+    if !answered.contains(CLEAN) {
+        return Err(format!("{:?} answered the matrix: {}", responder_slot, answered));
+    }
     Ok(())
 }
 
@@ -219,11 +282,12 @@ fn run_peer(side: &Side, slot: Slot, argv: &[&str]) -> Result<(), String> {
     }
 }
 
-/// Reads a guest's console until it prints a line containing `needle`.
-fn await_line(side: &Side, slot: Slot, needle: &str) -> Result<(), String> {
+/// Reads a guest's console until it prints a line containing `needle`, and
+/// returns that whole line.
+fn await_line(side: &Side, slot: Slot, needle: &str) -> Result<String, String> {
     loop {
         match side.from_guest.recv_timeout(STEP_TIMEOUT) {
-            Ok(FromGuest::Line(line)) if line.contains(needle) => return Ok(()),
+            Ok(FromGuest::Line(line)) if line.contains(needle) => return Ok(line),
             Ok(FromGuest::Line(_)) => {}
             Ok(FromGuest::Failed(err)) => return Err(format!("{:?} failed: {}", slot, err)),
             Ok(_) => return Err(format!("{:?} answered out of turn", slot)),

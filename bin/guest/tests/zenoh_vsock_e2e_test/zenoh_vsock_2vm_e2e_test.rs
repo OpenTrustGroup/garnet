@@ -6,8 +6,9 @@
 //!
 //! The end-to-end test next door proves the path from one guest to a zenoh
 //! session on Fuchsia. This one proves the path Fuchsia exists to serve: two
-//! guests, each with a vsock device and a client session of its own, talking to
-//! each other through a router that consumes none of it.
+//! guests, each with a vsock device and a client session of its own, running
+//! the whole transaction matrix against each other through a router that
+//! consumes none of it, once in each direction.
 //!
 //!   guest zenoh_vsock_peer -> AF_VSOCK -> virtio_vsock device (vmid 1)
 //!     -> HostVsockEndpoint -> tokio_vsock shim -> zenoh router on Fuchsia
@@ -21,11 +22,11 @@
 mod two_vm;
 
 #[test]
-fn a_sample_crosses_from_one_guest_to_the_other() {
+fn the_matrix_crosses_from_one_guest_to_the_other() {
     // Sequential rather than one `#[test]` per manager: each manager runs one
     // guest per table entry, and the tests in a binary may run concurrently.
     for backend in guest_test::ALL_BACKENDS {
         eprintln!("zenoh_vsock_2vm_e2e_test: running against the {:?} manager", backend);
-        two_vm::run_smoke(backend);
+        two_vm::run(backend);
     }
 }

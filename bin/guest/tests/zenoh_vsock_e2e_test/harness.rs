@@ -228,7 +228,7 @@ pub fn run_cycle(backend: GuestBackendKind, bursts: &[usize]) {
 /// From the guest's `ready` queryable answering onwards the run is ordered by
 /// construction, so nothing here is attempted twice.
 async fn drive(
-    host: &zenoh_matrix::responder::Host,
+    host: &zenoh_matrix::responder::Responder,
     command_tx: &std_mpsc::Sender<Command>,
     from_guest: &std_mpsc::Receiver<FromGuest>,
     bursts: &[usize],
@@ -236,7 +236,7 @@ async fn drive(
     command_tx.send(Command::Matrix).map_err(|_| "the guest side went away".to_string())?;
     await_guest(from_guest, FromGuest::Started);
 
-    host.wait_for_guest().await?;
+    host.wait_for_driver().await?;
     host.wait_until_done(&zenoh_matrix::matrix_done()).await?;
     host.settle(zenoh_matrix::CASES).await;
     let failures = host.failures(zenoh_matrix::CASES);

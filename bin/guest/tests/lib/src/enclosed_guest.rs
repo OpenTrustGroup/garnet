@@ -39,6 +39,11 @@ const OPENDDK_GUEST_CID: u32 = 10;
 /// its own, and the CI guest table does not start it.
 const OPENDDK_LINUX_VMID: i8 = 1;
 
+/// The second guest table entry the Linux guest tests use: `tbox2`, which runs
+/// the same test configuration as `tbox` in a reserved memory region of its own,
+/// so a test that needs two guests at once can hold both.
+const OPENDDK_LINUX_VMID_2: i8 = 0;
+
 /// A vmid no guest table entry carries, for a guest the open-ddk manager cannot
 /// launch. The three the hypervisor knows are -1, 0 and 1.
 const OPENDDK_NO_VMID: i8 = -2;
@@ -138,11 +143,22 @@ impl EnclosedGuest for ZirconGuest {
 /// filesystem attached as a block device. The package's static PID 1 (init.c)
 /// reports readiness and block-device presence on the console, which the harness
 /// synchronizes on instead of a shell prompt.
-pub struct LinuxGuest;
+pub struct LinuxGuest {
+    vmid: i8,
+}
 
 impl LinuxGuest {
     pub fn new() -> LinuxGuest {
-        LinuxGuest
+        LinuxGuest { vmid: OPENDDK_LINUX_VMID }
+    }
+
+    /// The second guest table entry, `tbox2`. The guest it launches is the same
+    /// in every respect a test can observe from inside it; what differs is the
+    /// vmm that runs it, which is why a test can hold this one and
+    /// [`LinuxGuest::new`] at the same time and reach each over its own vsock
+    /// endpoint.
+    pub fn second() -> LinuxGuest {
+        LinuxGuest { vmid: OPENDDK_LINUX_VMID_2 }
     }
 }
 
@@ -165,7 +181,7 @@ impl EnclosedGuest for LinuxGuest {
         GuestKernel::Linux
     }
     fn openddk_vmid(&self) -> i8 {
-        OPENDDK_LINUX_VMID
+        self.vmid
     }
     fn shell_prompt(&self) -> &'static str {
         "# "

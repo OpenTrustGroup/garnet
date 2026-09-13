@@ -18,3 +18,19 @@ guest_configs {
   auto_start: false,
   log_level: 0,
 }
+
+# A second guest of the same shape, for the tests that need two at once. The
+# hypervisor knows three guests and this takes the third slot, whose user vmid
+# is 0; the name is only a label, and what makes this a guest of its own is the
+# memory it runs in, a second reserved region the emulated machine publishes
+# beside the first. Everything else is the tbox test configuration: the guest
+# image, the lua and the device tree say nothing about where the guest sits.
+guest_configs {
+  vmid: 0,
+  name: "tbox2",
+  default_cfg: "tbox_test.lua",
+  bootloader: "tbox_test_bootloader.pb.txt",
+  memory: "grt,tbox2-reserved",
+  auto_start: false,
+  log_level: 0,
+}

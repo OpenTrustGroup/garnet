@@ -54,39 +54,22 @@ sos_config:setVsockDevice("proxy")
 sos_config:setBlockDevice("/pkg/data/test_utils.romfs")
 
 -- vgic percpu_interrupt
-sos_config:setVgicPercpuIrq(15)
+-- None, and for the same reason as the interrupt table below: the vmm passes a
+-- percpu interrupt through to the guest as well, one guest at a time. A second
+-- guest is worse off here than with an SPI, because GicRedistributor::BindVcpu
+-- checks the bind rather than reporting it, so the collision aborts the vmm
+-- from the vcpu thread once the guest is already running. Nothing this guest
+-- runs raises a physical percpu interrupt.
 
 -- vgic interrupts
-local interrupts = {
-    "36-69",
-    "71-149",
-    "152-177",
-    "179",
-    "181-190",
-    "201-220",
-    "225-244",
-    "246-251",
-    "253",
-    "255",
-    "257-379",
-    "381-512"
-}
-for _, spec in ipairs(interrupts) do
-    for irq in spec:gmatch("%d+") do
-        local start_irq = tonumber(irq)
-        local hyphen_index = spec:find("-", nil, true)
-
-        if hyphen_index then
-            local end_irq = tonumber(spec:sub(hyphen_index + 1))
-            for i = start_irq, end_irq do
-                sos_config:setVgicIrq(i)
-            end
-            break
-        else
-            sos_config:setVgicIrq(start_irq)
-        end
-    end
-end
+-- None. A production configuration lists the SPIs the guest owns, and the vmm
+-- binds each of them as a physical interrupt passed through to that guest. A
+-- physical interrupt belongs to one guest at a time, so a second guest asking
+-- for the same list is refused with ZX_ERR_ALREADY_BOUND and its vmm exits
+-- before the guest starts. This guest owns no hardware -- its console, its
+-- block devices and its vsock are all virtual, and the interrupts they raise
+-- are injected by the vmm rather than passed through -- so it asks for none,
+-- and two of these guests can run side by side.
 
 -- ipc-mbox
 sos_config:setIpcMbox(150, 151)

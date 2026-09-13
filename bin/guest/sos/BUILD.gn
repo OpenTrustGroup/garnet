@@ -5,6 +5,7 @@
 import("//garnet/bin/guest/guest.gni")
 
 tbox_dtb_image = "$target_out_dir/qemu/tbox_dtb"
+tbox_test_dtb_image = "$target_out_dir/qemu/tbox_test_dtb"
 
 action("gen_qemu_tbox_dtb") {
   visibility = [ ":*" ]
@@ -20,10 +21,26 @@ action("gen_qemu_tbox_dtb") {
   ]
 }
 
+action("gen_qemu_tbox_test_dtb") {
+  visibility = [ ":*" ]
+
+  script = "//garnet/bin/guest/sos/qemu/gen_dtb.sh"
+
+  sources = [ "//garnet/bin/guest/sos/qemu/tbox_test_dts" ]
+  args = [
+    rebase_path("$tbox_test_dtb_image"),
+    rebase_path("//garnet/bin/guest/sos/qemu/tbox_test_dts"),
+  ]
+  outputs = [
+    tbox_test_dtb_image,
+  ]
+}
+
 package("sos") {
   deps = [
     "//garnet/bin/guest:bin_sos",
     ":gen_qemu_tbox_dtb",
+    ":gen_qemu_tbox_test_dtb",
   ]
 
   binary = "guest_sos"
@@ -39,6 +56,10 @@ package("sos") {
     {
       path = rebase_path("$tbox_dtb_image")
       dest = "tbox_dtb"
+    },
+    {
+      path = rebase_path("$tbox_test_dtb_image")
+      dest = "tbox_test_dtb"
     }
   ]
 }

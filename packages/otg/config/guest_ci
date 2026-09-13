@@ -3,6 +3,14 @@
         {
             "bootfs_path": "data/guest_manager_ci.pb.txt",
             "file": "garnet/bin/guest_manager/data/guest_manager_ci.pb.txt"
+        },
+        {
+            "bootfs_path": "data/tbox_test.lua",
+            "file": "garnet/bin/guest/sos/qemu/tbox_test.lua"
+        },
+        {
+            "bootfs_path": "data/tbox_test_bootloader.pb.txt",
+            "file": "garnet/bin/guest/sos/qemu/tbox_test_bootloader.pb.txt"
         }
     ]
 }

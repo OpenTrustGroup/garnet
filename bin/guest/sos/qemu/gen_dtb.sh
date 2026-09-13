@@ -3,10 +3,10 @@
 set -eo pipefail; [[ "${TRACE}" ]] && set -x
 
 base_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-dts_path="${base_path}/tbox_dts"
+dts_path="${2:-${base_path}/tbox_dts}"
 
 if [[ -z ${1} ]]; then
-    echo "Usage: ${0} <output_dtb_path>"
+    echo "Usage: ${0} <output_dtb_path> [input_dts_path]"
     exit 1
 fi
 

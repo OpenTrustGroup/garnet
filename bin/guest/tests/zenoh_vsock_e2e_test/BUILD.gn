@@ -13,8 +13,8 @@
 import("//build/package.gni")
 import("//build/rust/rustc_binary.gni")
 
-# The two binaries are the same test program run to different depths, so they
-# share their sources and their dependencies.
+# The binaries are the same test program run to different depths, so they share
+# their dependencies and whichever sources they have in common.
 zenoh_vsock_test_sources = [ "harness.rs" ]
 
 zenoh_vsock_test_deps = [
@@ -68,7 +68,10 @@ rustc_binary("zenoh_vsock_stress_test") {
   output_dir = target_out_dir
   edition = "2021"
   source_root = "zenoh_vsock_stress_test.rs"
-  sources = zenoh_vsock_test_sources + [ "zenoh_vsock_stress_test.rs" ]
+  sources = zenoh_vsock_test_sources + [
+              "two_vm.rs",
+              "zenoh_vsock_stress_test.rs",
+            ]
 
   deps = zenoh_vsock_test_deps
 

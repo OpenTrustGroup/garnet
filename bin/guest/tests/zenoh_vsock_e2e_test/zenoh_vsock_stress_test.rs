@@ -18,8 +18,14 @@
 //! fails the test: the run is not repeated until it passes, and nothing is
 //! waited for beyond the point where its absence is a defect.
 //!
-//! It shares `harness.rs` and `matrix.rs` with the end-to-end test, so the two
-//! exercise one wire protocol rather than two that drift apart.
+//! The two-guest path is repeated here too, for what it alone can lose: a
+//! second guest slot, a second vsock endpoint and a router's routing tables all
+//! have to be given back when a cycle ends, and a cycle that leaks any of them
+//! fails the next one rather than itself.
+//!
+//! It shares `harness.rs`, `two_vm.rs` and the matrix crate with the end-to-end
+//! tests, so all of them exercise one wire protocol rather than several that
+//! drift apart.
 
 use guest_test::GuestBackendKind;
 
@@ -28,6 +34,8 @@ use guest_test::GuestBackendKind;
 // `failures` here, so some of the matrix is dead code in this binary.
 #[allow(dead_code)]
 mod harness;
+#[allow(dead_code)]
+mod two_vm;
 
 /// How many times a guest is launched, exercised and destroyed.
 const CYCLES: usize = 5;
@@ -39,6 +47,13 @@ const BURSTS: usize = 2;
 /// How many samples a burst carries. Enough to outrun any single channel or
 /// window in the path, which is what makes a drop or a reorder visible.
 const BURST_SAMPLES: usize = 2000;
+
+/// How many times two guests are launched, run against each other and
+/// destroyed. Fewer than the single-guest cycles because a cycle costs two
+/// boots and two runs of the matrix, and what this leg looks for -- a slot, an
+/// endpoint or a routing table that a cycle keeps -- shows up on the cycle after
+/// the one that leaked it.
+const TWO_VM_CYCLES: usize = 3;
 
 #[test]
 fn the_zenoh_link_survives_repeated_use() {
@@ -54,6 +69,19 @@ fn the_zenoh_link_survives_repeated_use() {
                 backend
             );
             run_one(backend);
+        }
+
+        // After the single-guest cycles rather than beside them: the tests in a
+        // binary may run concurrently, and a two-guest cycle needs both guest
+        // slots for itself.
+        for cycle in 0..TWO_VM_CYCLES {
+            eprintln!(
+                "zenoh_vsock_stress_test: two-guest cycle {} of {} against the {:?} manager",
+                cycle + 1,
+                TWO_VM_CYCLES,
+                backend
+            );
+            two_vm::run(backend);
         }
     }
 }

@@ -19,11 +19,9 @@ import("//build/rust/rustc_binary.gni")
 rustc_binary("zenoh_vsock_peer") {
   edition = "2021"
   source_root = "src/linux_main.rs"
-  sources = [
-    "src/linux_main.rs",
-    "src/matrix.rs",
-  ]
+  sources = [ "src/linux_main.rs" ]
   deps = [
+    "//garnet/bin/guest/tests/zenoh_matrix",
     "//third_party/rust-crates/mirrors/zenoh:zenoh",
     "//third_party/rust_crates:argh",
     "//third_party/rust_crates:tokio",

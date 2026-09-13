@@ -15,13 +15,11 @@ import("//build/rust/rustc_binary.gni")
 
 # The two binaries are the same test program run to different depths, so they
 # share their sources and their dependencies.
-zenoh_vsock_test_sources = [
-  "harness.rs",
-  "matrix.rs",
-]
+zenoh_vsock_test_sources = [ "harness.rs" ]
 
 zenoh_vsock_test_deps = [
   "//garnet/bin/guest/tests/lib:guest_test",
+  "//garnet/bin/guest/tests/zenoh_matrix",
   "//garnet/lib/modern_fidl:fidl_fuchsia_virtualization",
   "//garnet/lib/rust/crates/fidl:fidl",
   "//garnet/lib/rust/crates/fuchsia_async:fuchsia_async",

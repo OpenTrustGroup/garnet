@@ -2,27 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! The Fuchsia half of the zenoh transaction matrix.
+//! The responding half of the zenoh transaction matrix.
 //!
-//! The guest drives the matrix and publishes a verdict per case; this side
-//! declares everything the guest talks to, records what reached it, performs
-//! the half of a case that has to start on Fuchsia, and asserts on the whole
-//! set once the guest says it is done. A case is green only when both ends
-//! agree.
-//!
-//! The key names and payloads here are a wire protocol shared with
-//! `//garnet/bin/guest/tests/zenoh_vsock_peer/src/matrix.rs`, which cannot
-//! import them: that binary builds for the Linux guest and this test for
-//! Fuchsia, and no crate in the tree is built for both. The two copies must be
-//! changed together.
-//!
-//! Both ends shake hands before any case runs, because zenoh sends
-//! declarations at `Priority::Control` and data at `Priority::Data`, which are
-//! separate channels of one transport: a `Declare` sent before a `Push` is not
-//! guaranteed to be processed before it. Each end declares its entities in a
-//! fixed order with a `ready` queryable last, and polls the other's `ready`
-//! until it answers. A reply proves every earlier declaration of that peer has
-//! been processed, so no case has to be retried into passing.
+//! Declares everything the driver talks to, records what reached it, performs
+//! the half of a case that has to start on this side, and asserts on the whole
+//! set once the driver says it is done. The wire protocol the two halves share
+//! is in the crate root, as is why neither half ever retries.
 
 use std::{
     collections::HashMap,
@@ -39,46 +24,7 @@ use zenoh::{
     Session,
 };
 
-/// Where the guest asks this side to perform its half of a case.
-const CTL: &str = "otg/e2e/ctl";
-/// Where the guest publishes its verdict for a case.
-const REPORT: &str = "otg/e2e/report";
-/// Where the guest publishes the data this side records.
-const REC: &str = "otg/e2e/rec";
-/// The keys the wildcard case publishes on.
-const NARROW: &str = "otg/e2e/narrow";
-/// This side's queryables.
-const Q: &str = "otg/e2e/q";
-/// What this side publishes to the guest.
-const H2G: &str = "otg/e2e/h2g";
-/// The guest's queryable, which this side queries.
-const G2H_QUERY: &str = "otg/e2e/g2h/q";
-/// The liveliness keys, one token per end.
-const LIVE_GUEST: &str = "otg/e2e/live/guest";
-const LIVE_HOST: &str = "otg/e2e/live/host";
-const LIVE_ALL: &str = "otg/e2e/live/**";
-/// The queryable each end declares last, and the other polls until it answers.
-const READY_HOST: &str = "otg/e2e/ready/host";
-const READY_GUEST: &str = "otg/e2e/ready/guest";
-/// Where the guest says the matrix is over.
-const DONE: &str = "otg/e2e/done";
-
-/// The payloads the two ends agree on, so that a corrupted one is a failure
-/// rather than a difference nobody looks at.
-const PUT_PAYLOAD: &str = "put-from-the-guest";
-const PUBLISHER_PAYLOAD_ONE: &str = "publisher-one";
-const PUBLISHER_PAYLOAD_TWO: &str = "publisher-two";
-const RICH_PAYLOAD: &str = "{\"from\":\"guest\"}";
-const RICH_ATTACHMENT: &str = "rich-attachment";
-const REPLY_OK_PAYLOAD: &str = "reply-ok-from-the-host";
-const REPLY_ERR_PAYLOAD: &str = "reply-err-from-the-host";
-const H2G_PAYLOAD: &str = "put-from-the-host";
-const H2G_ATTACHMENT: &str = "host-attachment";
-const REOPEN_PAYLOAD: &str = "put-after-reopen";
-
-/// The size of the fragmented payload, and the prime step of its pattern.
-const FRAGMENT_LEN: usize = 4 * 1024 * 1024;
-const FRAGMENT_PERIOD: usize = 251;
+use crate::*;
 
 /// The names of the priorities the guest's `qos` case puts under, in the order
 /// it runs them. Each is put twice, batched and expressed.
@@ -90,31 +36,6 @@ const PRIORITIES: &[&str] = &[
     "data",
     "data_low",
     "background",
-];
-
-/// Every case, in the order the guest runs them. The guest's copy of this list
-/// decides what runs; this copy decides what is asserted.
-pub const CASES: &[&str] = &[
-    "session_put",
-    "publisher_put",
-    "delete",
-    "encoding_attachment",
-    "wildcard",
-    "get_ok",
-    "get_err",
-    "get_del",
-    "get_payload_params",
-    "consolidation_none",
-    "consolidation_latest",
-    "consolidation_monotonic",
-    "querier",
-    "fragment",
-    "qos",
-    "liveliness",
-    "host_to_guest_put",
-    "host_to_guest_delete",
-    "host_to_guest_query",
-    "reopen",
 ];
 
 /// How long any single exchange may take.
@@ -474,16 +395,6 @@ async fn query_the_guest(session: &Session) -> Result<(), String> {
     Ok(())
 }
 
-/// What the guest says when the matrix is over.
-pub fn matrix_done() -> String {
-    CASES.len().to_string()
-}
-
-/// What the guest says when a burst of `count` samples is over.
-pub fn burst_done(count: usize) -> String {
-    format!("burst:{}", count)
-}
-
 /// Awaits `fut`, failing if it takes longer than a step.
 async fn step<T>(what: &str, fut: impl std::future::Future<Output = T>) -> Result<T, String> {
     tokio::time::timeout(STEP_TIMEOUT, fut)
@@ -558,7 +469,7 @@ impl Host {
         }
         let mut failures = Vec::new();
         for (sequence, payload) in seen.iter().enumerate() {
-            let expected = format!("{:08}", sequence);
+            let expected = burst_payload(sequence);
             if *payload != expected {
                 failures.push(format!(
                     "burst sample {} is {:?}, expected {:?}",

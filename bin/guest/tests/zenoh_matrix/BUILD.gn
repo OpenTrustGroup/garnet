@@ -1,0 +1,23 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/rust/rustc_library.gni")
+
+# The zenoh transaction matrix, shared by the two ends that run it. Nothing here
+# is Fuchsia-specific: it depends on zenoh, tokio and std alone, so it builds
+# both for Fuchsia and, in the linux_arm64 guest toolchain, for the Linux guest,
+# which is what lets the end running in a guest and the end running on Fuchsia
+# read one copy of the wire protocol rather than two that must be kept in step.
+rustc_library("zenoh_matrix") {
+  edition = "2021"
+
+  # testonly follows the zenoh mirror, which is test-only on Fuchsia because the
+  # vsock link reaches the modern FIDL binding crates there and builds against
+  # the real tokio-vsock in the guest.
+  testonly = is_fuchsia
+  deps = [
+    "//third_party/rust-crates/mirrors/zenoh:zenoh",
+    "//third_party/rust_crates:tokio",
+  ]
+}

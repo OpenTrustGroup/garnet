@@ -15,9 +15,9 @@
 //! - `--publish <key> <payload>` opens a session, publishes once and exits.
 //! - `--subscribe <key>` opens a session and prints each sample it receives,
 //!   one per line, until it is killed.
-//! - `--scenario all` runs the whole transaction matrix in `matrix.rs` against
-//!   the Fuchsia side, which is what the end-to-end test uses. `--scenario
-//!   <case>` runs one case of it, for debugging by hand.
+//! - `--scenario all` drives the whole transaction matrix in `zenoh_matrix`
+//!   against the responding end, which is what the end-to-end test uses.
+//!   `--scenario <case>` runs one case of it, for debugging by hand.
 //! - `--burst <count>` publishes that many sequence-numbered samples on one
 //!   key, which is the sustained half of the stress test.
 //!
@@ -27,8 +27,6 @@
 use std::time::Duration;
 
 use argh::FromArgs;
-
-mod matrix;
 
 /// The host end of a vsock connection is always CID 2 from inside the guest.
 const HOST_CID: u32 = 2;
@@ -98,7 +96,7 @@ async fn main() {
     println!("zenoh-vsock-peer: session open");
 
     if let Some(count) = args.burst {
-        let failed = matrix::run_burst(session, count).await;
+        let failed = zenoh_matrix::driver::run_burst(session, count).await;
         std::process::exit(if failed == 0 { 0 } else { 1 });
     }
 
@@ -106,9 +104,9 @@ async fn main() {
         // The matrix takes the session, because its last case closes one and
         // opens another in its place.
         let cases: Vec<&str> = if scenario == ALL_SCENARIOS {
-            matrix::CASES.to_vec()
+            zenoh_matrix::CASES.to_vec()
         } else {
-            match matrix::CASES.iter().find(|case| **case == scenario) {
+            match zenoh_matrix::CASES.iter().find(|case| **case == scenario) {
                 Some(case) => vec![*case],
                 None => {
                     println!("zenoh-vsock-peer: no such case: {}", scenario);
@@ -116,7 +114,7 @@ async fn main() {
                 }
             }
         };
-        let failed = matrix::run(session, args.port, config, &cases).await;
+        let failed = zenoh_matrix::driver::run(session, args.port, config, &cases).await;
         // The exit status is for a human running this by hand. The host test
         // reads the reports the matrix published instead, because the guest
         // shell reports no status the test can see.

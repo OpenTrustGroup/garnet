@@ -2,36 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! The guest half of the zenoh transaction matrix.
+//! The driving half of the zenoh transaction matrix.
 //!
-//! One case per kind of thing that crosses a zenoh session, run in order
-//! against the Fuchsia side of the vsock link. The guest drives: it performs
-//! its half of a case, decides whether that half succeeded, and publishes the
-//! verdict on `otg/e2e/report/<case>`. The Fuchsia side records what reached
-//! it and asserts on the whole set once the guest says it is done, so a case
-//! is only green when both ends agree.
-//!
-//! The key names and payloads here are a wire protocol shared with
-//! `//garnet/bin/guest/tests/zenoh_vsock_e2e_test`, which cannot import them:
-//! that test builds for Fuchsia and this binary for the Linux guest, and no
-//! crate in the tree is built for both. The two copies must be changed
-//! together.
-//!
-//! # Why there is no retry anywhere
-//!
-//! Zenoh sends declarations at `Priority::Control` and data at
-//! `Priority::Data`, which are separate channels of one transport, so a
-//! `Declare` sent before a `Push` is not guaranteed to be *processed* before
-//! it. Every case would then race the declaration it depends on, and a test
-//! that sometimes passes is worse than none (see the flaky-test rule in
-//! AGENTS.md).
-//!
-//! Both ends therefore shake hands before any case runs. Each declares its
-//! entities in a fixed order and declares a `ready` queryable *last*;
-//! declarations from one session travel the control channel in order, so a
-//! reply to `ready` proves every earlier declaration of that peer has been
-//! processed. Each end polls the other's `ready` until it answers, and from
-//! then on every case is ordered by construction and runs exactly once.
+//! Runs the cases in order against the responding half: it performs its half of
+//! a case, decides whether that half succeeded, and publishes the verdict on
+//! `otg/e2e/report/<case>`. The responder records what reached it and asserts
+//! on the whole set once this half says it is done. The wire protocol the two
+//! halves share is in the crate root, as is why neither half ever retries.
 
 // Zenoh's builders resolve into futures rather than being futures, so every
 // one of them has to be turned into a future before it can be given a timeout.
@@ -45,78 +22,7 @@ use zenoh::{
     Session,
 };
 
-/// Where the guest asks the Fuchsia side to perform its half of a case.
-const CTL: &str = "otg/e2e/ctl";
-/// Where the guest publishes its verdict for a case.
-const REPORT: &str = "otg/e2e/report";
-/// Where the guest publishes the data the Fuchsia side records.
-const REC: &str = "otg/e2e/rec";
-/// The keys the wildcard case publishes on.
-const NARROW: &str = "otg/e2e/narrow";
-/// The Fuchsia side's queryables.
-const Q: &str = "otg/e2e/q";
-/// What the Fuchsia side publishes to the guest.
-const H2G: &str = "otg/e2e/h2g";
-/// The guest's queryable, which the Fuchsia side queries.
-const G2H_QUERY: &str = "otg/e2e/g2h/q";
-/// The liveliness keys, one token per end.
-const LIVE_GUEST: &str = "otg/e2e/live/guest";
-const LIVE_HOST: &str = "otg/e2e/live/host";
-const LIVE_ALL: &str = "otg/e2e/live/**";
-/// The queryable each end declares last, and the other polls until it answers.
-const READY_HOST: &str = "otg/e2e/ready/host";
-const READY_GUEST: &str = "otg/e2e/ready/guest";
-/// Where the guest says the matrix is over.
-const DONE: &str = "otg/e2e/done";
-
-/// The payloads the two ends agree on, so that a corrupted one is a failure
-/// rather than a difference nobody looks at.
-const PUT_PAYLOAD: &str = "put-from-the-guest";
-const PUBLISHER_PAYLOAD_ONE: &str = "publisher-one";
-const PUBLISHER_PAYLOAD_TWO: &str = "publisher-two";
-const RICH_PAYLOAD: &str = "{\"from\":\"guest\"}";
-const RICH_ATTACHMENT: &str = "rich-attachment";
-const QUERY_PAYLOAD: &str = "query-from-the-guest";
-const QUERY_ATTACHMENT: &str = "query-attachment";
-const QUERY_PARAMETERS: &str = "left=1;right=2";
-const REPLY_OK_PAYLOAD: &str = "reply-ok-from-the-host";
-const REPLY_ERR_PAYLOAD: &str = "reply-err-from-the-host";
-const H2G_PAYLOAD: &str = "put-from-the-host";
-const H2G_ATTACHMENT: &str = "host-attachment";
-const REOPEN_PAYLOAD: &str = "put-after-reopen";
-
-/// The size of the fragmented payload. Zenoh's vsock link has a batch far
-/// below this, so a payload this size can only arrive as a `Fragment`
-/// sequence, which is the point of the case.
-const FRAGMENT_LEN: usize = 4 * 1024 * 1024;
-/// A prime step, so the pattern does not repeat on a power-of-two boundary and
-/// a misplaced fragment shows up as a mismatch rather than lining up.
-const FRAGMENT_PERIOD: usize = 251;
-
-/// Every case, in the order they run. The Fuchsia side expects a verdict for
-/// each of these and no others.
-pub const CASES: &[&str] = &[
-    "session_put",
-    "publisher_put",
-    "delete",
-    "encoding_attachment",
-    "wildcard",
-    "get_ok",
-    "get_err",
-    "get_del",
-    "get_payload_params",
-    "consolidation_none",
-    "consolidation_latest",
-    "consolidation_monotonic",
-    "querier",
-    "fragment",
-    "qos",
-    "liveliness",
-    "host_to_guest_put",
-    "host_to_guest_delete",
-    "host_to_guest_query",
-    "reopen",
-];
+use crate::*;
 
 /// Every priority the API exposes. `Priority::Control` is not among them: it
 /// is the channel zenoh reserves for its own declarations.
@@ -368,18 +274,6 @@ pub async fn run_burst(session: Session, count: usize) -> usize {
     println!("zenoh-vsock-peer: burst of {} finished", count);
     let _ = session.close().await;
     0
-}
-
-/// The payload of one burst sample: its sequence number, zero-padded so that
-/// every sample is the same size on the wire.
-fn burst_payload(sequence: usize) -> String {
-    format!("{:08}", sequence)
-}
-
-/// What the guest says when a burst is over, which is not what it says when the
-/// matrix is over.
-fn burst_done(count: usize) -> String {
-    format!("burst:{}", count)
 }
 
 /// A sample published straight from the session.

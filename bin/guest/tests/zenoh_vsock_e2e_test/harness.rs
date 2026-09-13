@@ -33,8 +33,6 @@ use futures::future::TryFutureExt;
 use guest_test::{EnclosedGuest, GuestBackendKind, GuestConsole, GuestInstance, LinuxGuest};
 use tokio::runtime::Builder;
 
-use crate::matrix;
-
 /// The port the Fuchsia side listens on and the guest peer dials by default.
 const PORT: u32 = 7447;
 
@@ -104,7 +102,8 @@ pub fn run_cycle(backend: GuestBackendKind, bursts: &[usize]) {
     // gets the matrix's own budget plus one for each burst. A deadline shorter
     // than the work would stop the reader first and wedge the guest on a full
     // console.
-    let pump_timeout = matrix::MATRIX_TIMEOUT + BURST_TIMEOUT * bursts.len() as u32;
+    let pump_timeout =
+        zenoh_matrix::responder::MATRIX_TIMEOUT + BURST_TIMEOUT * bursts.len() as u32;
     let (to_zenoh, from_guest) = std_mpsc::channel();
     let (command_tx, command_rx) = std_mpsc::channel();
 
@@ -196,7 +195,9 @@ pub fn run_cycle(backend: GuestBackendKind, bursts: &[usize]) {
                     .expect("opening the listening session hung")
                     .expect("open the listening session");
 
-                let host = matrix::declare(session).await.expect("declare the Fuchsia side");
+                let host = zenoh_matrix::responder::declare(session)
+                    .await
+                    .expect("declare the Fuchsia side");
 
                 // The guest may only dial once everything it talks to exists.
                 await_guest(&from_guest, FromGuest::Ready);
@@ -227,7 +228,7 @@ pub fn run_cycle(backend: GuestBackendKind, bursts: &[usize]) {
 /// From the guest's `ready` queryable answering onwards the run is ordered by
 /// construction, so nothing here is attempted twice.
 async fn drive(
-    host: &matrix::Host,
+    host: &zenoh_matrix::responder::Host,
     command_tx: &std_mpsc::Sender<Command>,
     from_guest: &std_mpsc::Receiver<FromGuest>,
     bursts: &[usize],
@@ -236,9 +237,9 @@ async fn drive(
     await_guest(from_guest, FromGuest::Started);
 
     host.wait_for_guest().await?;
-    host.wait_until_done(&matrix::matrix_done()).await?;
-    host.settle(matrix::CASES).await;
-    let failures = host.failures(matrix::CASES);
+    host.wait_until_done(&zenoh_matrix::matrix_done()).await?;
+    host.settle(zenoh_matrix::CASES).await;
+    let failures = host.failures(zenoh_matrix::CASES);
     if !failures.is_empty() {
         return Err(failures.join("\n  "));
     }
@@ -253,7 +254,7 @@ async fn drive(
             .map_err(|_| "the guest side went away".to_string())?;
         await_guest(from_guest, FromGuest::Started);
 
-        host.wait_until_done(&matrix::burst_done(*count))
+        host.wait_until_done(&zenoh_matrix::burst_done(*count))
             .await
             .map_err(|err| format!("burst {}: {}", round, err))?;
         let failures = host.burst_failures(*count);

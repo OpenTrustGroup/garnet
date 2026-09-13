@@ -26,12 +26,10 @@
 //! the request channel through the vmm on the old wire — so the whole path above
 //! is only proven for the manager it was measured on.
 
-// The two test binaries here share one wire protocol but use different parts of
-// it: only the stress test bursts, so its helpers are dead code in this one.
+// The three test binaries here share one harness but use different parts of it:
+// only the stress test bursts, so its helpers are dead code in this one.
 #[allow(dead_code)]
 mod harness;
-#[allow(dead_code)]
-mod matrix;
 
 #[test]
 fn guest_runs_the_zenoh_transaction_matrix() {

@@ -28,8 +28,6 @@ use guest_test::GuestBackendKind;
 // `failures` here, so some of the matrix is dead code in this binary.
 #[allow(dead_code)]
 mod harness;
-#[allow(dead_code)]
-mod matrix;
 
 /// How many times a guest is launched, exercised and destroyed.
 const CYCLES: usize = 5;

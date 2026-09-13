@@ -128,11 +128,11 @@ impl GuestConsole {
     /// Waits until a shell on the far end of this console answers, giving up
     /// after `timeout`.
     ///
-    /// The guest announces its shell once, as it boots, and the manager keeps
-    /// that guest running for every test that follows, so the second test to run
-    /// finds the announcement long gone. Asking the shell to say something works
-    /// either way: a guest that has been up for minutes answers at once, and one
-    /// that is still booting answers as soon as it has a shell.
+    /// The guest announces its shell once, as it boots, and a test attaches its
+    /// console after asking the manager to launch the guest, so the
+    /// announcement may already have gone past. Asking the shell to say
+    /// something works either way: a guest that is already up answers at once,
+    /// and one that is still booting answers as soon as it has a shell.
     ///
     /// The probe is repeated because console input sent before the guest reads
     /// from the console is discarded rather than queued -- the device has nowhere

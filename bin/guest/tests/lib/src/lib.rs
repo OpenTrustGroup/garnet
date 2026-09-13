@@ -21,20 +21,19 @@
 //!
 //! Known gap: without CFv2 realm isolation (upstream uses RealmBuilder to get a
 //! fresh manager per test), the sequentially-run test binaries share the manager
-//! singletons sysmgr starts, each of which runs a single guest at a time. On the
-//! open-ddk path the tests share the guest too: the first of them launches it,
-//! the rest attach to it, and none of them stops it, because under QEMU stopping
-//! a guest that has run never completes (see
-//! `wait_until_openddk_guest_running`). A test on the modern path tears its own
-//! guest down (`GuestInstance::stop`, `GuestManager.ForceShutdown`) so the next
-//! `Launch` succeeds; one that crashes without tearing down its vmm could leave
-//! the manager running and make the next `Launch` return `AlreadyRunning`.
+//! singletons sysmgr starts, each of which runs a single guest at a time. What
+//! the tests do not share is the guest itself: each one launches the guest it
+//! wants and destroys it again (`GuestInstance::stop`,
+//! `GuestManager.ForceShutdown`), and a guest an earlier test left behind is
+//! destroyed rather than attached to, so a test that crashed without tearing its
+//! guest down costs the next test a shutdown rather than a failure (see
+//! `wait_until_openddk_guest_running`).
 
 mod enclosed_guest;
 mod guest_console;
 mod old_wire;
-// Public because this tree cannot boot a guest, so the manager client is what a
-// test here can drive on its own; see //garnet/bin/guest/tests/openddk_manager_test.
+// Public so that a test can drive the manager client on its own, without a
+// guest; see //garnet/bin/guest/tests/openddk_manager_test.
 pub mod openddk_manager;
 pub mod openddk_vsock;
 

@@ -30,9 +30,9 @@
 //! by registering a host listener and carrying a connection over it.
 //!
 //! The vmm's other vsock device, the in-process one, is not covered end to end
-//! here. There is one Linux guest to run against -- tbox, the one entry the CI
-//! guest table carries -- and its table entry names one of the two devices.
-//! It names the out-of-process device, because that is the path this tree added;
+//! here. There is one Linux guest to run against -- the tbox guest, which this
+//! test launches -- and its table entry names one of the two devices. It names
+//! the out-of-process device, because that is the path this tree added;
 //! the in-process device keeps the unit coverage it has always had in
 //! `//garnet/lib/machina:machina_unittests`.
 
@@ -176,8 +176,9 @@ async fn vsock_protocol(guest: &LinuxGuest, instance: &mut GuestInstance) -> Res
     Ok(())
 }
 
-/// Attaches to the Linux guest through `backend` and runs the vsock protocol
-/// over it. The guest is left running for the tests that follow.
+/// Launches a Linux guest through `backend`, runs the vsock protocol over it,
+/// and destroys it again, so the next test starts from a guest that has just
+/// booted rather than from whatever this one left behind.
 async fn run_vsock_scenario(backend: GuestBackendKind) -> Result<(), Error> {
     let guest = LinuxGuest::new();
     let mut instance = GuestInstance::start_with(backend, &guest)
@@ -185,7 +186,12 @@ async fn run_vsock_scenario(backend: GuestBackendKind) -> Result<(), Error> {
         .await?;
     log::info!("vsock_test: guest running (cid {})", instance.guest_cid());
 
-    vsock_protocol(&guest, &mut instance).await.map_err(|err| anyhow!("{:?}", err))?;
+    let result = vsock_protocol(&guest, &mut instance).await.map_err(|err| anyhow!("{:?}", err));
+
+    // Destroy the guest whether the protocol passed or not: a guest left behind
+    // by a failing test would be inherited by the next one.
+    instance.stop().await.context("stopping the guest")?;
+    result?;
     log::info!("vsock_test: guest<->host vsock integration test passed");
 
     Ok(())

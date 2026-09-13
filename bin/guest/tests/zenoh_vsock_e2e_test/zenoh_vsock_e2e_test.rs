@@ -173,8 +173,7 @@ fn publish_a_sample_over_vsock(backend: GuestBackendKind) {
 
                 // The peer publishes from inside the guest, so this side waits
                 // for the zenoh side to finish rather than returning as soon as
-                // the command has been sent. The guest itself is left running:
-                // it is the guest every test here attaches to.
+                // the command has been sent.
                 if let Some(console) = console.as_mut() {
                     // Keep reading the guest console while the zenoh side works.
                     // A console nobody reads fills up and blocks the peer
@@ -214,6 +213,11 @@ fn publish_a_sample_over_vsock(backend: GuestBackendKind) {
                         eprintln!("guest (partial): {}", pending.trim());
                     }
                 }
+
+                // Destroy the guest instead of leaving it for whatever runs
+                // next, which launches one of its own.
+                drop(console);
+                instance.stop().await.expect("stopping the guest");
             });
         })
         .expect("spawn the guest harness thread");
@@ -290,9 +294,11 @@ fn publish_a_sample_over_vsock(backend: GuestBackendKind) {
 
     let zenoh_result = zenoh_thread.join();
     // Join the guest thread either way, so its shutdown runs before the test
-    // process exits and leaves a vmm behind.
-    let _ = guest_thread.join();
+    // process exits and leaves a vmm behind. The zenoh side is reported first:
+    // when both fail it is the one that says what the guest did wrong.
+    let guest_result = guest_thread.join();
     zenoh_result.expect("the zenoh side panicked");
+    guest_result.expect("the guest side panicked");
 }
 
 fn label(msg: &Result<FromGuest, std_mpsc::RecvTimeoutError>) -> String {

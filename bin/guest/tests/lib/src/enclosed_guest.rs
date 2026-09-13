@@ -21,22 +21,37 @@ use std::time::{Duration, Instant};
 /// The vmm serves `//garnet/public/lib/virtualization/fidl`, whose default guest
 /// CID is this one, rather than the 3 that upstream's `fuchsia.virtualization`
 /// names. A guest reached over the open-ddk manager therefore answers here.
+///
+/// Every guest calls itself this, whatever vmid it runs under: the host tells
+/// two guests apart by which vmm's `HostVsockEndpoint` it holds, not by a CID on
+/// the wire. [`GuestInstance::guest_cid`] therefore hands out a distinct value
+/// per vmid, as a key for the host side to demux by, and this is the first of
+/// them.
 const OPENDDK_GUEST_CID: u32 = 10;
 
-/// The guest table entry the Linux guest tests use: tbox, the one guest the CI
-/// image configures. It is not started at boot, so the first test to want it
-/// launches it and every test after that attaches to the running guest.
+/// The guest table entry the Linux guest tests use: `tbox`, which the CI image
+/// leaves stopped, so each test launches the guest it needs and destroys it
+/// again.
 ///
-/// It is the only entry these tests can use. The hypervisor knows exactly three
-/// guests -- it maps a user vmid onto `Guest::VMID_SOS`, `VMID_ALPS` or
-/// `VMID_TBOX` and indexes arrays of `MAX_VM_NUM` by the result -- and the CI
-/// guest table gives only this one a Linux to boot under QEMU.
+/// The hypervisor knows exactly three guests -- it maps a user vmid onto
+/// `Guest::VMID_SOS`, `VMID_ALPS` or `VMID_TBOX` and indexes arrays of
+/// `MAX_VM_NUM` by the result. SOS is not used here: it has a boot problem of
+/// its own, and the CI guest table does not start it.
 const OPENDDK_LINUX_VMID: i8 = 1;
 
-/// A vmid the CI guest table does not carry, which is what a guest type that the
-/// open-ddk manager cannot launch names. Every vmid the table does carry has a
-/// guest behind it, so a guest type with no entry needs one that has none.
+/// A vmid no guest table entry carries, for a guest the open-ddk manager cannot
+/// launch. The three the hypervisor knows are -1, 0 and 1.
 const OPENDDK_NO_VMID: i8 = -2;
+
+/// The host-side CID for the guest at `vmid`.
+///
+/// Every guest answers at `OPENDDK_GUEST_CID`, so this is not what either end
+/// puts on the wire: it is the key the host demuxes by, one per vmm, which is
+/// what lets a test hold two guests at once. The three vmids -1, 0 and 1 map to
+/// three consecutive CIDs.
+fn openddk_guest_cid(vmid: i8) -> u32 {
+    OPENDDK_GUEST_CID + (vmid + 1) as u32
+}
 
 /// How long a guest is given to reach the state a test can attach to.
 const OPENDDK_RUNNING_TIMEOUT: Duration = Duration::from_secs(60);
@@ -67,6 +82,10 @@ pub trait EnclosedGuest {
     /// That client names a guest by vmid, so the default is the entry booting
     /// the same kernel; a guest wanting another of that entry's settings
     /// overrides this with the entry that carries them.
+    ///
+    /// Every entry in that table boots Linux, so a Zircon guest gets a vmid no
+    /// entry uses and its `Launch` fails by name rather than booting somebody
+    /// else's kernel.
     fn openddk_vmid(&self) -> i8 {
         match self.guest_kernel() {
             GuestKernel::Zircon => OPENDDK_NO_VMID,
@@ -212,7 +231,9 @@ impl GuestInstance {
     ) -> Result<GuestInstance, Error> {
         let (backend, guest_cid) = match backend {
             GuestBackendKind::OpenDdk => {
-                (GuestInstance::launch_openddk(guest_type).await?, OPENDDK_GUEST_CID)
+                let backend = GuestInstance::launch_openddk(guest_type).await?;
+                let cid = openddk_guest_cid(guest_type.openddk_vmid());
+                (backend, cid)
             }
         };
         Ok(GuestInstance { backend, guest_cid, kernel: guest_type.guest_kernel() })
@@ -241,22 +262,28 @@ impl GuestInstance {
     /// Waits until the open-ddk manager reports the guest `vmid` names as
     /// running, launching it if nothing has.
     ///
-    /// The guest is shared: the first test to want it launches it, every test
-    /// after that attaches to the one already running, and none of them stops it.
-    /// That is not a convenience: under QEMU the secure call the vmm makes as it
-    /// destroys a guest -- `VM_DESTROYED`, for a VM that has actually run --
-    /// never returns, so the vmm never finishes its destructor, the manager never
-    /// sees the guest stop, and the cpu that made the call is lost to the rest of
-    /// the suite.
+    /// The CI guest table starts nothing at boot, so ordinarily this is the call
+    /// that launches the guest, and [`GuestInstance::stop`] destroys it again
+    /// when the test ends.
+    ///
+    /// A guest that is already running is destroyed first rather than attached
+    /// to. Every test is then handed a guest that has just booted, however the
+    /// test before it ended -- including one that panicked before it could stop
+    /// the guest it had.
     async fn wait_until_openddk_guest_running(
         manager: &OpenDdkGuestManager,
         vmid: i8,
     ) -> Result<(), Error> {
         let deadline = Instant::now() + OPENDDK_RUNNING_TIMEOUT;
         let mut launched = false;
+        let mut stopped = false;
         loop {
             let status = manager.status(vmid).await.context("Show FIDL call")?;
             match status {
+                OpenDdkGuestStatus::Running if !launched && !stopped => {
+                    manager.force_shutdown(vmid).await.context("ForceShutdown")?;
+                    stopped = true;
+                }
                 OpenDdkGuestStatus::Running => return Ok(()),
                 // Nothing has launched this guest, or it has stopped and the
                 // manager is waiting for a client to start it again.
@@ -416,10 +443,12 @@ impl GuestInstance {
     /// Stops the guest. `GuestManager.ForceShutdown` tells the vmm to stop and
     /// returns once shutdown completes (F31 `EnclosedGuest` teardown).
     ///
-    /// A test that shares the guest with the tests run after it -- every Linux
-    /// guest test here does -- must not call this: see
-    /// `wait_until_openddk_guest_running` for what stopping a guest costs under
-    /// QEMU.
+    /// This returns for a guest with no vTEE, which the test guest is. The vmm
+    /// announces a guest to the TEE only when one is configured, and the secure
+    /// `VM_DESTROYED` call that does not return under QEMU is only made for a VM
+    /// the TEE was told about; for any other the TEE answers immediately and the
+    /// vmm finishes its destructor. Stopping the SOS guest would still strand a
+    /// cpu, which is one reason nothing here starts it.
     pub async fn stop(self) -> Result<(), Error> {
         match &self.backend {
             Backend::OpenDdk { manager, vmid, .. } => {

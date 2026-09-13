@@ -420,13 +420,14 @@ fn linux_guest_vsock_perf() {
     thread.join().expect("benchmark thread panicked");
 }
 
-/// Attaches to the guest through `backend`, runs the benchmark over it and logs
-/// the numbers. The guest is left running for the tests that follow.
+/// Launches a guest through `backend`, runs the benchmark over it, logs the
+/// numbers and destroys the guest again. The numbers then describe a guest that
+/// has just booted rather than one an earlier test has already loaded.
 async fn measure(backend: GuestBackendKind) {
     let guest = LinuxGuest::new();
     let mut instance = GuestInstance::start_with(backend, &guest)
         .await
-        .expect("GuestInstance::start_with (attaching to the running guest) failed");
+        .expect("GuestInstance::start_with (launching the guest) failed");
 
     // Listen on 8500 for the guest's nine benchmark streams before triggering it.
     let endpoint = instance.get_host_vsock_endpoint().await.expect("host vsock endpoint");
@@ -568,6 +569,10 @@ async fn measure(backend: GuestBackendKind) {
     // exit.
     drop(keep_open);
     drop(control);
+
+    // Destroy the guest before the assertions, so that a benchmark which misses
+    // its target still leaves the next test a guest of its own to launch.
+    instance.stop().await.expect("stopping the guest");
 
     m.log();
     assert_eq!(m.data_corruption, Some(true), "vsock data-corruption check passed");

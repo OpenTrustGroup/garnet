@@ -24,14 +24,29 @@
 //! Both ends shake hands before any case runs, because zenoh sends
 //! declarations at `Priority::Control` and data at `Priority::Data`, which are
 //! separate channels of one transport: a `Declare` sent before a `Push` is not
-//! guaranteed to be processed before it. Every case would otherwise race the
-//! declaration it depends on, and a test that sometimes passes is worse than
-//! none (see the flaky-test rule in AGENTS.md). Each end declares its entities
-//! in a fixed order with a `ready` queryable last, and polls the other's
-//! `ready` until it answers. Declarations from one session travel the control
-//! channel in order, so a reply to `ready` proves every earlier declaration of
-//! that peer has been processed, and from then on every case is ordered by
-//! construction and runs exactly once.
+//! guaranteed to be processed before it. A sample published before the peer's
+//! subscriber is known here is not delayed but discarded: a push whose local
+//! routing table yields no route is dropped where it was published, and the
+//! `put` that made it still resolves successfully. Every case would otherwise
+//! race the declaration it depends on, and a test that sometimes passes is
+//! worse than none (see the flaky-test rule in AGENTS.md).
+//!
+//! So the driver crosses a barrier before it publishes anything that is
+//! asserted on: it publishes on `probe` until the responder answers on `ack`,
+//! which is proof on the data path itself that a route exists. The responder
+//! declares `probe` after everything else, and declarations from one session
+//! travel the control channel in order, so a probe that arrives proves every
+//! declaration made before it has been processed here as well. Each end still
+//! declares a `ready` queryable and polls the other's until it answers, but a
+//! reply says only that the peer's session is up: it travels the data channel,
+//! so it may overtake the declarations, and it cannot stand in for the
+//! barrier.
+//!
+//! The same acknowledgement ends a run. The responder acknowledges the word
+//! that a run is over, and the driver waits for that acknowledgement before it
+//! closes: a `put` resolves once the sample is with the send pipeline, and
+//! closing a session discards whatever is still queued on it, so the last
+//! thing published is exactly what a close would throw away.
 
 pub mod driver;
 pub mod responder;
@@ -59,6 +74,11 @@ pub(crate) const READY_HOST: &str = "otg/e2e/ready/host";
 pub(crate) const READY_GUEST: &str = "otg/e2e/ready/guest";
 /// Where the driver says the matrix is over.
 pub(crate) const DONE: &str = "otg/e2e/done";
+/// Where the driver probes for a route to the responder.
+pub(crate) const PROBE: &str = "otg/e2e/probe";
+/// Where the responder says what reached it, carrying the payload it answers
+/// for. Both the probes and the word that a run is over are acknowledged here.
+pub(crate) const ACK: &str = "otg/e2e/ack";
 
 /// The payloads the two ends agree on, so that a corrupted one is a failure
 /// rather than a difference nobody looks at.

@@ -12,7 +12,11 @@
 
 // Zenoh's builders resolve into futures rather than being futures, so every
 // one of them has to be turned into a future before it can be given a timeout.
-use std::{future::IntoFuture, time::Duration};
+use std::{
+    future::IntoFuture,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use zenoh::{
     bytes::{Encoding, ZBytes},
@@ -42,8 +46,14 @@ const PRIORITIES: &[(&str, Priority)] = &[
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the two ends may take to see each other's declarations.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
-/// How often the readiness poll asks again.
+/// How often the readiness poll asks again, and how long a probe is given
+/// before another one is published.
 const HANDSHAKE_INTERVAL: Duration = Duration::from_millis(200);
+/// How often an acknowledgement is looked for.
+const ACK_INTERVAL: Duration = Duration::from_millis(20);
+/// How long the responder may take to acknowledge the word that a run is over,
+/// which is behind everything that run published.
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// A case's outcome: `Ok(())`, or the sentence the report carries.
 type Case = Result<(), String>;
@@ -90,8 +100,12 @@ fn fragment_payload() -> Vec<u8> {
     (0..FRAGMENT_LEN).map(|i| (i % FRAGMENT_PERIOD) as u8).collect()
 }
 
-/// Waits until the peer's `ready` queryable answers, which proves every
-/// declaration it made before that queryable has been processed here.
+/// Waits until the peer's `ready` queryable answers, which proves its session
+/// is up and answering on this link.
+///
+/// It proves no more than that. The reply travels the data channel and may
+/// overtake the declarations the peer sent on the control channel, so what
+/// says that a sample published here will reach that peer is [`barrier`].
 pub async fn wait_for_peer(session: &Session, key: &str) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
     loop {
@@ -110,17 +124,85 @@ pub async fn wait_for_peer(session: &Session, key: &str) -> Result<(), String> {
     }
 }
 
-/// Waits until everything published so far has reached the Fuchsia side.
+/// What the responder has acknowledged on this session.
 ///
-/// A `put` resolves once the sample has been handed to the session's send
-/// pipeline, not once it has left the link, and closing a session drops
-/// whatever is still queued on it. After a long run of samples that queue is
-/// deep, and the last thing published -- the word that the run is over -- is
-/// exactly what the close then throws away. A query travels the same priority
-/// channel as the puts before it, so a reply to one is proof that all of them
-/// have been delivered.
-async fn flush(session: &Session) -> Result<(), String> {
-    wait_for_peer(session, READY_HOST).await
+/// Declared before anything is published, because an acknowledgement may
+/// arrive at any time after the sample it answers for, and one that arrives
+/// before this subscriber exists is discarded like any other unrouted sample.
+struct Acks {
+    heard: Arc<Mutex<Vec<String>>>,
+}
+
+impl Acks {
+    /// Subscribes to the responder's acknowledgements.
+    async fn declare(session: &Session) -> Result<Acks, String> {
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let seen = heard.clone();
+        session
+            .declare_subscriber(ACK)
+            .callback(move |sample| {
+                let said = String::from_utf8_lossy(&sample.payload().to_bytes()).into_owned();
+                seen.lock().expect("poisoned").push(said);
+            })
+            .background()
+            .await
+            .map_err(|err| format!("declare the ack subscriber: {}", err))?;
+        Ok(Acks { heard })
+    }
+
+    /// Whether `tag` has been acknowledged.
+    fn has(&self, tag: &str) -> bool {
+        self.heard.lock().expect("poisoned").iter().any(|said| said == tag)
+    }
+}
+
+/// Publishes `tag` on the probe key until the responder acknowledges it, which
+/// proves that a sample published here now reaches the responder, and that
+/// everything published before the acknowledgement already has.
+///
+/// A push with no route is discarded where it is published, so nothing that is
+/// asserted on may be published before this returns. Each turn of the loop
+/// publishes again, because the first probes are themselves discarded for want
+/// of the very route they test, and because an acknowledgement needs this
+/// session's `ack` subscriber to have reached the responder in turn. Pass a
+/// `tag` that is used once, so that an acknowledgement of an earlier barrier
+/// cannot answer this one.
+async fn barrier(session: &Session, acks: &Acks, tag: &str) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+    let mut probes = 0;
+    loop {
+        probes += 1;
+        put(session, PROBE, tag.to_string()).await?;
+        if wait_for_ack(acks, tag, HANDSHAKE_INTERVAL).await.is_ok() {
+            // Said only when a probe went unanswered, which is the race this
+            // barrier exists for: whoever reads the log can see that it
+            // happened and that it was absorbed here.
+            if probes > 1 {
+                println!("zenoh-vsock-peer: the {} barrier took {} probes", tag, probes);
+            }
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "the probe {:?} was never acknowledged in {:?}",
+                tag, HANDSHAKE_TIMEOUT
+            ));
+        }
+    }
+}
+
+/// Waits up to `patience` for the responder to acknowledge `tag`.
+async fn wait_for_ack(acks: &Acks, tag: &str, patience: Duration) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + patience;
+    loop {
+        if acks.has(tag) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("{:?} was not acknowledged in {:?}", tag, patience));
+        }
+        tokio::time::sleep(ACK_INTERVAL).await;
+    }
 }
 
 /// Runs `cases` and returns the number of them that failed.
@@ -135,8 +217,10 @@ pub async fn run(
     config: impl Fn(u32) -> zenoh::Config,
     cases: &[&str],
 ) -> usize {
-    // Declared before the readiness handshake, so that the reply to
-    // `ready/guest` tells the Fuchsia side these exist.
+    // Declared before any case runs, and in a fixed order with the
+    // acknowledgement subscriber last, so that an acknowledged probe proves
+    // the responder has processed all of them: the responder publishes the
+    // acknowledgement, and it can only reach a subscriber it knows about.
     let host_to_guest = match session.declare_subscriber(format!("{}/**", H2G)).await {
         Ok(subscriber) => subscriber,
         Err(err) => {
@@ -167,15 +251,27 @@ pub async fn run(
         }
         drop(ready_session);
     });
+    let acks = match Acks::declare(&session).await {
+        Ok(acks) => acks,
+        Err(err) => {
+            println!("zenoh-vsock-peer: {}", err);
+            return cases.len();
+        }
+    };
 
     if let Err(err) = wait_for_peer(&session, READY_HOST).await {
         println!("zenoh-vsock-peer: the Fuchsia side never became ready: {}", err);
+        return cases.len();
+    }
+    if let Err(err) = barrier(&session, &acks, "matrix").await {
+        println!("zenoh-vsock-peer: nothing published here reaches the responder: {}", err);
         return cases.len();
     }
     println!("zenoh-vsock-peer: both ends are ready, running {} cases", cases.len());
 
     let mut failed = 0;
     let mut session = session;
+    let mut acks = acks;
     for name in cases {
         let verdict = match *name {
             "session_put" => session_put(&session).await,
@@ -199,11 +295,13 @@ pub async fn run(
             "host_to_guest_query" => host_to_guest_query(&session, &queried).await,
             "reopen" => {
                 // Bound the borrow of the old session before the new one is
-                // put in its place.
-                let reopened = reopen(&session, port, &config).await;
+                // put in its place. The new session acknowledges on a
+                // subscriber of its own, so the two travel together.
+                let reopened = reopen(&session, &acks, port, &config).await;
                 match reopened {
-                    Ok(reopened) => {
+                    Ok((reopened, reopened_acks)) => {
                         session = reopened;
+                        acks = reopened_acks;
                         Ok(())
                     }
                     Err(err) => Err(err),
@@ -231,11 +329,12 @@ pub async fn run(
         }
     }
 
-    if let Err(err) = put(&session, DONE, format!("{}", cases.len())).await {
+    let done = format!("{}", cases.len());
+    if let Err(err) = put(&session, DONE, done.clone()).await {
         println!("zenoh-vsock-peer: cannot say the matrix is done: {}", err);
         failed += 1;
     }
-    if let Err(err) = flush(&session).await {
+    if let Err(err) = wait_for_ack(&acks, &done, DELIVERY_TIMEOUT).await {
         println!("zenoh-vsock-peer: the reports never reached the Fuchsia side: {}", err);
         failed += 1;
     }
@@ -252,8 +351,21 @@ pub async fn run(
 /// once and in order. Nothing else in the matrix says anything about a long
 /// run of samples.
 pub async fn run_burst(session: Session, count: usize) -> usize {
+    let acks = match Acks::declare(&session).await {
+        Ok(acks) => acks,
+        Err(err) => {
+            println!("zenoh-vsock-peer: {}", err);
+            return 1;
+        }
+    };
     if let Err(err) = wait_for_peer(&session, READY_HOST).await {
         println!("zenoh-vsock-peer: the Fuchsia side never became ready: {}", err);
+        return 1;
+    }
+    // A burst published before the responder's recorder is known here would be
+    // discarded sample by sample, and the word that it is over with it.
+    if let Err(err) = barrier(&session, &acks, "burst").await {
+        println!("zenoh-vsock-peer: nothing published here reaches the responder: {}", err);
         return 1;
     }
     let key = format!("{}/burst", REC);
@@ -263,11 +375,12 @@ pub async fn run_burst(session: Session, count: usize) -> usize {
             return 1;
         }
     }
-    if let Err(err) = put(&session, DONE, burst_done(count)).await {
+    let done = burst_done(count);
+    if let Err(err) = put(&session, DONE, done.clone()).await {
         println!("zenoh-vsock-peer: cannot say the burst is done: {}", err);
         return 1;
     }
-    if let Err(err) = flush(&session).await {
+    if let Err(err) = wait_for_ack(&acks, &done, DELIVERY_TIMEOUT).await {
         println!("zenoh-vsock-peer: the burst never reached the Fuchsia side: {}", err);
         return 1;
     }
@@ -713,12 +826,14 @@ async fn host_to_guest_query(
 /// which is what proves it usable.
 async fn reopen(
     session: &Session,
+    acks: &Acks,
     port: u32,
     config: impl Fn(u32) -> zenoh::Config,
-) -> Result<Session, String> {
+) -> Result<(Session, Acks), String> {
     // Whatever the cases before this one published is still on the old
-    // session's queue, and closing it would discard the tail.
-    flush(session).await?;
+    // session's queue, and closing it would discard the tail. An acknowledged
+    // probe is behind all of it, so it says the tail has left.
+    barrier(session, acks, "reopen/flush").await?;
     step("closing the session", session.close().into_future())
         .await?
         .map_err(|err| format!("close the session: {}", err))?;
@@ -727,9 +842,12 @@ async fn reopen(
         .await?
         .map_err(|err| format!("reopen a session: {}", err))?;
 
-    // The Fuchsia side's declarations have to reach the new session before
-    // anything published on it can be routed, and the same handshake proves it.
+    // The responder's declarations have to reach the new session before
+    // anything published on it can be routed, and nothing but an acknowledged
+    // probe says they have.
+    let acks = Acks::declare(&session).await?;
     wait_for_peer(&session, READY_HOST).await?;
+    barrier(&session, &acks, "reopen").await?;
     put(&session, &format!("{}/reopen", REC), REOPEN_PAYLOAD).await?;
-    Ok(session)
+    Ok((session, acks))
 }

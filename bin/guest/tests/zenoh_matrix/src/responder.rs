@@ -85,6 +85,20 @@ fn lossy(payload: &ZBytes) -> String {
     String::from_utf8_lossy(&payload.to_bytes()).into_owned()
 }
 
+/// Tells the driver that `said` reached this side.
+///
+/// Nothing here can do anything about a failure, and an acknowledgement
+/// published before the driver's `ack` subscriber is known here is discarded
+/// like any other unrouted sample. That is why the driver probes more than
+/// once, and why the word that a run is over is acknowledged only after it has
+/// been recorded.
+async fn acknowledge(session: &Session, said: String) {
+    let _ = session
+        .put(ACK, said)
+        .congestion_control(CongestionControl::Block)
+        .await;
+}
+
 /// What the guest published, what this side performed, and the handles that
 /// keep the declarations alive.
 pub struct Responder {
@@ -156,15 +170,23 @@ pub async fn declare(session: Session) -> Result<Responder, String> {
         .background()
         .await
         .map_err(|err| format!("declare the report subscriber: {}", err))?;
+    // The word that a run is over, acknowledged on the data path so that the
+    // driver knows it arrived before it closes the session that carried it.
+    // The acknowledgement is published from a task rather than a callback,
+    // which cannot await.
     let finished = done.clone();
-    session
+    let finish = session
         .declare_subscriber(DONE)
-        .callback(move |sample| {
-            *finished.lock().expect("poisoned") = Some(lossy(sample.payload()));
-        })
-        .background()
         .await
         .map_err(|err| format!("declare the done subscriber: {}", err))?;
+    let finish_session = session.clone();
+    tokio::spawn(async move {
+        while let Ok(sample) = finish.recv_async().await {
+            let said = lossy(sample.payload());
+            *finished.lock().expect("poisoned") = Some(said.clone());
+            acknowledge(&finish_session, said).await;
+        }
+    });
 
     // The queryables. Each answers for as long as the session lives; the task
     // owns the handle, so dropping it here would undeclare it.
@@ -224,7 +246,8 @@ pub async fn declare(session: Session) -> Result<Responder, String> {
         }
     });
 
-    // Last, so that a reply to it tells the guest everything above exists.
+    // Says that this side's session is up and answering, which is all a reply
+    // on the data channel can say: it may overtake the declarations above.
     let ready = session
         .declare_queryable(READY_HOST)
         .await
@@ -232,6 +255,23 @@ pub async fn declare(session: Session) -> Result<Responder, String> {
     tokio::spawn(async move {
         while let Ok(query) = ready.recv_async().await {
             let _ = query.reply(READY_HOST, "ready").await;
+        }
+    });
+
+    // Last of all, so that a probe arriving here proves the driver has
+    // processed every declaration above: declarations from one session travel
+    // the control channel in order, and a sample published before the
+    // subscriber it is meant for is known there is discarded rather than
+    // delayed. This is what the driver waits for before it publishes anything
+    // this side asserts on.
+    let probes = session
+        .declare_subscriber(PROBE)
+        .await
+        .map_err(|err| format!("declare the probe subscriber: {}", err))?;
+    let probe_session = session.clone();
+    tokio::spawn(async move {
+        while let Ok(sample) = probes.recv_async().await {
+            acknowledge(&probe_session, lossy(sample.payload())).await;
         }
     });
 
@@ -403,8 +443,14 @@ async fn step<T>(what: &str, fut: impl std::future::Future<Output = T>) -> Resul
 }
 
 impl Responder {
-    /// Waits until the driver's `ready` queryable answers, which proves every
-    /// declaration it made before that queryable has been processed here.
+    /// Waits until the driver's `ready` queryable answers, which proves its
+    /// session is up and answering on this link.
+    ///
+    /// What proves this side may publish to it is the driver's probe, which it
+    /// repeats until this side acknowledges one; the driver declares the
+    /// subscriber that acknowledgement travels to last, so an acknowledgement
+    /// that arrives there proves every declaration it made has been processed
+    /// here.
     pub async fn wait_for_driver(&self) -> Result<(), String> {
         let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
         loop {

@@ -3,7 +3,14 @@
 // found in the LICENSE file.
 
 pub mod channel;
-pub mod fifo;
 pub mod on_signals;
 pub mod rwhandle;
 pub mod socket;
+
+// [PORT-BLOCKED] The async `fifo` wrapper requires shim zircon
+// `Fifo::{read,write}` which the 2018 shim zircon crate does not yet expose. It
+// is out of scope for the OT-142 port reactor (channel + timers) and will be
+// re-imported when a consumer needs the async Fifo.
+/*
+    pub mod fifo;
+*/

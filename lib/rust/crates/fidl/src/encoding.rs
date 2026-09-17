@@ -1274,7 +1274,12 @@ fn encode_array<T: Encodable>(
         // - Rust guarantees `slice` and `encoder.buf` do not alias.
         unsafe {
             let src = slice.as_ptr() as *const u8;
-            let dst: *mut u8 = encoder.buf.get_unchecked_mut(offset);
+            // Ported: use `as_mut_ptr().add(offset)` rather than
+            // `get_unchecked_mut(offset)`. For an empty array `offset` may equal
+            // `buf.len()`, and newer rustc's debug unsafe-precondition checks
+            // reject a past-the-end index into `get_unchecked_mut`; computing the
+            // one-past-the-end pointer is valid and the following copy is a no-op.
+            let dst: *mut u8 = encoder.buf.as_mut_ptr().add(offset);
             ptr::copy_nonoverlapping(src, dst, len * stride);
         }
     } else {
@@ -1305,7 +1310,12 @@ fn decode_array<T: Decodable>(
         //   copy types, `slice` also has exactly `len * stride` bytes.
         // - Rust guarantees `slice` and `decoder.buf` do not alias.
         unsafe {
-            let src: *const u8 = decoder.buf.get_unchecked(offset);
+            // Ported: use `as_ptr().add(offset)` rather than
+            // `get_unchecked(offset)`. For an empty array `offset` may equal
+            // `buf.len()`, and newer rustc's debug unsafe-precondition checks
+            // reject a past-the-end index into `get_unchecked`; computing the
+            // one-past-the-end pointer is valid and the following copy is a no-op.
+            let src: *const u8 = decoder.buf.as_ptr().add(offset);
             let dst = slice.as_mut_ptr() as *mut u8;
             ptr::copy_nonoverlapping(src, dst, len * stride);
         }

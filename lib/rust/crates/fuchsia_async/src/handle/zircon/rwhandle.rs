@@ -16,6 +16,46 @@ const OBJECT_PEER_CLOSED: zx::Signals = zx::Signals::OBJECT_PEER_CLOSED;
 const OBJECT_READABLE: zx::Signals = zx::Signals::OBJECT_READABLE;
 const OBJECT_WRITABLE: zx::Signals = zx::Signals::OBJECT_WRITABLE;
 
+/// State of an object when it is ready for reading.
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+pub enum ReadableState {
+    /// Received `OBJECT_READABLE`, or optimistically assuming the object is readable.
+    Readable,
+    /// Received `OBJECT_PEER_CLOSED`. The object might also be readable.
+    MaybeReadableAndClosed,
+}
+
+/// State of an object when it is ready for writing.
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+pub enum WritableState {
+    /// Received `OBJECT_WRITABLE`, or optimistically assuming the object is writable.
+    Writable,
+    /// Received `OBJECT_PEER_CLOSED`.
+    Closed,
+}
+
+/// A `Handle` that receives notifications when it is readable.
+pub trait ReadableHandle {
+    /// Returns `Ready` with the readable state if the object may be readable.
+    /// Otherwise the caller must arrange for `need_readable` to be called.
+    fn poll_readable(&self, cx: &mut Context<'_>) -> Poll<Result<ReadableState, zx::Status>>;
+
+    /// Arranges for the current task to be woken when the object next receives an
+    /// `OBJECT_READABLE` or `OBJECT_PEER_CLOSED` signal.
+    fn need_readable(&self, cx: &mut Context<'_>) -> Poll<Result<(), zx::Status>>;
+}
+
+/// A `Handle` that receives notifications when it is writable.
+pub trait WritableHandle {
+    /// Returns `Ready` with the writable state if the object may be writable.
+    /// Otherwise the caller must arrange for `need_writable` to be called.
+    fn poll_writable(&self, cx: &mut Context<'_>) -> Poll<Result<WritableState, zx::Status>>;
+
+    /// Arranges for the current task to be woken when the object next receives an
+    /// `OBJECT_WRITABLE` or `OBJECT_PEER_CLOSED` signal.
+    fn need_writable(&self, cx: &mut Context<'_>) -> Poll<Result<(), zx::Status>>;
+}
+
 struct RWPacketReceiver {
     signals: AtomicU32,
     read_task: AtomicWaker,
@@ -198,5 +238,52 @@ where
             self.receiver.key(),
             signals,
         )
+    }
+}
+
+// Adapt this tree's `poll_read`/`poll_write` (which report whether the
+// peer-closed signal was observed as a bool) to the modern `ReadableState`/
+// `WritableState` surface that the ported socket wrapper consumes. `need_*`
+// registers the wakeup and yields `Pending`; the task re-enters through
+// `poll_*` when the signal fires.
+impl<T> ReadableHandle for RWHandle<T>
+where
+    T: AsHandleRef,
+{
+    fn poll_readable(&self, cx: &mut Context<'_>) -> Poll<Result<ReadableState, zx::Status>> {
+        match self.poll_read(cx) {
+            Poll::Ready(Ok(true)) => Poll::Ready(Ok(ReadableState::MaybeReadableAndClosed)),
+            Poll::Ready(Ok(false)) => Poll::Ready(Ok(ReadableState::Readable)),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn need_readable(&self, cx: &mut Context<'_>) -> Poll<Result<(), zx::Status>> {
+        match self.need_read(cx, false) {
+            Ok(()) => Poll::Pending,
+            Err(e) => Poll::Ready(Err(e)),
+        }
+    }
+}
+
+impl<T> WritableHandle for RWHandle<T>
+where
+    T: AsHandleRef,
+{
+    fn poll_writable(&self, cx: &mut Context<'_>) -> Poll<Result<WritableState, zx::Status>> {
+        match self.poll_write(cx) {
+            Poll::Ready(Ok(true)) => Poll::Ready(Ok(WritableState::Closed)),
+            Poll::Ready(Ok(false)) => Poll::Ready(Ok(WritableState::Writable)),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn need_writable(&self, cx: &mut Context<'_>) -> Poll<Result<(), zx::Status>> {
+        match self.need_write(cx, false) {
+            Ok(()) => Poll::Pending,
+            Err(e) => Poll::Ready(Err(e)),
+        }
     }
 }

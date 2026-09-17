@@ -14,6 +14,17 @@ pub struct Time(zx::Time);
 
 pub use zx::Duration;
 
+// The 2018 executor exposes a single monotonic clock, so the modern
+// MonotonicInstant/MonotonicDuration names are aliases of Time/Duration. These
+// let ported code keep upstream's monotonic type names.
+
+/// A monotonic instant. On the single-clock 2018 executor this is an alias of
+/// [`Time`].
+pub type MonotonicInstant = Time;
+/// A monotonic duration. On the single-clock 2018 executor this is an alias of
+/// [`Duration`].
+pub type MonotonicDuration = Duration;
+
 impl Time {
     /// Return the current time according to the global executor.
     ///

@@ -11,7 +11,12 @@ pub use fuchsia_handles::*;
 pub use non_fuchsia_handles::*;
 
 pub use fuchsia_async::Channel as AsyncChannel;
+// [PORT-BLOCKED] The async Socket wrapper is deferred in the ported fuchsia_async
+// crate (OT-142), so AsyncSocket is not re-exported yet. The FIDL runtime does
+// not use it; restore this when fuchsia_async::Socket is imported.
+/*
 pub use fuchsia_async::Socket as AsyncSocket;
+*/
 
 /// Fuchsia implementation of handles just aliases the zircon library
 #[cfg(target_os = "fuchsia")]

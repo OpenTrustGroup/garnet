@@ -25,7 +25,10 @@ pub fn add_version_suffix(prefix: &str, version: &impl ToString) -> String {
     let mut accum = String::new();
     accum.push_str(&prefix);
     accum.push_str("-v");
-    accum.push_str(version.to_string().replace(".", "_").as_str());
+    // Sanitize characters that are invalid in a ninja rule name. Besides `.`,
+    // semver build metadata introduces `+` (e.g. wasi 0.11.1+wasi-snapshot-
+    // preview1), which ninja's lexer rejects.
+    accum.push_str(version.to_string().replace(".", "_").replace("+", "_").as_str());
     accum
 }
 
@@ -239,7 +242,11 @@ pub fn write_rule<W: io::Write>(
                     }
                     dependencies.push_str("]\n");
                     if pkg.0.name.replace("-", "_") != pkg.1 {
-                        aliased_deps.push(format!("{} = \":{}\" ", pkg.1, pkg.0.gn_name()));
+                        aliased_deps.push(format!(
+                            "{} = \":{}\"",
+                            pkg.1,
+                            pkg.0.gn_name()
+                        ));
                     }
                 }
             }
@@ -258,7 +265,11 @@ pub fn write_rule<W: io::Write>(
                     dependencies.push_str("]\n");
 
                     if pkg.0.name.replace("-", "_") != pkg.1 {
-                        aliased_deps.push(format!("{} = \":{}\" ", pkg.1, pkg.0.gn_name()));
+                        aliased_deps.push(format!(
+                            "{} = \":{}\"",
+                            pkg.1,
+                            pkg.0.gn_name()
+                        ));
                     }
                 }
                 dependencies.push_str("}\n");
@@ -280,7 +291,9 @@ pub fn write_rule<W: io::Write>(
         }
     }
 
-    // Associate unique metadata with this crate
+    // Associate unique metadata with this crate. The edition is emitted as a
+    // rustflag so the GN-native rust targets (which take no dedicated edition
+    // field) compile with the right edition.
     rustflags.add_cfg("--cap-lints=allow");
     rustflags.add_cfg(format!("--edition={}", target.edition));
     rustflags.add_cfg(format!("-Cmetadata={}", target.metadata_hash()));
@@ -290,6 +303,20 @@ pub fn write_rule<W: io::Write>(
     for feature in target.features {
         rustflags.add_cfg(format!("--cfg=feature=\\\"{}\\\"", feature));
     }
+
+    // Cargo exports these for every crate compilation; some crates (e.g.
+    // zerocopy) read them via env! at compile time. gnaw does not invoke cargo
+    // per crate, so provide the common CARGO_PKG_* set from package metadata.
+    // Splitting the version on '.', '-', '+' yields MAJOR/MINOR/PATCH; unlike
+    // cargo a pre-release token (e.g. `1.2-alpha`) would land in PATCH, but
+    // every crate in this closure uses plain MAJOR.MINOR.PATCH versions.
+    let version = target.version();
+    let mut version_parts = version.split(|c| c == '.' || c == '-' || c == '+');
+    rustenv.add_cfg(format!("CARGO_PKG_VERSION={}", version));
+    rustenv.add_cfg(format!("CARGO_PKG_NAME={}", target.name()));
+    rustenv.add_cfg(format!("CARGO_PKG_VERSION_MAJOR={}", version_parts.next().unwrap_or("0")));
+    rustenv.add_cfg(format!("CARGO_PKG_VERSION_MINOR={}", version_parts.next().unwrap_or("0")));
+    rustenv.add_cfg(format!("CARGO_PKG_VERSION_PATCH={}", version_parts.next().unwrap_or("0")));
 
     // From the gn custom configs, add flags and env vars
     if let Some(custom_build) = custom_build {
@@ -318,11 +345,17 @@ pub fn write_rule<W: io::Write>(
         }
     }
 
-    // making the templates more readable.
+    // The alias is collected once per platform-specific dependency section, so
+    // the same `name = ":target"` can appear several times; a GN scope rejects
+    // repeated keys ("assignment had no effect"), so keep only unique entries.
+    aliased_deps.sort();
+    aliased_deps.dedup();
     let aliased_deps_str = if aliased_deps.len() == 0 {
         String::from("")
     } else {
-        format!("aliased_deps = {{{}}}", aliased_deps.join("\n"))
+        // Emit as a GN scope keyed by the alias name (`name = ":target"`), the
+        // format the built-in rust_library/rust_proc_macro aliased_deps takes.
+        format!("aliased_deps = {{\n    {}\n  }}", aliased_deps.join("\n    "))
     };
 
     // GN root relative path
@@ -392,7 +425,7 @@ mod tests {
   
   deps = []
 
-  rustenv = []
+  rustenv = ["CARGO_PKG_VERSION=0.1.0","CARGO_PKG_NAME=test_target","CARGO_PKG_VERSION_MAJOR=0","CARGO_PKG_VERSION_MINOR=1","CARGO_PKG_VERSION_PATCH=0"]
 
   rustflags = ["--cap-lints=allow","--edition=2018","-Cmetadata=c5bf97c44457465a","-Cextra-filename=-c5bf97c44457465a"]
 
@@ -432,7 +465,7 @@ mod tests {
   
   deps = []
 
-  rustenv = []
+  rustenv = ["CARGO_PKG_VERSION=0.1.0","CARGO_PKG_NAME=test_target","CARGO_PKG_VERSION_MAJOR=0","CARGO_PKG_VERSION_MINOR=1","CARGO_PKG_VERSION_PATCH=0"]
 
   rustflags = ["--cap-lints=allow","--edition=2018","-Cmetadata=bf8f4a806276c599","-Cextra-filename=-bf8f4a806276c599"]
 

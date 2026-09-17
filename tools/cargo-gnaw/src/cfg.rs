@@ -32,6 +32,17 @@ pub fn target_to_gn_conditional(target: &str) -> Result<String, Error> {
         // depend on, so we use a simple exact match list that can be updated as needed.
         let (target_arch, target_os) = match target {
             "aarch64-apple-darwin" => ("aarch64", "macos"),
+            // Android triples, from nix / cpufeatures / android_system_properties
+            // in the zenoh closure. They are listed as a group because those
+            // crates enumerate several at once; none of them is ever selected
+            // here, but every triple a dependency names has to map to something
+            // for the manifest to generate.
+            "aarch64-linux-android" => ("aarch64", "android"),
+            "arm-linux-androideabi" => ("arm", "android"),
+            "armv7-linux-androideabi" => ("arm", "android"),
+            "thumbv7neon-linux-androideabi" => ("arm", "android"),
+            "i686-linux-android" => ("x86", "android"),
+            "x86_64-linux-android" => ("x86_64", "android"),
             // Return an error for unknown targets, to notify the dev that they should
             // update this list.
             _ => {
@@ -85,7 +96,11 @@ pub fn cfg_to_gn_conditional(cfg: &str) -> Result<String, Error> {
             if c == ')' {
                 paren_count -= 1;
                 if paren_count == 0 {
-                    accum.push(cfg_to_gn_conditional(&section[start_idx..idx])?);
+                    // Skip an empty operand list, e.g. `cfg(any())`.
+                    let seg = &section[start_idx..idx];
+                    if !seg.is_empty() {
+                        accum.push(cfg_to_gn_conditional(seg)?);
+                    }
                 }
             } else if c == '(' {
                 paren_count += 1;
@@ -94,7 +109,12 @@ pub fn cfg_to_gn_conditional(cfg: &str) -> Result<String, Error> {
                 start_idx = idx + 2; // skip ", "
             }
         }
-        Ok(format!("({})", accum.join(" || ")))
+        // An empty `any()` matches no target, so it is always false.
+        if accum.is_empty() {
+            Ok(String::from("false"))
+        } else {
+            Ok(format!("({})", accum.join(" || ")))
+        }
     } else if cfg.starts_with("all") {
         let section = &cfg[4..cfg.len()];
         let mut accum = vec![];
@@ -104,7 +124,11 @@ pub fn cfg_to_gn_conditional(cfg: &str) -> Result<String, Error> {
             if c == ')' {
                 paren_count -= 1;
                 if paren_count == 0 {
-                    accum.push(cfg_to_gn_conditional(&section[start_idx..idx])?);
+                    // Skip an empty operand list, e.g. `cfg(all())`.
+                    let seg = &section[start_idx..idx];
+                    if !seg.is_empty() {
+                        accum.push(cfg_to_gn_conditional(seg)?);
+                    }
                 }
             } else if c == '(' {
                 paren_count += 1;
@@ -113,7 +137,12 @@ pub fn cfg_to_gn_conditional(cfg: &str) -> Result<String, Error> {
                 start_idx = idx + 2; // skip ", "
             }
         }
-        Ok(format!("({})", accum.join(" && ")))
+        // An empty `all()` matches every target, so it is always true.
+        if accum.is_empty() {
+            Ok(String::from("true"))
+        } else {
+            Ok(format!("({})", accum.join(" && ")))
+        }
     } else if cfg == "target_os = \"fuchsia\"" {
         Ok(String::from("current_os == \"fuchsia\""))
     } else if cfg == "target_os = \"macos\"" {
@@ -145,8 +174,20 @@ pub fn cfg_to_gn_conditional(cfg: &str) -> Result<String, Error> {
         Ok(String::from("false"))
     } else if cfg.starts_with("target_vendor") {
         Ok(String::from("false"))
-    } else {
+    } else if cfg.contains('(') {
+        // An operator-style predicate (an unrecognized `foo(...)` such as
+        // `everything(...)`) is not a simple cfg selector. Fail loudly rather
+        // than treat it as false, so an unexpected predicate is not silently
+        // swallowed, which would drop any dependency gated on it with no
+        // diagnostic until a later link/build failure.
         Err(anyhow!("Unknown cfg option used: {}", cfg))
+    } else {
+        // Any remaining predicate is a custom or feature-style cfg that this
+        // vendored build never sets: `features = "std"` typos (ahash),
+        // `getrandom_backend`, `rustix_use_libc`, and similar backend/opt-in
+        // selectors. An unset cfg is false, so a target-conditional dependency
+        // gated on it is dropped.
+        Ok(String::from("false"))
     }
 }
 

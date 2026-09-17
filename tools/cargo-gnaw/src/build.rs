@@ -106,6 +106,10 @@ impl<'a> BuildScript<'a> {
             // https://doc.rust-lang.org/cargo/reference/environment-variables.html
             .env("CARGO_CFG_TARGET_FEATURE", "")
             .envs(features)
+            // TARGET is fixed to the x86_64 Linux host triple. This build-script
+            // execution path is a rare fallback (lib.rs bails first for build
+            // scripts without config), and gnaw only runs on x86_64 Linux hosts
+            // in this tree; a non-x86_64 host would need this made dynamic.
             .env("TARGET", "x86_64-unknown-linux-gnu")
             .output()
             .expect("failed to execute process");

@@ -144,9 +144,22 @@ modern_fidl("test.placeholders") {
   ]
 }
 
+# The host-facing vsock endpoints (HostVsockEndpoint and HostVsockAcceptor,
+# with the Listener a device registers), which the out-of-process virtio_vsock
+# device serves and its clients drive.
+modern_fidl("fuchsia.virtualization") {
+  testonly = true
+  sources = [
+    "fuchsia.virtualization/vsock.fidl",
+  ]
+  public_deps = [
+    ":zx",
+  ]
+}
+
 # TODO(OT-143): fuchsia.fxfs arrives with the fxfs Rust crate, and
-# fuchsia.virtualization / fuchsia.virtualization.hardware with the virtio
-# device work. Their .fidl sources are not in this tree yet.
+# fuchsia.virtualization.hardware with the virtio device work. Their .fidl
+# sources are not in this tree yet.
 
 # Build-check aggregate of the build-time modern FIDL bindings, so a single
 # ninja target covers every generated rlib. zx is a fidlc-only dependency that

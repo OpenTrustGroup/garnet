@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 
 //! Hand-written clients for the `virtualization.GuestManager` and
-//! `virtualization.GuestController` protocols served by the ported open-ddk C++
-//! guest manager (`//garnet/bin/guest/guest_manager`).
+//! `virtualization.GuestController` protocols served by the open-ddk C++ guest
+//! manager (`//garnet/bin/guest_manager`).
 //!
 //! The manager is built with the HLCPP bindings, so it speaks the old FIDL
 //! wire; `old_wire` carries the encoding and the raw-channel client this drives
@@ -33,11 +33,10 @@ const GET_HOST_VSOCK_ENDPOINT_ORDINAL: u32 = 2;
 // is a uint32 on the wire.
 const GUEST_ERROR_OK: u32 = 1;
 
-// The manager registers the interface with sysmgr under the name the
-// [Discoverable] attribute derives, "<library>.<interface>", which keeps it
-// distinct from the fuchsia.virtualization.GuestManager guest_manager_rs serves.
-// NUL-terminated for the fdio C API.
-const MANAGER_SERVICE_PATH: &[u8] = b"/svc/virtualization.GuestManager\0";
+// The name sysmgr registers the interface under, which this tree's guest.fidl
+// spells out with a [ServiceName] attribute rather than deriving from the
+// library and interface names. NUL-terminated for the fdio C API.
+const MANAGER_SERVICE_PATH: &[u8] = b"/svc/fuchsia.virtualization.GuestManager\0";
 
 // A GuestInfo is {Config config; GuestStatus status;}, and a Config is
 // {string default_cfg; string bootloader; string? memory; int64 vmid; int32
@@ -98,11 +97,12 @@ impl OpenDdkGuestStatus {
     }
 }
 
-/// A client for the ported manager's `virtualization.GuestManager`.
+/// A client for the open-ddk manager's `virtualization.GuestManager`.
 ///
 /// The manager owns the guest table, so a guest is named by the vmid its entry
-/// carries (see `//garnet/bin/guest/guest_manager/data/guest_manager.pb.txt`)
-/// rather than described by the client.
+/// carries (see `//garnet/bin/guest_manager/data/guest_manager_qemu.pb.txt`,
+/// installed as `/system/data/guest_manager.pb.txt`) rather than described by
+/// the client.
 pub struct OpenDdkGuestManager {
     client: OldWireClient,
 }

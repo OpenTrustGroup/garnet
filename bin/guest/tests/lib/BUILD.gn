@@ -7,7 +7,7 @@ import("//build/rust/rustc_library.gni")
 # Extensible Rust guest integration-test harness, a port of F31's
 # src/virtualization/tests/lib adapted to the 2018 CFv1 runtime. Guest tests
 # depend on this and pick a guest type implementing EnclosedGuest. Not tied to
-# any single device; vsock is the first consumer (OT-193).
+# any single device.
 rustc_library("guest_test") {
   edition = "2021"
   testonly = true
@@ -22,12 +22,9 @@ rustc_library("guest_test") {
   ]
 
   deps = [
-    "//garnet/lib/modern_fidl:fidl_fuchsia_io",
     "//garnet/lib/modern_fidl:fidl_fuchsia_virtualization",
     "//garnet/lib/rust/crates/fidl:fidl",
     "//garnet/lib/rust/crates/fuchsia_async:fuchsia_async",
-    "//garnet/lib/rust/crates/shim/fuchsia_component",
-    "//garnet/lib/rust/crates/shim/fuchsia_fs",
     "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:futures",

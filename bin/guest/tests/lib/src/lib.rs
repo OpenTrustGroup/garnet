@@ -13,15 +13,11 @@
 //! (the running guest: start/stop, console `execute`/`run_util`, device
 //! endpoint accessors, guest CID).
 //!
-//! Launch backends: the tree has two guest managers, and a guest test covers
-//! both by writing its scenario as a function of a [`GuestBackendKind`] and
-//! handing it to [`run_on_every_backend`]. As upstream does, the modern backend
-//! drives `fuchsia.virtualization.GuestManager.Launch` (served by
-//! `guest_manager_rs` via sysmgr), which internally creates the vmm through the
-//! `GuestLifecycle` shim and binds the `Guest` control channel the harness uses
-//! for console + vsock. The open-ddk backend drives the ported open-ddk C++
-//! manager, which owns the guest configurations, so the harness names a guest
-//! rather than describing one. See [`GuestBackendKind`] for what each honours.
+//! Launch backends: a guest test writes its scenario as a function of a
+//! [`GuestBackendKind`] and hands it to [`run_on_every_backend`], which runs it
+//! against every manager the tree serves. This tree serves one, the open-ddk
+//! C++ `guest_manager`, which owns the guest configurations, so the harness
+//! names a guest rather than describing one; see [`ALL_BACKENDS`].
 //!
 //! Known gap: without CFv2 realm isolation (upstream uses RealmBuilder to get a
 //! fresh manager per test), the sequentially-run test binaries share the manager
@@ -74,8 +70,3 @@ where
         Err(anyhow::anyhow!("{}", failures.join("; ")))
     }
 }
-
-// `GuestInstance::wait_until_stopped` reports the manager's stop reason, so the
-// reason is re-exported with it rather than making every test depend on the
-// virtualization FIDL bindings for the name alone.
-pub use fidl_fuchsia_virtualization::GuestError;

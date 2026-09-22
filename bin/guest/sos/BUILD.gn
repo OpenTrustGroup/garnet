@@ -2,10 +2,13 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/grt/config.gni")
+import("//garnet/bin/guest/buildtools/romfs_image.gni")
 import("//garnet/bin/guest/guest.gni")
 
 tbox_dtb_image = "$target_out_dir/qemu/tbox_dtb"
 tbox_test_dtb_image = "$target_out_dir/qemu/tbox_test_dtb"
+test_utils_romfs_image = "$target_out_dir/test_utils.romfs"
 
 action("gen_qemu_tbox_dtb") {
   visibility = [ ":*" ]
@@ -36,6 +39,35 @@ action("gen_qemu_tbox_test_dtb") {
   ]
 }
 
+# The guest-side test utilities, packed into a read-only romfs image the vmm
+# attaches to the guest as a block device.  They are built by the linux_arm64
+# guest toolchain, so each binary comes from that toolchain's output directory
+# rather than this one.
+#
+# Only the venus-ci verification venue builds them.  The image is around 20 MB
+# and every other venue's guest would carry it without ever mounting it; this
+# gate is the same one the /features devicetree and Fxfs are behind.
+if (zircon_project == "venus-ci") {
+  virtio_vsock_test_util_label =
+      "//garnet/bin/guest/tests/virtio_vsock_test_util(//build/toolchain:linux_arm64)"
+  zenoh_vsock_peer_label =
+      "//garnet/bin/guest/tests/zenoh_vsock_peer(//build/toolchain:linux_arm64)"
+
+  romfs_image("test_utils") {
+    deps = [
+      virtio_vsock_test_util_label,
+      zenoh_vsock_peer_label,
+    ]
+    inputs = [
+      get_label_info(virtio_vsock_test_util_label, "root_out_dir") +
+          "/virtio_vsock_test_util",
+      get_label_info(zenoh_vsock_peer_label, "root_out_dir") +
+          "/zenoh_vsock_peer",
+    ]
+    output = test_utils_romfs_image
+  }
+}
+
 package("sos") {
   deps = [
     "//garnet/bin/guest:bin_sos",
@@ -62,4 +94,17 @@ package("sos") {
       dest = "tbox_test_dtb"
     }
   ]
+
+  # The utilities travel with the vmm rather than in the guest's rootfs, so the
+  # rootfs stays the one the product ships and the vmm reaches the image at
+  # /pkg/data -- its own package -- when tbox_test.lua names it.
+  if (zircon_project == "venus-ci") {
+    deps += [ ":test_utils" ]
+    resources += [
+      {
+        path = rebase_path("$test_utils_romfs_image")
+        dest = "test_utils.romfs"
+      },
+    ]
+  }
 }

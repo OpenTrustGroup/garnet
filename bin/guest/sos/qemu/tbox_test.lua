@@ -30,10 +30,13 @@ sos_config:setVgicPaddr(0x8000000, 0x80a0000)
 -- rootfstype=ramfs makes the root filesystem ramfs rather than tmpfs. A tmpfs
 -- rootfs is limited to half the memory the kernel has when it mounts it, which
 -- for this guest is half of the 512 MiB region less the 64 MiB the initrd still
--- occupies, or about 187 MiB. The REE initramfs unpacks to 186.5 MiB of files,
--- so the unpack of its last file fails with ENOSPC, and because the unpacker
--- leaves that file open for writing, every later attempt to execute it fails
--- with ETXTBSY ("Text file busy"). ramfs has no such limit.
+-- occupies, or about 187 MiB. The REE initramfs unpacked to 186.5 MiB of files
+-- and did not fit: the unpack of its last file failed with ENOSPC, and because
+-- the unpacker leaves that file open for writing, every later attempt to
+-- execute it failed with ETXTBSY ("Text file busy"). It is 167.8 MiB now that
+-- the test utilities ride a disk, so it would fit, but that margin belongs to
+-- an archive every venue adds to and this flag costs nothing: ramfs has no
+-- such limit.
 sos_config:setCmdline("console=hvc0 rootfstype=ramfs INITTAB=/etc/inittab.guest_test")
 
 -- The out-of-process virtio-vsock device, whose HostVsockEndpoint can open a
@@ -41,6 +44,14 @@ sos_config:setCmdline("console=hvc0 rootfstype=ramfs INITTAB=/etc/inittab.guest_
 -- guest and need both directions; nothing in the QEMU image needs the
 -- in-process device, whose own tests run without a guest.
 sos_config:setVsockDevice("proxy")
+
+-- The guest-side test utilities, on a read-only romfs disk the guest mounts at
+-- /test_utils once it finds it. They are packed into the sos package rather
+-- than into the REE rootfs, which every guest of every venue shares and which
+-- has no room to spare; /pkg/data is this vmm's own package, so the path is the
+-- one the sos package gives its resource. The guest sees the disk as /dev/vda,
+-- the first and only block device this configuration asks for.
+sos_config:setBlockDevice("/pkg/data/test_utils.romfs")
 
 -- vgic percpu_interrupt
 sos_config:setVgicPercpuIrq(15)

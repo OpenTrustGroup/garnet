@@ -129,13 +129,16 @@ impl LinuxGuest {
 
 /// Where the guest's init mounts the utility image.
 ///
-/// The test utilities are built by
-/// `//garnet/bin/guest/pkg/linux_guest:test_utils` and delivered on their own
-/// read-only disk rather than baked into the base initramfs.
+/// The test utilities are built by the linux_arm64 toolchain and packed into a
+/// read-only romfs image by `//garnet/bin/guest/sos:test_utils`, which the vmm
+/// attaches as a block device to a guest whose configuration names one. They
+/// are delivered that way rather than baked into the base initramfs, which is
+/// one archive shared by every guest of every venue.
 ///
-/// Every Linux guest carries them, as upstream's do -- its debian_guest package
-/// attaches an extras image unconditionally and its Termina guest does the same
-/// in BuildLaunchInfo -- so a test names the utility it wants, never the image.
+/// Every guest a test launches carries them, as upstream's do -- its
+/// debian_guest package attaches an extras image unconditionally and its
+/// Termina guest does the same in BuildLaunchInfo -- so a test names the
+/// utility it wants, never the image.
 const LINUX_TEST_UTIL_DIR: &str = "/test_utils";
 
 impl EnclosedGuest for LinuxGuest {

@@ -1,0 +1,12 @@
+# Copyright 2026 Open Trust Group. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Host tool that packs files into a flat romfs image, used to deliver guest test
+# utilities on a read-only block device (see romfs_image.gni). Imported from
+# upstream Fuchsia.
+if (host_toolchain == current_toolchain) {
+  executable("mkromfs") {
+    sources = [ "mkromfs.cc" ]
+  }
+}

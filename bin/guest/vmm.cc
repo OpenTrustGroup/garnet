@@ -1750,6 +1750,74 @@ zx_status_t Vmm::InitializePciVirtioBlock() {
   return ZX_OK;
 }
 
+// Attaches the block devices the guest's lua configuration named with
+// setBlockDevice(), in that order, each as its own virtio-block PCI device.
+//
+// Unlike the two initializers above this one takes its backing from the
+// configuration rather than from the host device tree, so it runs on every
+// platform: a guest that names no block device gets none, and one that names
+// a file gets it whether or not the host has an eMMC. The bus assigns each
+// device the next free slot and the interrupt that goes with it, and the vmm
+// writes the matching interrupt-map entry when it adds the pci node to the
+// guest device tree, so no guest device tree or interrupt configuration
+// changes as devices are added here.
+zx_status_t Vmm::InitializeConfiguredBlockDevices() {
+  for (const machina::BlockSpec& spec : cfg_.block_devices()) {
+    bool read_only = spec.mode == machina::BlockDispatcher::Mode::RO;
+    fbl::unique_fd fd(open(spec.path.c_str(), read_only ? O_RDONLY : O_RDWR));
+    if (!fd) {
+      FXL_LOG(ERROR) << "Failed to open block device " << spec.path;
+      return ZX_ERR_IO;
+    }
+
+    machina::BlockDispatcher::DispatcherOptions options = {
+        .mode = spec.mode,
+        .data_plane = spec.data_plane,
+        .vmid = guest_.vmid(),
+    };
+    fbl::unique_ptr<machina::BlockDispatcher> dispatcher;
+    zx_status_t status = machina::BlockDispatcher::CreateFromFd(
+        fd.release(), options, guest_.phys_mem(), &dispatcher);
+    if (status != ZX_OK) {
+      FXL_LOG(ERROR) << "Failed to create block dispatcher for " << spec.path
+                     << ": " << status;
+      return status;
+    }
+
+    auto block = std::make_unique<machina::VirtioBlock>(
+        guest_.phys_mem(), machina::VirtioBlock::Transport::PCI);
+    if (!block) {
+      return ZX_ERR_NO_MEMORY;
+    }
+
+    status = block->SetDispatcher(fbl::move(dispatcher));
+    if (status != ZX_OK) {
+      FXL_LOG(ERROR) << "Failed to set block dispatcher for " << spec.path
+                     << ": " << status;
+      return status;
+    }
+
+    status = block->Start();
+    if (status != ZX_OK) {
+      FXL_LOG(ERROR) << "Failed to start virtio-block for " << spec.path
+                     << ": " << status;
+      return status;
+    }
+
+    status = bus_.Connect(block->pci_device());
+    if (status != ZX_OK) {
+      FXL_LOG(ERROR) << "Failed to connect virtio-block for " << spec.path
+                     << " to the pci bus: " << status;
+      return status;
+    }
+
+    FXL_LOG(INFO) << "virtio-block backed by " << spec.path;
+    configured_blocks_.push_back(std::move(block));
+  }
+
+  return ZX_OK;
+}
+
 zx_status_t Vmm::InitializeVirtioRpmb() {
   int const guest_vmid = guest_.vmid();
   int const rpmb_vmid = machina::GuestVmidToBlockBackendVmid(guest_vmid);
@@ -2419,6 +2487,13 @@ zx_status_t Vmm::Initialize(virtualization::Config vmm_cfg,
         return status;
       }
     }
+  }
+
+  status = InitializeConfiguredBlockDevices();
+  if (status != ZX_OK) {
+    FXL_LOG(ERROR) << "Failed to initialize configured block devices: "
+                   << status;
+    return status;
   }
 
   // Setup virtio-vsock. Either device presents the same virtio PCI device to

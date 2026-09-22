@@ -64,6 +64,7 @@ class Vmm : public GuestController {
   zx_status_t InitializeMmioVirtioBlock();
   zx_status_t InitializePciVirtioBlock();
   zx_status_t InitializePvBlock(uint16_t ufs_lun, uint32_t index);
+  zx_status_t InitializeConfiguredBlockDevices();
   zx_status_t InitializeVirtioRpmb();
   zx_status_t Initialize(virtualization::Config vmm_cfg,
                          GuestFeatures features);
@@ -106,6 +107,8 @@ class Vmm : public GuestController {
   std::vector<fbl::unique_ptr<machina::VirtioBlock>> pci_blocks_;
   std::vector<fbl::unique_ptr<machina::VirtioBlock>> mmio_blocks_;
   std::vector<fbl::unique_ptr<machina::PvBlockDevice>> pv_blocks_;
+  // One per setBlockDevice() in the guest's lua configuration, in that order.
+  std::vector<std::unique_ptr<machina::VirtioBlock>> configured_blocks_;
   std::unique_ptr<machina::VirtioRpmb> rpmb_;
   std::vector<std::unique_ptr<machina::RegAccess>> reg_handlers_;
   std::unique_ptr<machina::InterruptServiceImpl> interrupt_svc_;

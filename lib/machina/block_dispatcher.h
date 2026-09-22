@@ -81,6 +81,13 @@ public:
   virtual ~BlockDispatcher() = default;
 
   virtual bool IsAsyncMode() const { return false; }
+
+  // Whether Read() wants the guest physical address of the destination
+  // rather than a pointer to it in this process.  The direct-IO
+  // dispatcher hands the address to a driver that reaches guest memory
+  // itself; every other dispatcher dereferences what it is given.
+  virtual bool ReadTakesGuestPhysicalAddress() const { return false; }
+
   virtual zx_status_t Flush() = 0;
   virtual zx_status_t Read(off_t disk_offset, void *buf, size_t size) = 0;
   virtual zx_status_t Write(off_t disk_offset, const void *buf,

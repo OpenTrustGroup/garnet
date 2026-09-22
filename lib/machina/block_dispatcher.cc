@@ -237,6 +237,8 @@ public:
   DirectIOBlockDispatcher(size_t size, bool read_only, int fd, int vmid)
       : FdioBlockDispatcher(size, read_only, fd), vmid_(vmid) {}
 
+  bool ReadTakesGuestPhysicalAddress() const override { return true; }
+
   zx_status_t Read(off_t disk_offset, void *buf, size_t size) override {
     fbl::AutoLock lock(&file_mutex_);
 

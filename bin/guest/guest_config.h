@@ -241,6 +241,25 @@ class GuestConfig {
     vsock_device_kind_ = device == "proxy" ? machina::VsockDeviceKind::PROXY
                                            : machina::VsockDeviceKind::LEGACY;
   }
+  // Attaches a file as a read-only virtio-block device, in the order the
+  // calls are made: the first becomes the guest's /dev/vda, the second
+  // /dev/vdb, and so on.
+  //
+  // This is the one block backing a guest can name for itself. The vmm's
+  // other two are tied to the hardware the host device tree describes --
+  // mmio_virtio_block and pci_virtio_block both open the eMMC partition at
+  // /dev/class/block/002 -- so neither is available under QEMU, and neither
+  // can be pointed at a file. The data plane is FDIO because the backing is
+  // an ordinary file rather than a block device; read-only because a guest
+  // and a host writing one file through two page caches would diverge.
+  void setBlockDevice(std::string path)
+  {
+    machina::BlockSpec spec;
+    spec.path = std::move(path);
+    spec.mode = machina::BlockDispatcher::Mode::RO;
+    spec.data_plane = machina::BlockDispatcher::DataPlane::FDIO;
+    block_specs_.push_back(std::move(spec));
+  }
   void setWakeupIrq(uint32_t num)
   {
     wakeup_irqs_.push_back(num);

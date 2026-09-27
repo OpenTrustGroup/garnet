@@ -11,6 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 const ZXRIO_HDR_SZ: usize = 56;
+const ZXRIO_STATUS: u32 = 0x00000000;
 const ZXRIO_CLOSE: u32 = 0x00000001;
 const ZXRIO_STAT: u32 = 0x00000008;
 const ZXRIO_IOCTL: u32 = 0x0000000a;
@@ -93,8 +94,11 @@ fn servicefs_preserves_legacy_mount_channel_lifecycle() {
     assert!(send_zxrio(&client, 1, ZXRIO_STAT, 256, 0));
     let response = read_zxrio(&client).unwrap();
     assert!(response.len() >= ZXRIO_HDR_SZ);
-    // The reply op echoes the request op, as 2018 fdio's zxrio_txn requires.
-    assert_eq!(read_u32(&response, 12), ZXRIO_STAT);
+    // A reply carries ZXRIO_STATUS in its op field rather than the op it is
+    // answering: zxrio_write_response overwrites msg->op before transmitting,
+    // and zxrio_txn rejects anything else with ZX_ERR_IO. The status itself is
+    // in arg.
+    assert_eq!(read_u32(&response, 12), ZXRIO_STATUS);
     assert_eq!(read_i32(&response, 20), VNATTR_SIZE);
 
     assert!(send_zxrio(&client, 2, ZXRIO_IOCTL, 0, IOCTL_VFS_UNMOUNT_FS as i64));
@@ -112,7 +116,7 @@ fn servicefs_preserves_legacy_mount_channel_lifecycle() {
 
     let response = read_zxrio(&client).unwrap();
     assert!(response.len() >= ZXRIO_HDR_SZ);
-    assert_eq!(read_u32(&response, 12), ZXRIO_IOCTL);
+    assert_eq!(read_u32(&response, 12), ZXRIO_STATUS);
     assert_eq!(read_i32(&response, 20), zx::Status::OK.into_raw());
 
     assert!(send_zxrio(&client, 3, ZXRIO_CLOSE, 0, 0));

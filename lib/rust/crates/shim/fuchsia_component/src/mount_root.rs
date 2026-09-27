@@ -67,6 +67,7 @@ fn bridge_block_on<F: std::future::Future>(future: F) -> F::Output {
 const FDIO_CHUNK_SIZE: usize = 8192;
 const FDIO_MAX_HANDLES: usize = 64;
 const ZXRIO_HDR_SZ: usize = 56;
+const ZXRIO_STATUS: u32 = 0x00000000;
 const ZXRIO_CLOSE: u32 = 0x00000001;
 const ZXRIO_CLONE: u32 = 0x00000102;
 const ZXRIO_OPEN: u32 = 0x00000103;
@@ -458,11 +459,13 @@ where
 {
     let op = message.op;
     let mut action = Action { reply: true, done: false, close_request_channel: false };
-    // 2018 fdio's zxrio_txn rejects a reply whose op does not echo the request op
-    // (ZXRIO_OP is the identity macro, so reply.op must equal request.op) with
-    // ZX_ERR_IO. Echo the request op instead of overwriting it with ZXRIO_STATUS;
-    // the per-op handlers below still set the status in message.arg.
-    message.op = op;
+    // A zxrio reply carries ZXRIO_STATUS in its op field, not the op it is
+    // answering: zxrio_write_response overwrites msg->op with ZXRIO_STATUS
+    // before transmitting, and zxrio_txn rejects anything else with ZX_ERR_IO.
+    // (ZXRIO_OP is the identity macro, so the check reads as op != ZXRIO_STATUS
+    // -- it compares against the constant, not against the request.) The status
+    // itself travels in message.arg, which the per-op handlers below set.
+    message.op = ZXRIO_STATUS;
     message.datalen = 0;
     message.hcount = 0;
 

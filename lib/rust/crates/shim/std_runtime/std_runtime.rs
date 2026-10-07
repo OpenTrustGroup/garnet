@@ -391,6 +391,8 @@ extern "C" {
     fn launchpad_transfer_fd(lp: *mut Launchpad, fd: i32, target_fd: i32) -> ZxStatus;
     #[link_name = "zx_clock_get"]
     fn legacy_zx_clock_get(clock_id: u32) -> ZxTime;
+    #[link_name = "__real_zx_cprng_draw"]
+    fn real_zx_cprng_draw(buffer: *mut u8, len: usize, actual: *mut usize) -> ZxStatus;
     #[link_name = "__real_zx_futex_wait"]
     fn real_zx_futex_wait(value_ptr: *const ZxFutex, current_value: i32, deadline: ZxTime)
         -> ZxStatus;
@@ -407,6 +409,30 @@ extern "C" {
     fn zx_handle_duplicate(handle: ZxHandle, rights: u32, out: *mut ZxHandle) -> ZxStatus;
     fn zx_futex_wake(value_ptr: *const ZxFutex, wake_count: u32) -> ZxStatus;
     fn zx_job_default() -> ZxHandle;
+}
+
+// std seeds every HashMap through the modern two-argument
+// zx_cprng_draw(buffer, len). The 2018 kernel takes a third argument,
+// `size_t* actual`, and stores the drawn length through it, so std's call
+// left the kernel writing through whatever stale value was in the third
+// argument register: a wild eight-byte store once per thread. Draw through
+// the real three-argument syscall into a local instead. Callers that already
+// pass `actual` bind to the vDSO's _zx_cprng_draw alias, which this wrap
+// does not intercept.
+const ZX_CPRNG_DRAW_MAX_LEN: usize = 256;
+
+#[no_mangle]
+pub unsafe extern "C" fn __wrap_zx_cprng_draw(buffer: *mut u8, len: usize) {
+    let mut filled = 0;
+    while filled < len {
+        let chunk = core::cmp::min(len - filled, ZX_CPRNG_DRAW_MAX_LEN);
+        let mut actual: usize = 0;
+        let status = real_zx_cprng_draw(buffer.add(filled), chunk, &mut actual);
+        // The modern call cannot report failure, so a short draw must not
+        // return as though the buffer were random.
+        assert!(status == ZX_OK && actual != 0, "zx_cprng_draw failed: status {}", status);
+        filled += actual;
+    }
 }
 
 #[no_mangle]

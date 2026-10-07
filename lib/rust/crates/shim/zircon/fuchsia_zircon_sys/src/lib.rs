@@ -252,6 +252,10 @@ extern "C" {
         // mismatch against the linked vDSO, so it must be declared.
         read_status: *mut zx_status_t,
     ) -> zx_status_t;
+    // Bound to the vDSO's _zx_cprng_draw alias: binaries wrap zx_cprng_draw
+    // for std's two-argument call, and that wrap must not intercept a caller
+    // that already passes `actual`.
+    #[link_name = "_zx_cprng_draw"]
     pub fn zx_cprng_draw(
         buffer: *mut u8,
         buffer_size: usize,

@@ -438,12 +438,16 @@ pub unsafe extern "C" fn __wrap_zx_cprng_draw(buffer: *mut u8, len: usize) {
 #[no_mangle]
 pub unsafe extern "C" fn __wrap_zx_futex_wait(
     value_ptr: *const ZxFutex,
-    current_value: i32,
+    // std passes its `zx_futex_t`, an `Atomic<u32>`, by value. On arm64 LLVM
+    // lowers that one-field struct to an i64, though the value travels in the
+    // same register as an `i32` would; taking the same type keeps this
+    // signature identical to std's in the IR zx_abi_ir_check.py compares.
+    current_value: core::sync::atomic::AtomicU32,
     new_futex_owner: ZxHandle,
     deadline: ZxTime,
 ) -> ZxStatus {
     let _ = new_futex_owner;
-    real_zx_futex_wait(value_ptr, current_value, deadline)
+    real_zx_futex_wait(value_ptr, current_value.into_inner() as i32, deadline)
 }
 
 #[no_mangle]

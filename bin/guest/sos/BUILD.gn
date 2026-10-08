@@ -8,7 +8,6 @@ import("//garnet/bin/guest/guest.gni")
 
 tbox_dtb_image = "$target_out_dir/qemu/tbox_dtb"
 tbox_test_dtb_image = "$target_out_dir/qemu/tbox_test_dtb"
-test_utils_romfs_image = "$target_out_dir/test_utils.romfs"
 
 action("gen_qemu_tbox_dtb") {
   visibility = [ ":*" ]
@@ -48,6 +47,8 @@ action("gen_qemu_tbox_test_dtb") {
 # and every other venue's guest would carry it without ever mounting it; this
 # gate is the same one the /features devicetree and Fxfs are behind.
 if (zircon_project == "venus-ci") {
+  test_utils_romfs_image = "$target_out_dir/test_utils.romfs"
+
   virtio_vsock_test_util_label =
       "//garnet/bin/guest/tests/virtio_vsock_test_util(//build/toolchain:linux_arm64)"
   zenoh_vsock_peer_label =

@@ -285,7 +285,8 @@ multiconst!(zx_signals_t, [
     // Job
     ZX_JOB_TERMINATED           = ZX_OBJECT_SIGNAL_3;
     ZX_JOB_NO_JOBS              = ZX_OBJECT_SIGNAL_4;
-    ZX_JOB_NO_PROCESSES         = ZX_OBJECT_SIGNAL_5;
+    // This tree's kernel raises JOB_NO_PROCESSES on object signal 3, not 5.
+    ZX_JOB_NO_PROCESSES         = ZX_OBJECT_SIGNAL_3;
 
     // Process
     ZX_PROCESS_TERMINATED       = ZX_OBJECT_SIGNAL_3;
@@ -330,7 +331,7 @@ multiconst!(zx_obj_type_t, [
     ZX_OBJ_TYPE_BTI                 = 24;
     ZX_OBJ_TYPE_PROFILE             = 25;
     ZX_OBJ_TYPE_PMT                 = 26;
-    ZX_OBJ_TYPE_SUSPEND_TOKEN       = 27;
+    ZX_OBJ_TYPE_SUSPEND_TOKEN       = 35;
     ZX_OBJ_TYPE_PAGER               = 28;
     ZX_OBJ_TYPE_EXCEPTION           = 29;
     ZX_OBJ_TYPE_CLOCK               = 30;
@@ -389,15 +390,15 @@ multiconst!(zx_thread_state_topic_t, [
     ZX_THREAD_STATE_VECTOR_REGS        = 2;
     // No 3 at the moment.
     ZX_THREAD_STATE_DEBUG_REGS         = 4;
-    ZX_THREAD_STATE_SINGLE_STEP        = 5;
+    ZX_THREAD_STATE_SINGLE_STEP        = 1;
 ]);
 
 multiconst!(zx_rsrc_kind_t, [
-    ZX_RSRC_KIND_MMIO       = 0;
-    ZX_RSRC_KIND_IRQ        = 1;
-    ZX_RSRC_KIND_IOPORT     = 2;
-    ZX_RSRC_KIND_ROOT       = 3;
-    ZX_RSRC_KIND_SMC        = 4;
+    ZX_RSRC_KIND_MMIO       = 0x1000;
+    ZX_RSRC_KIND_IRQ        = 0x1002;
+    ZX_RSRC_KIND_IOPORT     = 0x1001;
+    ZX_RSRC_KIND_ROOT       = 0;
+    ZX_RSRC_KIND_SMC        = 0x1006;
     ZX_RSRC_KIND_SYSTEM     = 5;
 ]);
 
@@ -652,11 +653,23 @@ pub type zx_pci_irq_swizzle_lut_t = [[[u32; 4]; 8]; 32];
 pub struct zx_pci_init_arg_t {
     pub dev_pin_to_global_irq: zx_pci_irq_swizzle_lut_t,
     pub num_irqs: u32,
-    pub irqs: [zx_irq_t; 32],
-    pub ecam_window_count: u32,
-    // Note: the ecam_windows field is actually a variable size array.
-    // We use a fixed size array to match the C repr.
-    pub ecam_windows: [zx_ecam_window_t; 1],
+    pub irqs: [zx_irq_t; 64],
+    pub addr_window_count: u32,
+    // This kernel declares addr_windows as a flexible array of
+    // addr_window_count entries that follow the struct.
+    pub addr_windows: [zx_pci_init_arg_addr_window_t; 0],
+}
+
+// An addr_windows entry of zx_pci_init_arg_t, an anonymous struct in C.
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct zx_pci_init_arg_addr_window_t {
+    pub is_mmio: bool,
+    pub has_ecam: bool,
+    pub base: u64,
+    pub size: usize,
+    pub bus_start: u8,
+    pub bus_end: u8,
 }
 
 #[repr(C)]
@@ -732,7 +745,9 @@ pub struct zx_packet_signal_t {
     pub count: u64,
 }
 
-pub const ZX_WAIT_ASYNC_TIMESTAMP: u32 = 1;
+// This tree's kernel has no ZX_WAIT_ASYNC_TIMESTAMP, and value 1 is its
+// ZX_WAIT_ASYNC_REPEATING, so the option is left undefined rather than
+// silently meaning something else.
 
 // Actually a union of different integer types, but this should be good enough.
 pub type zx_packet_user_t = [u8; 32];
@@ -788,18 +803,21 @@ multiconst!(u32, [
 pub type zx_excp_type_t = u32;
 
 multiconst!(zx_obj_type_t, [
-    ZX_EXCP_GENERAL               = 0x008;
-    ZX_EXCP_FATAL_PAGE_FAULT      = 0x108;
-    ZX_EXCP_UNDEFINED_INSTRUCTION = 0x208;
-    ZX_EXCP_SW_BREAKPOINT         = 0x308;
-    ZX_EXCP_HW_BREAKPOINT         = 0x408;
-    ZX_EXCP_UNALIGNED_ACCESS      = 0x508;
+    // This kernel's exception packet type is 0x07, not the modern 0x08.
+    ZX_EXCP_GENERAL               = 0x007;
+    ZX_EXCP_FATAL_PAGE_FAULT      = 0x107;
+    ZX_EXCP_UNDEFINED_INSTRUCTION = 0x207;
+    ZX_EXCP_SW_BREAKPOINT         = 0x307;
+    ZX_EXCP_HW_BREAKPOINT         = 0x407;
+    ZX_EXCP_UNALIGNED_ACCESS      = 0x507;
 
-    ZX_EXCP_SYNTH                 = 0x8000;
+    // This kernel's ZX_EXCP_SYNTH is the unshifted exception number bit, so the
+    // synthetic exceptions spell out ZX_PKT_TYPE_EXCEPTION(ZX_EXCP_SYNTH | n).
+    ZX_EXCP_SYNTH                 = 0x80;
 
-    ZX_EXCP_THREAD_STARTING       = 0x008 | ZX_EXCP_SYNTH;
-    ZX_EXCP_THREAD_EXITING        = 0x108 | ZX_EXCP_SYNTH;
-    ZX_EXCP_POLICY_ERROR          = 0x208 | ZX_EXCP_SYNTH;
+    ZX_EXCP_THREAD_STARTING       = 0x8007;
+    ZX_EXCP_THREAD_EXITING        = 0x8107;
+    ZX_EXCP_POLICY_ERROR          = 0x8207;
 ]);
 
 #[repr(C)]
@@ -825,7 +843,6 @@ pub struct zx_arm64_exc_data_t {
     pub esr: u32,
     pub padding1: [PadByte; 4],
     pub far: u64,
-    pub padding2: [PadByte; 8],
 }
 
 #[repr(C)]
@@ -917,8 +934,6 @@ pub struct zx_thread_state_general_regs_t {
     pub r15: u64,
     pub rip: u64,
     pub rflags: u64,
-    pub fs_base: u64,
-    pub gs_base: u64,
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -930,7 +945,6 @@ pub struct zx_thread_state_general_regs_t {
     pub sp: u64,
     pub pc: u64,
     pub cpsr: u64,
-    pub tpidr: u64,
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -972,10 +986,10 @@ multiconst!(zx_object_info_topic_t, [
     ZX_INFO_JOB_CHILDREN               = 8;  // zx_koid_t[n]
     ZX_INFO_JOB_PROCESSES              = 9;  // zx_koid_t[n]
     ZX_INFO_THREAD                     = 10; // zx_info_thread_t[1]
-    ZX_INFO_THREAD_EXCEPTION_REPORT    = info_topic(11, 1); // zx_exception_report_t[1]
+    ZX_INFO_THREAD_EXCEPTION_REPORT    = 11; // zx_exception_report_t[1]
     ZX_INFO_TASK_STATS                 = 12; // zx_info_task_stats_t[1]
     ZX_INFO_PROCESS_MAPS               = 13; // zx_info_maps_t[n]
-    ZX_INFO_PROCESS_VMOS               = info_topic(14, 1); // zx_info_vmo_t[n]
+    ZX_INFO_PROCESS_VMOS               = 14; // zx_info_vmo_t[n]
     ZX_INFO_THREAD_STATS               = 15; // zx_info_thread_stats_t[1]
     ZX_INFO_CPU_STATS                  = 16; // zx_info_cpu_stats_t[n]
     ZX_INFO_KMEM_STATS                 = 17; // zx_info_kmem_stats_t[1]
@@ -983,7 +997,8 @@ multiconst!(zx_object_info_topic_t, [
     ZX_INFO_HANDLE_COUNT               = 19; // zx_info_handle_count_t[1]
     ZX_INFO_BTI                        = 20; // zx_info_bti_t[1]
     ZX_INFO_PROCESS_HANDLE_STATS       = 21; // zx_info_process_handle_stats_t[1]
-    ZX_INFO_SOCKET                     = 22; // zx_info_socket_t[1]
+    // ZX_INFO_SOCKET is left out: this tree's kernel has no such topic, and
+    // 22 is its ZX_INFO_VMO, which fuchsia_zircon_sys defines.
     ZX_INFO_VMO                        = info_topic(23, 1); // zx_info_vmo_t[1]
     ZX_INFO_JOB                        = 24; // zx_info_job_t[1]
     ZX_INFO_TIMER                      = 25; // zx_info_timer_t[1]
@@ -1119,7 +1134,7 @@ multiconst!(u32, [
     ZX_POL_ACTION_DENY            = 1;
     ZX_POL_ACTION_ALLOW_EXCEPTION = 2;
     ZX_POL_ACTION_DENY_EXCEPTION  = 3;
-    ZX_POL_ACTION_KILL            = 4;
+    ZX_POL_ACTION_KILL            = 5;
 
     // timer slack default modes
     ZX_TIMER_SLACK_CENTER = 0;
@@ -1188,7 +1203,6 @@ struct_decl_macro! {
         pub free_heap_bytes: u64,
         pub vmo_bytes: u64,
         pub mmu_overhead_bytes: u64,
-        pub ipc_bytes: u64,
         pub other_bytes: u64,
     }
 }
@@ -1223,10 +1237,8 @@ struct_decl_macro! {
     #[derive(Default, Debug, Copy, Clone, Eq, PartialEq)]
     pub struct <zx_info_resource_t> {
         pub kind: u32,
-        pub flags: u32,
-        pub base: u64,
-        pub size: usize,
-        pub name: [u8; ZX_MAX_NAME_LEN],
+        pub low: u64,
+        pub high: u64,
     }
 }
 
@@ -1283,7 +1295,6 @@ struct_decl_macro! {
         pub mmu_flags: zx_vm_option_t,
         pub padding1: [PadByte; 4],
         pub vmo_koid: zx_koid_t,
-        pub vmo_offset: u64,
         pub committed_pages: usize,
     }
 }
@@ -1317,40 +1328,40 @@ multiconst!(zx_guest_trap_t, [
     ZX_GUEST_TRAP_IO   = 2;
 ]);
 
-pub const ZX_LOG_RECORD_MAX: usize = 256;
-pub const ZX_LOG_RECORD_DATA_MAX: usize = 216;
+pub const ZX_LOG_RECORD_MAX: usize = 256 + 8;
+// This kernel's record is a 40-byte header followed by up to
+// ZX_LOG_RECORD_MAX - 40 bytes of data, which C declares as a flexible array.
+pub const ZX_LOG_RECORD_DATA_MAX: usize = ZX_LOG_RECORD_MAX - 40;
 
 struct_decl_macro! {
     #[repr(C)]
     #[derive(Debug, Copy, Clone, Eq, PartialEq)]
     pub struct <zx_log_record_t> {
-        pub sequence: u64,
-        pub padding1: [PadByte; 4],
+        pub reserved: u32,
         pub datalen: u16,
-        pub severity: u8,
-        pub flags: u8,
+        pub flags: u16,
         pub timestamp: zx_time_t,
         pub pid: u64,
         pub tid: u64,
-        pub data: [u8; ZX_LOG_RECORD_DATA_MAX],
+        pub cpu: u64,
+        pub data: [u8; 0],
     }
 }
-const_assert_eq!(std::mem::size_of::<zx_log_record_t>(), ZX_LOG_RECORD_MAX);
+const_assert_eq!(std::mem::size_of::<zx_log_record_t>(), ZX_LOG_RECORD_MAX - ZX_LOG_RECORD_DATA_MAX);
 
 zx_log_record_t!(zx_log_record_t);
 
 impl Default for zx_log_record_t {
     fn default() -> zx_log_record_t {
         zx_log_record_t {
-            sequence: 0,
-            padding1: [PadByte(0); 4],
+            reserved: 0,
             datalen: 0,
-            severity: 0,
             flags: 0,
             timestamp: 0,
             pid: 0,
             tid: 0,
-            data: [0; ZX_LOG_RECORD_DATA_MAX],
+            cpu: 0,
+            data: [0; 0],
         }
     }
 }
@@ -1469,36 +1480,22 @@ pub struct zx_cpu_set_t {
     mask: [u64; ZX_CPU_SET_MAX_CPUS / ZX_CPU_SET_BITS_PER_WORD],
 }
 
-// source: zircon/system/public/zircon/syscalls/scheduler.h
+// This kernel's zx_profile_info_t (zircon/syscalls/profile.h): a type and a
+// union whose one member is the scheduler parameters.
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
+pub struct zx_profile_scheduler_t {
+    pub priority: u32,
+    pub boost: u32,
+    pub deboost: u32,
+    pub quantum: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
 pub struct zx_profile_info_t {
-    flags: u32,
-    _padding1: [PadByte; 4],
-    zx_profile_info_union: zx_profile_info_union,
-    cpu_affinity_mask: zx_cpu_set_t,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct priority_params {
-    priority: i32,
-    _padding2: [PadByte; 20],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-union zx_profile_info_union {
-    priority_params: priority_params,
-    deadline_params: zx_sched_deadline_params_t,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-struct zx_sched_deadline_params_t {
-    capacity: zx_duration_t,
-    relative_deadline: zx_duration_t,
-    period: zx_duration_t,
+    pub type_: u32,
+    pub scheduler: zx_profile_scheduler_t,
 }
 
 #[repr(C)]

@@ -1826,7 +1826,6 @@ zircon_flags! {
     pub struct WaitAsyncOpts: u32 {
         const ONCE = sys::ZX_WAIT_ASYNC_ONCE;
         const REPEATING = sys::ZX_WAIT_ASYNC_REPEATING;
-        const TIMESTAMP = sys::ZX_WAIT_ASYNC_TIMESTAMP;
     }
 }
 

@@ -267,7 +267,10 @@ extern "C" {
         actual: *mut usize,
     ) -> zx_status_t;
     pub fn zx_deadline_after(nanoseconds: zx_duration_t) -> zx_time_t;
-    pub fn zx_debug_write(buffer: *const u8, buffer_size: usize) -> zx_status_t;
+    // This tree's kernel takes the length as a uint32_t; zx_debug_write below
+    // keeps the modern usize signature for its callers.
+    #[link_name = "zx_debug_write"]
+    fn zx_debug_write_syscall(buffer: *const u8, length: u32) -> zx_status_t;
     pub fn zx_event_create(options: u32, out: *mut zx_handle_t) -> zx_status_t;
     pub fn zx_fifo_create(
         count: u32,
@@ -501,6 +504,13 @@ extern "C" {
     pub fn zx_vmar_unmap(handle: zx_handle_t, addr: usize, len: usize) -> zx_status_t;
     pub fn zx_vmar_root_self() -> zx_handle_t;
 }
+
+/// Writes `buffer` to the kernel debug log. The kernel reads a 32-bit length,
+/// so a longer buffer is cut at `u32::MAX` bytes.
+pub unsafe fn zx_debug_write(buffer: *const u8, buffer_size: usize) -> zx_status_t {
+    zx_debug_write_syscall(buffer, core::cmp::min(buffer_size, u32::MAX as usize) as u32)
+}
+
 
 // Guest-trap kind + vmar permission options.
 pub const ZX_GUEST_TRAP_BELL: u32 = 0;

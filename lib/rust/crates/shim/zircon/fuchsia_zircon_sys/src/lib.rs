@@ -9,9 +9,12 @@ pub const ZX_OBJ_TYPE_CHANNEL: zx_obj_type_t = 4;
 pub const ZX_OBJ_TYPE_EVENT: zx_obj_type_t = 5;
 pub const ZX_OBJ_TYPE_SOCKET: zx_obj_type_t = 14;
 pub const ZX_OBJ_TYPE_EVENTPAIR: zx_obj_type_t = 16;
-pub const ZX_OBJ_TYPE_LOG: zx_obj_type_t = 17;
+// The object type numbers below are this tree's kernel's, which differ
+// from modern Fuchsia's for log, stream and pager objects.
+pub const ZX_OBJ_TYPE_LOG: zx_obj_type_t = 12;
 pub const ZX_OBJ_TYPE_GUEST: zx_obj_type_t = 20;
-pub const ZX_OBJ_TYPE_STREAM: zx_obj_type_t = 31;
+pub const ZX_OBJ_TYPE_STREAM: zx_obj_type_t = 34;
+pub const ZX_OBJ_TYPE_PAGER: zx_obj_type_t = 33;
 
 pub const ZX_CHANNEL_MAX_MSG_BYTES: u32 = 65536;
 pub const ZX_CHANNEL_MAX_MSG_HANDLES: u32 = 64;
@@ -40,7 +43,6 @@ pub const ZX_VMO_OP_ZERO: u32 = 0;
 pub const ZX_VMO_OP_DONT_NEED: u32 = 11;
 pub const ZX_WAIT_ASYNC_ONCE: u32 = 0;
 pub const ZX_WAIT_ASYNC_REPEATING: u32 = 1;
-pub const ZX_WAIT_ASYNC_TIMESTAMP: u32 = 0;
 pub const ZX_FIFO_READABLE: zx_signals_t = ZX_OBJECT_READABLE;
 pub const ZX_FIFO_WRITABLE: zx_signals_t = ZX_OBJECT_WRITABLE;
 pub const ZX_FIFO_PEER_CLOSED: zx_signals_t = ZX_OBJECT_PEER_CLOSED;
@@ -510,7 +512,6 @@ extern "C" {
 pub unsafe fn zx_debug_write(buffer: *const u8, buffer_size: usize) -> zx_status_t {
     zx_debug_write_syscall(buffer, core::cmp::min(buffer_size, u32::MAX as usize) as u32)
 }
-
 
 // Guest-trap kind + vmar permission options.
 pub const ZX_GUEST_TRAP_BELL: u32 = 0;

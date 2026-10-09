@@ -80,6 +80,8 @@ multiconst!(zx_koid_t, [
 
 multiconst!(zx_time_t, [
     ZX_TIME_INFINITE = ::std::i64::MAX;
+    // zx-abi: translated by fuchsia_zircon::Unowned::wait
+    // zx-abi: translated by fuchsia_zircon::Port::wait
     ZX_TIME_INFINITE_PAST = ::std::i64::MIN;
 ]);
 
@@ -157,6 +159,7 @@ multiconst!(zx_status_t, [
     ZX_ERR_NOT_SUPPORTED          = -2;
     ZX_ERR_NO_RESOURCES           = -3;
     ZX_ERR_NO_MEMORY              = -4;
+    // zx-abi: kernel name ZX_ERR_INTERNAL_INTR_RETRY
     ZX_ERR_INTERRUPTED_RETRY      = -6;
     ZX_ERR_INVALID_ARGS           = -10;
     ZX_ERR_BAD_HANDLE             = -11;

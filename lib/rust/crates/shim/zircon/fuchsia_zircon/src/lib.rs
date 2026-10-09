@@ -588,7 +588,6 @@ zircon_flags! {
         const MANAGE_PROCESS = sys::ZX_RIGHT_MANAGE_PROCESS;
         const MANAGE_THREAD = sys::ZX_RIGHT_MANAGE_THREAD;
         const APPLY_PROFILE = sys::ZX_RIGHT_APPLY_PROFILE;
-        const MANAGE_SOCKET = sys::ZX_RIGHT_MANAGE_SOCKET;
         const SAME_RIGHTS = sys::ZX_RIGHT_SAME_RIGHTS;
         const CHANNEL_DEFAULT = sys::ZX_DEFAULT_CHANNEL_RIGHTS;
         const BASIC = sys::ZX_RIGHT_TRANSFER | sys::ZX_RIGHT_DUPLICATE |
@@ -1609,8 +1608,10 @@ zircon_flags! {
 }
 
 zircon_flags! {
+    // This kernel's zx_info_vmo_t never reports a resizable VMO: bit 1 of
+    // its flags is unassigned, so the flag is left out rather than always
+    // reading false.
     pub struct VmoInfoFlags: u32 {
-        const RESIZABLE = sys::ZX_INFO_VMO_RESIZABLE;
         const IS_COW_CLONE = sys::ZX_INFO_VMO_IS_COW_CLONE;
         const PAGER_BACKED = sys::ZX_INFO_VMO_PAGER_BACKED;
     }

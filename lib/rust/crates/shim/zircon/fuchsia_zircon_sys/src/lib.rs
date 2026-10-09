@@ -8,6 +8,7 @@ pub const ZX_OBJ_TYPE_NONE: zx_obj_type_t = 0;
 pub const ZX_OBJ_TYPE_CHANNEL: zx_obj_type_t = 4;
 pub const ZX_OBJ_TYPE_EVENT: zx_obj_type_t = 5;
 pub const ZX_OBJ_TYPE_SOCKET: zx_obj_type_t = 14;
+// zx-abi: kernel name ZX_OBJ_TYPE_EVENT_PAIR
 pub const ZX_OBJ_TYPE_EVENTPAIR: zx_obj_type_t = 16;
 // The object type numbers below are this tree's kernel's, which differ
 // from modern Fuchsia's for log, stream and pager objects.
@@ -21,7 +22,14 @@ pub const ZX_CHANNEL_MAX_MSG_HANDLES: u32 = 64;
 // Returned by the second (read) phase of zx_channel_call; the underlying error
 // is delivered via the call's read_status out-param.
 pub const ZX_ERR_CALL_FAILED: zx_status_t = -5;
+// This kernel has no zx_channel_write_etc or zx_channel_call_etc.
+// HandleDisposition::into_raw builds these operations, and Channel::write_etc
+// and call_etc reject any but a move, passing the moved handles to
+// zx_channel_write or zx_channel_call.
+// zx-abi: translated by fuchsia_zircon::Channel::write_etc
+// zx-abi: translated by fuchsia_zircon::Channel::call_etc
 pub const ZX_HANDLE_OP_MOVE: u32 = 0;
+// zx-abi: translated by fuchsia_zircon::HandleDisposition::into_raw
 pub const ZX_HANDLE_OP_DUPLICATE: u32 = 1;
 pub const ZX_DEFAULT_CHANNEL_RIGHTS: zx_rights_t =
     ZX_RIGHT_TRANSFER | ZX_RIGHT_WAIT | ZX_RIGHT_INSPECT | ZX_RIGHT_READ | ZX_RIGHT_WRITE |
@@ -34,11 +42,19 @@ pub const ZX_INFO_VMO_RESIZABLE: u32 = 1 << 1;
 pub const ZX_INFO_VMO_PAGER_BACKED: u32 = 1 << 5;
 pub const ZX_RIGHT_MANAGE_SOCKET: zx_rights_t = 1 << 20;
 pub const ZX_VMO_CLONE_COPY_ON_WRITE: u32 = 1;
+// Vmo::create_child copies a snapshot child itself and drops the options this
+// kernel's zx_vmo_clone lacks; Vmo::op_range writes zeroes for ZERO.
+// zx-abi: translated by fuchsia_zircon::Vmo::create_child
 pub const ZX_VMO_CHILD_SNAPSHOT: u32 = ZX_VMO_CLONE_COPY_ON_WRITE;
+// zx-abi: translated by fuchsia_zircon::Vmo::create_child
 pub const ZX_VMO_CHILD_SNAPSHOT_AT_LEAST_ON_WRITE: u32 = ZX_VMO_CLONE_COPY_ON_WRITE;
+// zx-abi: translated by fuchsia_zircon::Vmo::create_child
 pub const ZX_VMO_CHILD_RESIZABLE: u32 = 0;
+// zx-abi: translated by fuchsia_zircon::Vmo::create_child
 pub const ZX_VMO_CHILD_SLICE: u32 = 0;
+// zx-abi: translated by fuchsia_zircon::Vmo::create_child
 pub const ZX_VMO_CHILD_NO_WRITE: u32 = 0;
+// zx-abi: translated by fuchsia_zircon::Vmo::op_range
 pub const ZX_VMO_OP_ZERO: u32 = 0;
 pub const ZX_VMO_OP_DONT_NEED: u32 = 11;
 pub const ZX_WAIT_ASYNC_ONCE: u32 = 0;
@@ -92,6 +108,7 @@ pub struct zx_iovec_t {
     pub capacity: usize,
 }
 
+// zx-abi: translated by fuchsia_zircon::HandleDisposition::into_raw
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct zx_handle_disposition_t {

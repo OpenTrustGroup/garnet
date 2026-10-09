@@ -333,9 +333,18 @@ pub struct FdioSpawnAction {
 
 const FDIO_MAX_HANDLES: usize = 3;
 const FDIO_SPAWN_CLONE_JOB: u32 = 0x0001;
+// The prebuilt std also passes FDIO_SPAWN_CLONE_LDSVC and
+// FDIO_SPAWN_CLONE_UTC_CLOCK, which need no work here: launchpad gives a
+// dynamically linked child, which every std-spawned binary is, this process's
+// loader service, and this kernel has no UTC clock object to clone. They are
+// defined so zx_abi_layout_check.py can compare std's values with them.
+#[allow(dead_code)]
+const FDIO_SPAWN_CLONE_LDSVC: u32 = 0x0002;
 const FDIO_SPAWN_CLONE_NAMESPACE: u32 = 0x0004;
 const FDIO_SPAWN_CLONE_STDIO: u32 = 0x0008;
 const FDIO_SPAWN_CLONE_ENVIRON: u32 = 0x0010;
+#[allow(dead_code)]
+const FDIO_SPAWN_CLONE_UTC_CLOCK: u32 = 0x0020;
 const FDIO_SPAWN_ERR_MSG_MAX_LENGTH: usize = 1024;
 const FDIO_SPAWN_ACTION_CLONE_FD: u32 = 0x0001;
 const FDIO_SPAWN_ACTION_TRANSFER_FD: u32 = 0x0002;

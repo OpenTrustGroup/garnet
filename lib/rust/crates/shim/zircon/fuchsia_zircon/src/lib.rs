@@ -1228,6 +1228,22 @@ declare_handle_type!(Timer);
 declare_handle_type!(Profile);
 declare_handle_type!(Clock);
 
+/// Upstream's `zx::Task`, with only the operations this tree uses.
+pub trait Task: AsHandleRef {
+    /// Kill the given task (job, process, or thread).
+    ///
+    /// Wraps the
+    /// [zx_task_kill](https://fuchsia.dev/fuchsia-src/reference/syscalls/task_kill.md)
+    /// syscall.
+    fn kill(&self) -> Result<(), Status> {
+        ok(unsafe { sys::zx_task_kill(self.raw_handle()) })
+    }
+}
+
+impl Task for Job {}
+impl Task for Process {}
+impl Task for Thread {}
+
 /// Buffer accounting returned by `Socket::info` (the `ZX_INFO_SOCKET` topic).
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
 pub struct SocketInfo {
@@ -2264,6 +2280,24 @@ impl Time {
 pub fn system_get_page_size() -> u32 {
     // Uses the fixed 2018 Zircon page size without a newer syscall.
     sys::ZX_PAGE_SIZE
+}
+
+/// Get the amount of physical memory on the system, in bytes.
+///
+/// Wraps the
+/// [zx_system_get_physmem](https://fuchsia.dev/fuchsia-src/reference/syscalls/system_get_physmem)
+/// syscall.
+pub fn system_get_physmem() -> u64 {
+    unsafe { sys::zx_system_get_physmem() }
+}
+
+/// Get number of logical processors on the system.
+///
+/// Wraps the
+/// [zx_system_get_num_cpus](https://fuchsia.dev/fuchsia-src/reference/syscalls/system_get_num_cpus)
+/// syscall.
+pub fn system_get_num_cpus() -> u32 {
+    unsafe { sys::zx_system_get_num_cpus() }
 }
 
 pub mod prelude {

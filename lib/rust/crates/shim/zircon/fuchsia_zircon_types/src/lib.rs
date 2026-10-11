@@ -120,7 +120,6 @@ multiconst!(u32, [
     ZX_VMO_OP_CACHE_INVALIDATE = 7;
     ZX_VMO_OP_CACHE_CLEAN = 8;
     ZX_VMO_OP_CACHE_CLEAN_INVALIDATE = 9;
-    ZX_VMO_OP_ZERO = 10;
 ]);
 
 // TODO: add an alias for this type in the C headers.
@@ -299,8 +298,6 @@ multiconst!(zx_obj_type_t, [
     ZX_OBJ_TYPE_PROFILE             = 25;
     ZX_OBJ_TYPE_PMT                 = 26;
     ZX_OBJ_TYPE_SUSPEND_TOKEN       = 35;
-    ZX_OBJ_TYPE_PAGER               = 28;
-    ZX_OBJ_TYPE_STREAM              = 31;
 ]);
 
 // TODO: add an alias for this type in the C headers.
@@ -398,10 +395,6 @@ pub const ZX_CPRNG_ADD_ENTROPY_MAX_LEN: usize = 256;
 
 // VM Object clone flags
 pub const ZX_VMO_CHILD_SNAPSHOT: u32 = 1 << 0;
-pub const ZX_VMO_CHILD_SNAPSHOT_AT_LEAST_ON_WRITE: u32 = 1 << 4;
-pub const ZX_VMO_CHILD_RESIZABLE: u32 = 1 << 2;
-pub const ZX_VMO_CHILD_SLICE: u32 = 1 << 3;
-pub const ZX_VMO_CHILD_NO_WRITE: u32 = 1 << 5;
 
 // channel write size constants
 pub const ZX_CHANNEL_MAX_MSG_HANDLES: u32 = 64;
@@ -549,14 +542,6 @@ impl Default for zx_packet_type_t {
     }
 }
 
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct zx_packet_signal_t {
-    pub trigger: zx_signals_t,
-    pub observed: zx_signals_t,
-    pub count: u64,
-}
-
 // This tree's kernel has no ZX_WAIT_ASYNC_TIMESTAMP, and value 1 is its
 // ZX_WAIT_ASYNC_REPEATING, so the option is left undefined rather than
 // silently meaning something else.
@@ -571,32 +556,6 @@ pub struct zx_port_packet_t {
     pub packet_type: zx_packet_type_t,
     pub status: i32,
     pub union: [u8; 32],
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct zx_packet_guest_bell_t {
-    pub addr: zx_gpaddr_t,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct zx_packet_guest_io_t {
-    pub port: u16,
-    pub access_size: u8,
-    pub input: bool,
-    pub data: [u8; 4],
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct zx_packet_page_request_t {
-    pub command: zx_page_request_command_t,
-    pub flags: u16,
-    _reserved0: u32,
-    pub offset: u64,
-    pub length: u64,
-    _reserved1: u64,
 }
 
 #[repr(u16)]
@@ -718,29 +677,7 @@ pub struct zx_thread_state_general_regs_t {
     pub cpsr: u64,
 }
 
-#[cfg(target_arch = "aarch64")]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct zx_packet_guest_mem_t {
-    pub addr: zx_gpaddr_t,
-    pub access_size: u8,
-    pub sign_extend: bool,
-    pub xt: u8,
-    pub read: bool,
-    pub data: u64,
-}
-
 pub const X86_MAX_INST_LEN: usize = 15;
-
-#[cfg(target_arch = "x86_64")]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct zx_packet_guest_mem_t {
-    pub addr: zx_gpaddr_t,
-    pub inst_len: u8,
-    pub inst_buf: [u8; X86_MAX_INST_LEN],
-    pub default_operand_size: u8,
-}
 
 // Helper for constructing topics that have been versioned.
 const fn info_topic(topic: u32, version: u32) -> u32 {
@@ -770,7 +707,6 @@ multiconst!(zx_object_info_topic_t, [
     ZX_INFO_PROCESS_HANDLE_STATS       = 21; // zx_info_process_handle_stats_t[1]
     // ZX_INFO_SOCKET is left out: this tree's kernel has no such topic, and
     // 22 is its ZX_INFO_VMO, which fuchsia_zircon_sys defines.
-    ZX_INFO_VMO                        = info_topic(23, 1); // zx_info_vmo_t[1]
     ZX_INFO_STREAM                     = 26; // zx_info_stream_t[1]
 ]);
 
@@ -861,26 +797,6 @@ multiconst!(u32, [
     ZX_TIMER_SLACK_EARLY  = 1;
     ZX_TIMER_SLACK_LATE   = 2;
 ]);
-
-// Don't use struct_decl_macro, wrapper is different.
-#[repr(C)]
-#[derive(Default, Debug, Copy, Clone, Eq, PartialEq)]
-pub struct zx_info_vmo_t {
-    pub koid: zx_koid_t,
-    pub name: [u8; ZX_MAX_NAME_LEN],
-    pub size_bytes: u64,
-    pub parent_koid: zx_koid_t,
-    pub num_children: usize,
-    pub num_mappings: usize,
-    pub share_count: usize,
-    pub flags: u32,
-    _padding1: [PadByte; 4],
-    pub committed_bytes: u64,
-    pub handle_rights: zx_rights_t,
-    pub cache_policy: u32,
-    pub metadata_bytes: u64,
-    pub committed_change_events: u64,
-}
 
 struct_decl_macro! {
     #[repr(C)]

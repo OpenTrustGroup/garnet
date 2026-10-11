@@ -38,9 +38,7 @@ pub const ZX_DEFAULT_CHANNEL_RIGHTS: zx_rights_t =
 pub const ZX_VMO_RESIZABLE: u32 = 1 << 1;
 // These match the ZX_INFO_VMO_* flag bits now populated by the 2018 kernel's
 // ZX_INFO_VMO topic (see zircon/system/public/zircon/syscalls/object.h).
-pub const ZX_INFO_VMO_RESIZABLE: u32 = 1 << 1;
 pub const ZX_INFO_VMO_PAGER_BACKED: u32 = 1 << 5;
-pub const ZX_RIGHT_MANAGE_SOCKET: zx_rights_t = 1 << 20;
 pub const ZX_VMO_CLONE_COPY_ON_WRITE: u32 = 1;
 // Vmo::create_child copies a snapshot child itself and drops the options this
 // kernel's zx_vmo_clone lacks; Vmo::op_range writes zeroes for ZERO.

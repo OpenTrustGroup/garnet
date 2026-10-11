@@ -469,6 +469,9 @@ extern "C" {
         actual: *mut usize,
     ) -> zx_status_t;
     pub fn zx_system_get_page_size() -> u32;
+    pub fn zx_system_get_num_cpus() -> u32;
+    pub fn zx_system_get_physmem() -> u64;
+    pub fn zx_task_kill(handle: zx_handle_t) -> zx_status_t;
     pub fn zx_ticks_get() -> zx_ticks_t;
     pub fn zx_vmo_clone(
         handle: zx_handle_t,

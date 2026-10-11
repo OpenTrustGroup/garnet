@@ -319,6 +319,7 @@ pub trait AsHandleRef {
         let mut actual = 0;
         let mut avail = 0;
         let status = unsafe {
+            // zx-abi: passes fuchsia_zircon_sys::zx_info_handle_basic_t
             sys::zx_object_get_info(
                 self.raw_handle(),
                 sys::ZX_INFO_HANDLE_BASIC,
@@ -449,6 +450,7 @@ pub fn object_get_info_vmo(handle: HandleRef<'_>) -> Result<VmoInfo, Status> {
     let mut actual = 0;
     let mut avail = 0;
     let status = unsafe {
+        // zx-abi: passes fuchsia_zircon_sys::zx_info_vmo_t
         sys::zx_object_get_info(
             handle.raw_handle(),
             sys::ZX_INFO_VMO,
@@ -464,6 +466,7 @@ pub fn object_get_info_vmo(handle: HandleRef<'_>) -> Result<VmoInfo, Status> {
 pub fn object_get_vmo_content_size(handle: HandleRef<'_>) -> Result<u64, Status> {
     let mut content_size = 0u64;
     let status = unsafe {
+        // zx-abi: passes bytes
         sys::zx_object_get_property(
             handle.raw_handle(),
             sys::ZX_PROP_VMO_CONTENT_SIZE,
@@ -476,6 +479,7 @@ pub fn object_get_vmo_content_size(handle: HandleRef<'_>) -> Result<u64, Status>
 
 pub fn object_set_vmo_content_size(handle: HandleRef<'_>, content_size: &u64) -> Result<(), Status> {
     let status = unsafe {
+        // zx-abi: passes bytes
         sys::zx_object_set_property(
             handle.raw_handle(),
             sys::ZX_PROP_VMO_CONTENT_SIZE,
@@ -493,6 +497,7 @@ fn handle_koid(handle: HandleRef<'_>) -> Result<sys::zx_koid_t, Status> {
     let mut actual = 0;
     let mut avail = 0;
     let status = unsafe {
+        // zx-abi: passes fuchsia_zircon_sys::zx_info_handle_basic_t
         sys::zx_object_get_info(
             handle.raw_handle(),
             sys::ZX_INFO_HANDLE_BASIC,
@@ -801,6 +806,7 @@ impl Socket {
     fn get_buf_property(&self, property: u32) -> Result<usize, Status> {
         let mut value: usize = 0;
         let status = unsafe {
+            // zx-abi: passes bytes
             sys::zx_object_get_property(
                 self.raw_handle(),
                 property,
@@ -947,6 +953,7 @@ impl Channel {
         // phase fails and reports the underlying error via read_status.
         let mut read_status = Status::OK.into_raw();
         let status = unsafe {
+            // zx-abi: passes fuchsia_zircon_sys::zx_channel_call_args_t
             sys::zx_channel_call(
                 self.raw_handle(),
                 0,
@@ -1012,6 +1019,7 @@ impl Channel {
             let mut actual_bytes = 0;
             let mut actual_handles = 0;
             let status = unsafe {
+                // zx-abi: passes fuchsia_zircon_sys::zx_handle_info_t
                 sys::zx_channel_read_etc(
                     self.raw_handle(),
                     0,
@@ -1338,6 +1346,7 @@ impl Stream {
             .collect();
         let mut actual = 0;
         let status = unsafe {
+            // zx-abi: passes fuchsia_zircon_sys::zx_iovec_t
             sys::zx_stream_readv(
                 self.raw_handle(),
                 options.bits(),
@@ -1361,6 +1370,7 @@ impl Stream {
             .collect();
         let mut actual = 0;
         let status = unsafe {
+            // zx-abi: passes fuchsia_zircon_sys::zx_iovec_t
             sys::zx_stream_readv_at(
                 self.raw_handle(),
                 options.bits(),
@@ -1380,6 +1390,7 @@ impl Stream {
             .collect();
         let mut actual = 0;
         let status = unsafe {
+            // zx-abi: passes fuchsia_zircon_sys::zx_iovec_t
             sys::zx_stream_writev(
                 self.raw_handle(),
                 options.bits(),
@@ -1403,6 +1414,7 @@ impl Stream {
             .collect();
         let mut actual = 0;
         let status = unsafe {
+            // zx-abi: passes fuchsia_zircon_sys::zx_iovec_t
             sys::zx_stream_writev_at(
                 self.raw_handle(),
                 options.bits(),
@@ -1431,6 +1443,7 @@ impl Stream {
         let mut actual = 0;
         let mut avail = 0;
         let status = unsafe {
+            // zx-abi: passes fuchsia_zircon_sys::zx_info_stream_t
             sys::zx_object_get_info(
                 self.raw_handle(),
                 sys::ZX_INFO_STREAM,
@@ -1815,7 +1828,9 @@ impl Port {
     }
 
     pub fn queue(&self, packet: &Packet) -> Result<(), Status> {
-        let status = unsafe { sys::zx_port_queue(self.raw_handle(), &packet.0, 0) };
+        let raw: &sys::zx_port_packet_t = &packet.0;
+        // zx-abi: passes fuchsia_zircon_sys::zx_port_packet_t
+        let status = unsafe { sys::zx_port_queue(self.raw_handle(), raw, 0) };
         ok(status)
     }
 
@@ -1833,9 +1848,10 @@ impl Port {
         let deadline_nanos = deadline.into_nanos();
         let now_nanos = Time::get_monotonic().into_nanos();
         let deadline_nanos = if deadline_nanos <= now_nanos { 0 } else { deadline_nanos };
-        let mut packet = Default::default();
-        let status =
-            unsafe { sys::zx_port_wait(self.raw_handle(), deadline_nanos, &mut packet, 0) };
+        let mut packet: sys::zx_port_packet_t = Default::default();
+        let handle = self.raw_handle();
+        // zx-abi: passes fuchsia_zircon_sys::zx_port_packet_t
+        let status = unsafe { sys::zx_port_wait(handle, deadline_nanos, &mut packet, 0) };
         ok(status)?;
         Ok(Packet(packet))
     }

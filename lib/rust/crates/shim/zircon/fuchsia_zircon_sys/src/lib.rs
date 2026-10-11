@@ -468,7 +468,6 @@ extern "C" {
         vector_count: usize,
         actual: *mut usize,
     ) -> zx_status_t;
-    pub fn zx_system_get_page_size() -> u32;
     pub fn zx_system_get_num_cpus() -> u32;
     pub fn zx_system_get_physmem() -> u64;
     pub fn zx_task_kill(handle: zx_handle_t) -> zx_status_t;
@@ -524,7 +523,6 @@ extern "C" {
         mapped_addr: *mut usize,
     ) -> zx_status_t;
     pub fn zx_vmar_unmap(handle: zx_handle_t, addr: usize, len: usize) -> zx_status_t;
-    pub fn zx_vmar_root_self() -> zx_handle_t;
 }
 
 /// Writes `buffer` to the kernel debug log. The kernel reads a 32-bit length,

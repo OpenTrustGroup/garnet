@@ -37,14 +37,6 @@ pub type zx_vaddr_t = usize;
 pub type zx_vm_option_t = u32;
 pub type zx_thread_state_topic_t = u32;
 
-// TODO: magically coerce this to &`static str somehow?
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct zx_string_view_t {
-    pub c_str: *const u8, // Guaranteed NUL-terminated valid UTF-8.
-    pub length: usize,
-}
-
 pub const ZX_MAX_NAME_LEN: usize = 32;
 
 // TODO: combine these macros with the bitflags and assoc consts macros below
@@ -75,7 +67,6 @@ multiconst!(zx_handle_op_t, [
 multiconst!(zx_koid_t, [
     ZX_KOID_INVALID = 0;
     ZX_KOID_KERNEL = 1;
-    ZX_KOID_FIRST = 1024;
 ]);
 
 multiconst!(zx_time_t, [
@@ -107,7 +98,6 @@ multiconst!(zx_rights_t, [
     ZX_RIGHT_MANAGE_PROCESS = 1 << 17;
     ZX_RIGHT_MANAGE_THREAD  = 1 << 18;
     ZX_RIGHT_APPLY_PROFILE  = 1 << 19;
-    ZX_RIGHT_MANAGE_SOCKET  = 1 << 20;
     ZX_RIGHT_SAME_RIGHTS    = 1 << 31;
 ]);
 
@@ -116,7 +106,6 @@ multiconst!(u32, [
 ]);
 
 multiconst!(u32, [
-    ZX_INFO_VMO_RESIZABLE = 1 << 1;
     ZX_INFO_VMO_IS_COW_CLONE = 1 << 2;
     ZX_INFO_VMO_PAGER_BACKED = 1 << 5;
 ]);
@@ -132,24 +121,16 @@ multiconst!(u32, [
     ZX_VMO_OP_CACHE_CLEAN = 8;
     ZX_VMO_OP_CACHE_CLEAN_INVALIDATE = 9;
     ZX_VMO_OP_ZERO = 10;
-    ZX_VMO_OP_TRY_LOCK = 11;
 ]);
 
 // TODO: add an alias for this type in the C headers.
 multiconst!(zx_vm_option_t, [
     ZX_VM_PERM_READ             = 1 << 0;
     ZX_VM_PERM_WRITE            = 1 << 1;
-    ZX_VM_PERM_EXECUTE          = 1 << 2;
-    ZX_VM_COMPACT               = 1 << 3;
     ZX_VM_SPECIFIC              = 1 << 4;
-    ZX_VM_SPECIFIC_OVERWRITE    = 1 << 5;
     ZX_VM_CAN_MAP_SPECIFIC      = 1 << 6;
     ZX_VM_CAN_MAP_READ          = 1 << 7;
     ZX_VM_CAN_MAP_WRITE         = 1 << 8;
-    ZX_VM_CAN_MAP_EXECUTE       = 1 << 9;
-    ZX_VM_MAP_RANGE             = 1 << 10;
-    ZX_VM_REQUIRE_NON_RESIZABLE = 1 << 11;
-    ZX_VM_ALLOW_FAULTS          = 1 << 12;
 ]);
 
 // matches ///zircon/system/public/zircon/errors.h
@@ -250,10 +231,6 @@ multiconst!(zx_signals_t, [
     // Event
     ZX_EVENT_SIGNALED           = ZX_OBJECT_SIGNAL_3;
 
-    // EventPair
-    ZX_EVENTPAIR_SIGNALED       = ZX_OBJECT_SIGNAL_3;
-    ZX_EVENTPAIR_CLOSED         = ZX_OBJECT_SIGNAL_2;
-
     // Task signals (process, thread, job)
     ZX_TASK_TERMINATED          = ZX_OBJECT_SIGNAL_3;
 
@@ -262,23 +239,11 @@ multiconst!(zx_signals_t, [
     ZX_CHANNEL_WRITABLE         = ZX_OBJECT_SIGNAL_1;
     ZX_CHANNEL_PEER_CLOSED      = ZX_OBJECT_SIGNAL_2;
 
-    // Clock
-    ZX_CLOCK_STARTED            = ZX_OBJECT_SIGNAL_4;
-
     // Socket
     ZX_SOCKET_READABLE            = ZX_OBJECT_READABLE;
     ZX_SOCKET_WRITABLE            = ZX_OBJECT_WRITABLE;
     ZX_SOCKET_PEER_CLOSED         = ZX_OBJECT_PEER_CLOSED;
-    ZX_SOCKET_PEER_WRITE_DISABLED = ZX_OBJECT_SIGNAL_4;
     ZX_SOCKET_WRITE_DISABLED      = ZX_OBJECT_SIGNAL_5;
-    ZX_SOCKET_READ_THRESHOLD      = ZX_OBJECT_SIGNAL_10;
-    ZX_SOCKET_WRITE_THRESHOLD     = ZX_OBJECT_SIGNAL_11;
-
-    // Resource
-    ZX_RESOURCE_DESTROYED       = ZX_OBJECT_SIGNAL_3;
-    ZX_RESOURCE_READABLE        = ZX_OBJECT_READABLE;
-    ZX_RESOURCE_WRITABLE        = ZX_OBJECT_WRITABLE;
-    ZX_RESOURCE_CHILD_ADDED     = ZX_OBJECT_SIGNAL_4;
 
     // Fifo
     ZX_FIFO_READABLE            = ZX_OBJECT_READABLE;
@@ -286,7 +251,6 @@ multiconst!(zx_signals_t, [
     ZX_FIFO_PEER_CLOSED         = ZX_OBJECT_PEER_CLOSED;
 
     // Job
-    ZX_JOB_TERMINATED           = ZX_OBJECT_SIGNAL_3;
     ZX_JOB_NO_JOBS              = ZX_OBJECT_SIGNAL_4;
     // This tree's kernel raises JOB_NO_PROCESSES on object signal 3, not 5.
     ZX_JOB_NO_PROCESSES         = ZX_OBJECT_SIGNAL_3;
@@ -336,8 +300,6 @@ multiconst!(zx_obj_type_t, [
     ZX_OBJ_TYPE_PMT                 = 26;
     ZX_OBJ_TYPE_SUSPEND_TOKEN       = 35;
     ZX_OBJ_TYPE_PAGER               = 28;
-    ZX_OBJ_TYPE_EXCEPTION           = 29;
-    ZX_OBJ_TYPE_CLOCK               = 30;
     ZX_OBJ_TYPE_STREAM              = 31;
 ]);
 
@@ -361,25 +323,8 @@ multiconst!(u32, [
     // Argument is the base address of the vDSO mapping (or zero), a uintptr_t.
     ZX_PROP_PROCESS_VDSO_BASE_ADDRESS = 6;
 
-    // Argument is a size_t.
-    ZX_PROP_SOCKET_RX_THRESHOLD       = 12;
-    ZX_PROP_SOCKET_TX_THRESHOLD       = 13;
-
-    // Argument is a size_t, describing the number of packets a channel
-    // endpoint can have pending in its tx direction.
-    ZX_PROP_CHANNEL_TX_MSG_MAX        = 14;
-
-    // Terminate this job if the system is low on memory.
-    ZX_PROP_JOB_KILL_ON_OOM           = 15;
-
-    // Exception close behavior.
-    ZX_PROP_EXCEPTION_STATE           = 16;
-
     // The size of the content in a VMO, in bytes.
     ZX_PROP_VMO_CONTENT_SIZE          = 17;
-
-    // How an exception should be handled.
-    ZX_PROP_EXCEPTION_STRATEGY        = 18;
 ]);
 
 // Value for ZX_THREAD_STATE_SINGLE_STEP. The value can be 0 (not single-stepping), or 1
@@ -389,10 +334,6 @@ pub type zx_thread_state_single_step_t = u32;
 // Possible values for "kind" in zx_thread_read_state and zx_thread_write_state.
 multiconst!(zx_thread_state_topic_t, [
     ZX_THREAD_STATE_GENERAL_REGS       = 0;
-    ZX_THREAD_STATE_FP_REGS            = 1;
-    ZX_THREAD_STATE_VECTOR_REGS        = 2;
-    // No 3 at the moment.
-    ZX_THREAD_STATE_DEBUG_REGS         = 4;
     ZX_THREAD_STATE_SINGLE_STEP        = 1;
 ]);
 
@@ -402,41 +343,12 @@ multiconst!(zx_rsrc_kind_t, [
     ZX_RSRC_KIND_IOPORT     = 0x1001;
     ZX_RSRC_KIND_ROOT       = 0;
     ZX_RSRC_KIND_SMC        = 0x1006;
-    ZX_RSRC_KIND_SYSTEM     = 5;
 ]);
-
-multiconst!(zx_rsrc_system_base_t, [
-    ZX_RSRC_SYSTEM_HYPERVISOR_BASE = 0;
-    ZX_RSRC_SYSTEM_VMEX_BASE       = 1;
-    ZX_RSRC_SYSTEM_DEBUG_BASE      = 2;
-    ZX_RSRC_SYSTEM_INFO_BASE       = 3;
-    ZX_RSRC_SYSTEM_CPU_BASE        = 4;
-]);
-
-pub const ZX_PROCESS_DEBUG_ADDR_BREAK_ON_SET: usize = 1;
 
 // clock ids
 multiconst!(zx_clock_t, [
     ZX_CLOCK_MONOTONIC    = 0;
     ZX_CLOCK_UTC          = 1;
-]);
-
-// from //src/zircon/system/public/zircon/syscalls/clock.h
-multiconst!(u64, [
-    ZX_CLOCK_OPT_MONOTONIC = 1 << 0;
-    ZX_CLOCK_OPT_CONTINUOUS = 1 << 1;
-    ZX_CLOCK_OPT_AUTO_START = 1 << 2;
-
-    ZX_CLOCK_UPDATE_OPTION_VALUE_VALID = 1 << 0;
-    ZX_CLOCK_UPDATE_OPTION_RATE_ADJUST_VALID = 1 << 1;
-    ZX_CLOCK_UPDATE_OPTION_ERROR_BOUND_VALID = 1 << 2;
-
-    ZX_CLOCK_ARGS_VERSION_1 = 1 << 58;
-]);
-
-// from //zircon/system/public/zircon/syscalls/exception.h
-multiconst!(u32, [
-    ZX_EXCEPTION_CHANNEL_DEBUGGER = 1 << 0;
 ]);
 
 /// A byte used only to control memory alignment. All padding bytes are considered equal
@@ -468,52 +380,6 @@ impl Debug for PadByte {
     }
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct zx_clock_create_args_v1_t {
-    pub backstop_time: zx_time_t,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct zx_clock_rate_t {
-    pub synthetic_ticks: u32,
-    pub reference_ticks: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct zx_clock_transformation_t {
-    pub reference_offset: i64,
-    pub synthetic_offset: i64,
-    pub rate: zx_clock_rate_t,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct zx_clock_details_v1_t {
-    pub options: u64,
-    pub backstop_time: zx_time_t,
-    pub ticks_to_synthetic: zx_clock_transformation_t,
-    pub mono_to_synthetic: zx_clock_transformation_t,
-    pub error_bound: u64,
-    pub query_ticks: zx_ticks_t,
-    pub last_value_update_ticks: zx_ticks_t,
-    pub last_rate_adjust_update_ticks: zx_ticks_t,
-    pub last_error_bounds_update_ticks: zx_ticks_t,
-    pub generation_counter: u32,
-    pub padding1: [PadByte; 4],
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct zx_clock_update_args_v1_t {
-    pub rate_adjust: i32,
-    pub padding1: [PadByte; 4],
-    pub value: i64,
-    pub error_bound: u64,
-}
-
 multiconst!(zx_stream_seek_origin_t, [
     ZX_STREAM_SEEK_ORIGIN_START        = 0;
     ZX_STREAM_SEEK_ORIGIN_CURRENT      = 1;
@@ -530,10 +396,6 @@ pub const ZX_STREAM_APPEND: u32 = 1 << 0;
 pub const ZX_CPRNG_DRAW_MAX_LEN: usize = 256;
 pub const ZX_CPRNG_ADD_ENTROPY_MAX_LEN: usize = 256;
 
-// Socket flags and limits.
-pub const ZX_SOCKET_DISPOSITION_WRITE_DISABLED: u32 = 1 << 0;
-pub const ZX_SOCKET_DISPOSITION_WRITE_ENABLED: u32 = 1 << 1;
-
 // VM Object clone flags
 pub const ZX_VMO_CHILD_SNAPSHOT: u32 = 1 << 0;
 pub const ZX_VMO_CHILD_SNAPSHOT_AT_LEAST_ON_WRITE: u32 = 1 << 4;
@@ -545,25 +407,11 @@ pub const ZX_VMO_CHILD_NO_WRITE: u32 = 1 << 5;
 pub const ZX_CHANNEL_MAX_MSG_HANDLES: u32 = 64;
 pub const ZX_CHANNEL_MAX_MSG_BYTES: u32 = 65536;
 
-// fifo write size constants
-pub const ZX_FIFO_MAX_SIZE_BYTES: u32 = 4096;
-
 // Page size constant
 pub const ZX_PAGE_SIZE: u32 = 4096;
 
 // Task response codes if a process is externally killed
-pub const ZX_TASK_RETCODE_SYSCALL_KILL: i64 = -1024;
-pub const ZX_TASK_RETCODE_OOM_KILL: i64 = -1025;
-pub const ZX_TASK_RETCODE_POLICY_KILL: i64 = -1026;
-pub const ZX_TASK_RETCODE_VDSO_KILL: i64 = -1027;
 pub const ZX_TASK_RETCODE_EXCEPTION_KILL: i64 = -1028;
-
-// Resource flags.
-pub const ZX_RSRC_FLAG_EXCLUSIVE: zx_rsrc_flags_t = 0x00010000;
-
-// Topics for CPU performance info syscalls
-pub const ZX_CPU_PERF_SCALE: u32 = 1;
-pub const ZX_CPU_DEFAULT_PERF_SCALE: u32 = 2;
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -591,14 +439,6 @@ pub struct zx_wait_item_t {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct zx_waitset_result_t {
-    pub cookie: u64,
-    pub status: zx_status_t,
-    pub observed: zx_signals_t,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct zx_handle_info_t {
     pub handle: zx_handle_t,
     pub ty: zx_obj_type_t,
@@ -613,19 +453,6 @@ pub struct zx_channel_call_args_t {
     pub wr_handles: *const zx_handle_t,
     pub rd_bytes: *mut u8,
     pub rd_handles: *mut zx_handle_t,
-    pub wr_num_bytes: u32,
-    pub wr_num_handles: u32,
-    pub rd_num_bytes: u32,
-    pub rd_num_handles: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct zx_channel_call_etc_args_t {
-    pub wr_bytes: *const u8,
-    pub wr_handles: *mut zx_handle_disposition_t,
-    pub rd_bytes: *mut u8,
-    pub rd_handles: *mut zx_handle_info_t,
     pub wr_num_bytes: u32,
     pub wr_num_handles: u32,
     pub rd_num_bytes: u32,
@@ -685,15 +512,6 @@ pub struct zx_irq_t {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct zx_ecam_window_t {
-    pub base: u64,
-    pub size: usize,
-    pub bus_start: u8,
-    pub bus_end: u8,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct zx_pcie_device_info_t {
     pub vendor_id: u16,
     pub device_id: u16,
@@ -704,15 +522,6 @@ pub struct zx_pcie_device_info_t {
     pub bus_id: u8,
     pub dev_id: u8,
     pub func_id: u8,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct zx_pci_resource_t {
-    pub type_: u32,
-    pub size: usize,
-    // TODO: Actually a union
-    pub pio_addr: usize,
 }
 
 // TODO: Actually a union
@@ -825,15 +634,6 @@ multiconst!(zx_obj_type_t, [
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct zx_exception_info_t {
-    pub pid: zx_koid_t,
-    pub tid: zx_koid_t,
-    pub type_: zx_excp_type_t,
-    pub padding1: [PadByte; 4],
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct zx_x86_64_exc_data_t {
     pub vector: u64,
     pub err_code: u64,
@@ -864,27 +664,6 @@ pub struct zx_exception_header_t {
 
 pub type zx_excp_policy_code_t = u32;
 
-multiconst!(zx_excp_policy_code_t, [
-    ZX_EXCP_POLICY_CODE_BAD_HANDLE             = 0;
-    ZX_EXCP_POLICY_CODE_WRONG_OBJECT           = 1;
-    ZX_EXCP_POLICY_CODE_VMAR_WX                = 2;
-    ZX_EXCP_POLICY_CODE_NEW_ANY                = 3;
-    ZX_EXCP_POLICY_CODE_NEW_VMO                = 4;
-    ZX_EXCP_POLICY_CODE_NEW_CHANNEL            = 5;
-    ZX_EXCP_POLICY_CODE_NEW_EVENT              = 6;
-    ZX_EXCP_POLICY_CODE_NEW_EVENTPAIR          = 7;
-    ZX_EXCP_POLICY_CODE_NEW_PORT               = 8;
-    ZX_EXCP_POLICY_CODE_NEW_SOCKET             = 9;
-    ZX_EXCP_POLICY_CODE_NEW_FIFO               = 10;
-    ZX_EXCP_POLICY_CODE_NEW_TIMER              = 11;
-    ZX_EXCP_POLICY_CODE_NEW_PROCESS            = 12;
-    ZX_EXCP_POLICY_CODE_NEW_PROFILE            = 13;
-    ZX_EXCP_POLICY_CODE_AMBIENT_MARK_VMO_EXEC  = 14;
-    ZX_EXCP_POLICY_CODE_CHANNEL_FULL_WRITE     = 15;
-    ZX_EXCP_POLICY_CODE_PORT_TOO_MANY_PACKETS  = 16;
-    ZX_EXCP_POLICY_CODE_BAD_SYSCALL            = 17;
-]);
-
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct zx_exception_context_t {
@@ -902,18 +681,7 @@ pub struct zx_exception_report_t {
 
 pub type zx_exception_state_t = u32;
 
-multiconst!(zx_exception_state_t, [
-    ZX_EXCEPTION_STATE_TRY_NEXT    = 0;
-    ZX_EXCEPTION_STATE_HANDLED     = 1;
-    ZX_EXCEPTION_STATE_THREAD_EXIT = 2;
-]);
-
 pub type zx_exception_strategy_t = u32;
-
-multiconst!(zx_exception_state_t, [
-    ZX_EXCEPTION_STRATEGY_FIRST_CHANCE   = 0;
-    ZX_EXCEPTION_STRATEGY_SECOND_CHANCE  = 1;
-]);
 
 #[cfg(target_arch = "x86_64")]
 #[repr(C)]
@@ -1003,14 +771,7 @@ multiconst!(zx_object_info_topic_t, [
     // ZX_INFO_SOCKET is left out: this tree's kernel has no such topic, and
     // 22 is its ZX_INFO_VMO, which fuchsia_zircon_sys defines.
     ZX_INFO_VMO                        = info_topic(23, 1); // zx_info_vmo_t[1]
-    ZX_INFO_JOB                        = 24; // zx_info_job_t[1]
-    ZX_INFO_TIMER                      = 25; // zx_info_timer_t[1]
     ZX_INFO_STREAM                     = 26; // zx_info_stream_t[1]
-    ZX_INFO_HANDLE_TABLE               = 27; // zx_info_handle_extended_t[n]
-    ZX_INFO_MSI                        = 28; // zx_info_msi_t[1]
-    ZX_INFO_GUEST_STATS                = 29; // zx_info_guest_stats_t[1]
-    ZX_INFO_TASK_RUNTIME               = info_topic(30, 1); // zx_info_task_runtime_t[1]
-    ZX_INFO_KMEM_STATS_EXTENDED        = 31; // zx_info_kmem_stats_extended_t[1]
 ]);
 
 // This macro takes struct-like syntax and creates another macro that can be used to create
@@ -1049,24 +810,6 @@ struct_decl_macro! {
 
 zx_info_handle_count_t!(zx_info_handle_count_t);
 
-// Don't need struct_decl_macro for this, the wrapper is different.
-#[repr(C)]
-#[derive(Default, Debug, Copy, Clone, Eq, PartialEq)]
-pub struct zx_info_socket_t {
-    pub options: u32,
-    pub rx_buf_max: usize,
-    pub rx_buf_size: usize,
-    pub rx_buf_available: usize,
-    pub tx_buf_max: usize,
-    pub tx_buf_size: usize,
-}
-
-multiconst!(u32, [
-    ZX_INFO_PROCESS_FLAG_STARTED = 1 << 0;
-    ZX_INFO_PROCESS_FLAG_EXITED = 1 << 1;
-    ZX_INFO_PROCESS_FLAG_DEBUGGER_ATTACHED = 1 << 2;
-]);
-
 struct_decl_macro! {
     #[repr(C)]
     #[derive(Default, Debug, Copy, Clone, Eq, PartialEq)]
@@ -1079,31 +822,11 @@ struct_decl_macro! {
 
 zx_info_process_t!(zx_info_process_t);
 
-struct_decl_macro! {
-    #[repr(C)]
-    #[derive(Default, Debug, Copy, Clone, Eq, PartialEq)]
-    pub struct <zx_info_job_t> {
-        pub return_code: i64,
-        pub exited: bool,
-        pub kill_on_oom: bool,
-        pub debugger_attached: bool,
-    }
-}
-
-zx_info_job_t!(zx_info_job_t);
-
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct zx_policy_basic {
     pub condition: u32,
     pub policy: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct zx_policy_timer_slack {
-    pub min_slack: zx_duration_t,
-    pub default_mode: u32,
 }
 
 multiconst!(u32, [
@@ -1113,7 +836,6 @@ multiconst!(u32, [
 
     // policy topic
     ZX_JOB_POL_BASIC = 0;
-    ZX_JOB_POL_TIMER_SLACK = 1;
 
     // policy conditions
     ZX_POL_BAD_HANDLE            = 0;
@@ -1123,31 +845,21 @@ multiconst!(u32, [
     ZX_POL_NEW_VMO               = 4;
     ZX_POL_NEW_CHANNEL           = 5;
     ZX_POL_NEW_EVENT             = 6;
-    ZX_POL_NEW_EVENTPAIR         = 7;
     ZX_POL_NEW_PORT              = 8;
     ZX_POL_NEW_SOCKET            = 9;
     ZX_POL_NEW_FIFO              = 10;
     ZX_POL_NEW_TIMER             = 11;
     ZX_POL_NEW_PROCESS           = 12;
-    ZX_POL_NEW_PROFILE           = 13;
-    ZX_POL_AMBIENT_MARK_VMO_EXEC = 14;
 
     // policy actions
     ZX_POL_ACTION_ALLOW           = 0;
     ZX_POL_ACTION_DENY            = 1;
-    ZX_POL_ACTION_ALLOW_EXCEPTION = 2;
-    ZX_POL_ACTION_DENY_EXCEPTION  = 3;
     ZX_POL_ACTION_KILL            = 5;
 
     // timer slack default modes
     ZX_TIMER_SLACK_CENTER = 0;
     ZX_TIMER_SLACK_EARLY  = 1;
     ZX_TIMER_SLACK_LATE   = 2;
-]);
-
-multiconst!(u32, [
-    // critical options
-    ZX_JOB_CRITICAL_PROCESS_RETCODE_NONZERO = 1 << 0;
 ]);
 
 // Don't use struct_decl_macro, wrapper is different.
@@ -1215,29 +927,6 @@ zx_info_kmem_stats_t!(zx_info_kmem_stats_t);
 struct_decl_macro! {
     #[repr(C)]
     #[derive(Default, Debug, Copy, Clone, Eq, PartialEq)]
-    pub struct <zx_info_kmem_stats_extended_t> {
-        pub total_bytes: u64,
-        pub free_bytes: u64,
-        pub wired_bytes: u64,
-        pub total_heap_bytes: u64,
-        pub free_heap_bytes: u64,
-        pub vmo_bytes: u64,
-        pub vmo_pager_total_bytes: u64,
-        pub vmo_pager_newest_bytes: u64,
-        pub vmo_pager_oldest_bytes: u64,
-        pub vmo_discardable_locked_bytes: u64,
-        pub vmo_discardable_unlocked_bytes: u64,
-        pub mmu_overhead_bytes: u64,
-        pub ipc_bytes: u64,
-        pub other_bytes: u64,
-    }
-}
-
-zx_info_kmem_stats_extended_t!(zx_info_kmem_stats_extended_t);
-
-struct_decl_macro! {
-    #[repr(C)]
-    #[derive(Default, Debug, Copy, Clone, Eq, PartialEq)]
     pub struct <zx_info_resource_t> {
         pub kind: u32,
         pub low: u64,
@@ -1270,19 +959,6 @@ struct_decl_macro! {
 }
 
 zx_info_task_stats_t!(zx_info_task_stats_t);
-
-struct_decl_macro! {
-    #[repr(C)]
-    #[derive(Default, Debug, Copy, Clone, Eq, PartialEq)]
-    pub struct <zx_info_task_runtime_t> {
-        pub cpu_time: zx_duration_t,
-        pub queue_time: zx_duration_t,
-        pub page_fault_time: zx_duration_t,
-        pub lock_contention_time: zx_duration_t,
-    }
-}
-
-zx_info_task_runtime_t!(zx_info_task_runtime_t);
 
 multiconst!(zx_info_maps_type_t, [
     ZX_INFO_MAPS_TYPE_NONE    = 0;
@@ -1332,9 +1008,6 @@ multiconst!(zx_guest_trap_t, [
 ]);
 
 pub const ZX_LOG_RECORD_MAX: usize = 256 + 8;
-// This kernel's record is a 40-byte header followed by up to
-// ZX_LOG_RECORD_MAX - 40 bytes of data, which C declares as a flexible array.
-pub const ZX_LOG_RECORD_DATA_MAX: usize = ZX_LOG_RECORD_MAX - 40;
 
 struct_decl_macro! {
     #[repr(C)]
@@ -1350,7 +1023,9 @@ struct_decl_macro! {
         pub data: [u8; 0],
     }
 }
-const_assert_eq!(std::mem::size_of::<zx_log_record_t>(), ZX_LOG_RECORD_MAX - ZX_LOG_RECORD_DATA_MAX);
+// This kernel's record is a 40-byte header followed by up to
+// ZX_LOG_RECORD_MAX - 40 bytes of data, which C declares as a flexible array.
+const_assert_eq!(std::mem::size_of::<zx_log_record_t>(), 40);
 
 zx_log_record_t!(zx_log_record_t);
 
@@ -1417,12 +1092,6 @@ pub struct x86_power_limit {
 // source: zircon/system/public/zircon/syscalls/pci.h
 pub type zx_pci_bar_types_t = u32;
 
-multiconst!(zx_pci_bar_types_t, [
-            ZX_PCI_BAR_TYPE_UNUSED = 0;
-            ZX_PCI_BAR_TYPE_MMIO = 1;
-            ZX_PCI_BAR_TYPE_PIO = 2;
-]);
-
 #[repr(C)]
 pub struct zx_pci_bar_t {
     id: u32,
@@ -1474,15 +1143,6 @@ pub struct zx_smc_result_t {
     arg6: u64,
 }
 
-const ZX_CPU_SET_MAX_CPUS: usize = 512;
-const ZX_CPU_SET_BITS_PER_WORD: usize = 64;
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct zx_cpu_set_t {
-    mask: [u64; ZX_CPU_SET_MAX_CPUS / ZX_CPU_SET_BITS_PER_WORD],
-}
-
 // This kernel's zx_profile_info_t (zircon/syscalls/profile.h): a type and a
 // union whose one member is the scheduler parameters.
 #[repr(C)]
@@ -1501,36 +1161,21 @@ pub struct zx_profile_info_t {
     pub scheduler: zx_profile_scheduler_t,
 }
 
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
-pub struct zx_cpu_performance_scale_t {
-    pub integer_part: u32,
-    pub fractional_part: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
-pub struct zx_cpu_performance_info_t {
-    pub logical_cpu_number: u32,
-    pub performance_scale: zx_cpu_performance_scale_t,
-}
-
 #[cfg(test)]
 mod test {
     use super::*;
 
     #[test]
     fn padded_struct_equality() {
-        let test_struct = zx_clock_update_args_v1_t {
-            rate_adjust: 222,
+        let test_struct = zx_arm64_exc_data_t {
+            esr: 222,
             padding1: [PadByte(0), PadByte(0), PadByte(0), PadByte(0)],
-            value: 333,
-            error_bound: 444,
+            far: 333,
         };
 
-        let different_data = zx_clock_update_args_v1_t { rate_adjust: 999, ..test_struct.clone() };
+        let different_data = zx_arm64_exc_data_t { esr: 999, ..test_struct.clone() };
 
-        let different_padding = zx_clock_update_args_v1_t {
+        let different_padding = zx_arm64_exc_data_t {
             padding1: [PadByte(0), PadByte(1), PadByte(2), PadByte(3)],
             ..test_struct.clone()
         };
@@ -1543,17 +1188,15 @@ mod test {
 
     #[test]
     fn padded_struct_debug() {
-        let test_struct = zx_clock_update_args_v1_t {
-            rate_adjust: 222,
+        let test_struct = zx_arm64_exc_data_t {
+            esr: 222,
             padding1: [PadByte(0), PadByte(0), PadByte(0), PadByte(0)],
-            value: 333,
-            error_bound: 444,
+            far: 333,
         };
-        let expectation = "zx_clock_update_args_v1_t { \
-            rate_adjust: 222, \
+        let expectation = "zx_arm64_exc_data_t { \
+            esr: 222, \
             padding1: [-, -, -, -], \
-            value: 333, \
-            error_bound: 444 }";
+            far: 333 }";
         assert_eq!(format!("{:?}", test_struct), expectation);
     }
 }

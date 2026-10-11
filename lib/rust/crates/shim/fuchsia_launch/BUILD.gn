@@ -12,7 +12,10 @@ rustc_library("fuchsia_launch") {
   edition = "2018"
   sources = [ "src/lib.rs" ]
 
-  deps = [ "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon" ]
+  deps = [
+    "//garnet/lib/rust/crates/shim/fuchsia_runtime",
+    "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon",
+  ]
 
   # launchpad provides the launchpad_* symbols; fdio provides the namespace and
   # stdio clone helpers launchpad links against. loader_helper provides the

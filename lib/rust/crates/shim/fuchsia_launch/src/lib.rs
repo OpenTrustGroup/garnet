@@ -54,7 +54,6 @@ struct FdioFlatNamespace {
 }
 
 extern "C" {
-    fn zx_job_default() -> zx::sys::zx_handle_t;
     fn launchpad_create(
         job: zx::sys::zx_handle_t,
         name: *const c_char,
@@ -166,7 +165,8 @@ pub fn spawn(
     // launchpad_go destroys it on both success and failure.
     unsafe {
         let mut lp: *mut Launchpad = std::ptr::null_mut();
-        zx::ok(launchpad_create(zx_job_default(), c_name.as_ptr(), &mut lp))?;
+        let job = fuchsia_runtime::job_default();
+        zx::ok(launchpad_create(job.raw_handle(), c_name.as_ptr(), &mut lp))?;
 
         if let Err(status) = (|| -> Result<(), Status> {
             // Give the child a loader service scoped to its own package so its

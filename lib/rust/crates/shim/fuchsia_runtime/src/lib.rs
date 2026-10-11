@@ -5,6 +5,8 @@ pub const PA_USER0: u32 = 0xf0;
 
 extern "C" {
     fn zx_get_startup_handle(hnd_info: u32) -> zx::sys::zx_handle_t;
+    fn zx_job_default() -> zx::sys::zx_handle_t;
+    fn zx_vmar_root_self() -> zx::sys::zx_handle_t;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,5 +56,19 @@ pub fn take_startup_handle(handle_info: impl Into<HandleInfo>) -> Option<zx::Han
 // Root VMAR accessor for machina-virtio-device; superseded by the real
 // fuchsia_runtime.
 pub fn vmar_root_self() -> zx::Unowned<'static, zx::Vmar> {
-    unsafe { zx::Unowned::from_raw_handle(zx::sys::zx_vmar_root_self()) }
+    unsafe { zx::Unowned::from_raw_handle(zx_vmar_root_self()) }
+}
+
+/// Get a reference to the default `Job` provided to the process on startup.
+///
+/// This typically refers to the `Job` that is the immediate parent of the current
+/// process.
+///
+/// If the current process was launched as a Fuchsia Component, this `Job`
+/// will begin with no child processes other than the current process.
+pub fn job_default() -> zx::Unowned<'static, zx::Job> {
+    unsafe {
+        let handle = zx_job_default();
+        zx::Unowned::from_raw_handle(handle)
+    }
 }

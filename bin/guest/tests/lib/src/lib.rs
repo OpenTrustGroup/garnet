@@ -31,6 +31,7 @@
 
 mod enclosed_guest;
 mod guest_console;
+pub mod guest_session;
 mod old_wire;
 // Public so that a test can drive the manager client on its own, without a
 // guest; see //garnet/bin/guest/tests/openddk_manager_test.

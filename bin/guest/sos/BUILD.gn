@@ -62,8 +62,31 @@ if (zircon_project == "venus-ci") {
   # binary is in the target directory of its own BUILD.gn.
   crosvm_label = "//third_party/crosvm:crosvm"
 
+  # The kernel crosvm boots its user VM with: the REE kernel, which bazel-ree
+  # builds. fx full-build builds it before this GN build on venus-ci; the
+  # copy fails if it is missing. See copy_uos_kernel.py.
+  uos_kernel_image = "$target_out_dir/uos_Image"
+  action("uos_kernel") {
+    visibility = [ ":*" ]
+    script = "//garnet/bin/guest/sos/copy_uos_kernel.py"
+    outputs = [
+      uos_kernel_image,
+    ]
+    depfile = "$target_out_dir/uos_Image.d"
+    args = [
+      "--image",
+      rebase_path("$root_build_dir/../../build-linux/arch/arm64/boot/Image",
+                  root_build_dir),
+      "--output",
+      rebase_path(uos_kernel_image, root_build_dir),
+      "--depfile",
+      rebase_path(depfile, root_build_dir),
+    ]
+  }
+
   romfs_image("test_utils") {
     deps = [
+      ":uos_kernel",
       crosvm_label,
       fl_vm_label,
       virtio_vsock_test_util_label,
@@ -78,6 +101,7 @@ if (zircon_project == "venus-ci") {
       get_label_info(zenoh_vsock_peer_label, "root_out_dir") +
           "/zenoh_vsock_peer",
       get_label_info(hsm_probe_label, "root_out_dir") + "/hsm_probe",
+      uos_kernel_image,
     ]
     output = test_utils_romfs_image
   }

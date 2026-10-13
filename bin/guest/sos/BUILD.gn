@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/config/clang/clang.gni")
+import("//build/config/sysroot.gni")
 import("//build/grt/config.gni")
 import("//garnet/bin/guest/buildtools/romfs_image.gni")
 import("//garnet/bin/guest/guest.gni")
@@ -84,8 +86,50 @@ if (zircon_project == "venus-ci") {
     ]
   }
 
+  # Its initramfs: a static init, and busybox with the glibc it links,
+  # for a shell. See make_uos_initramfs.py.
+  uos_init_label =
+      "//garnet/bin/guest/tests/uos_init(//build/toolchain:linux_arm64)"
+  uos_initramfs_image = "$target_out_dir/uos_initramfs.cpio.gz"
+  action("uos_initramfs") {
+    visibility = [ ":*" ]
+    script = "//garnet/bin/guest/sos/make_uos_initramfs.py"
+    deps = [ uos_init_label ]
+    outputs = [
+      uos_initramfs_image,
+    ]
+    depfile = "$target_out_dir/uos_initramfs.d"
+    args = [
+      "--init",
+      rebase_path(get_label_info(uos_init_label, "root_out_dir") + "/uos_init",
+                  root_build_dir),
+      "--busybox",
+
+      # bazel-ree's //:generate-cpio-rootfs, which fx full-build runs before
+      # this GN build on venus-ci.
+      rebase_path("//bazel/ree/bazel-bin/gen_root/build/busybox",
+                  root_build_dir),
+
+      # The glibc sysroot's libraries: lib holds the dynamic loader, lib64
+      # (the Arm GNU Toolchain's) the rest.
+      "--libdir",
+      rebase_path("$guest_linux_sysroot/lib", root_build_dir),
+      "--libdir",
+      rebase_path("$guest_linux_sysroot/lib64", root_build_dir),
+      "--objcopy",
+
+      # clang_prefix is already relative to root_build_dir.
+      "$clang_prefix/llvm-objcopy",
+      "--output",
+      rebase_path(uos_initramfs_image, root_build_dir),
+      "--depfile",
+      rebase_path(depfile, root_build_dir),
+    ]
+  }
+
   romfs_image("test_utils") {
     deps = [
+      ":uos_initramfs",
       ":uos_kernel",
       crosvm_label,
       fl_vm_label,
@@ -101,6 +145,7 @@ if (zircon_project == "venus-ci") {
       get_label_info(zenoh_vsock_peer_label, "root_out_dir") +
           "/zenoh_vsock_peer",
       get_label_info(hsm_probe_label, "root_out_dir") + "/hsm_probe",
+      uos_initramfs_image,
       uos_kernel_image,
     ]
     output = test_utils_romfs_image

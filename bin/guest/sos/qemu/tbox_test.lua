@@ -88,8 +88,12 @@ sos_config:setVhmIrq(254)
 -- guest-reserved-memory
 -- Sized for this guest rather than for a product: tbox runs in the 512 MiB
 -- "grt,tbox-reserved" region, so neither sos.lua's 256 MiB nor the vmm's
--- 1536 MiB default leaves the guest enough memory to boot.
-sos_config:setGuestReservedMemory(32)
+-- 1536 MiB default leaves the guest enough memory to boot. It is the pool
+-- /dev/guest_memory_pool hands user VMs from, in 32 MiB units, and the guest
+-- tests that play the SOS start user VMs from it (target.crosvm.*): 128 MiB
+-- holds a small Linux user VM and leaves the guest 384 MiB, room for the
+-- 168 MiB ramfs root and the tests that run beside it.
+sos_config:setGuestReservedMemory(128)
 
 -- vsock-irqs
 VsockIrqs = {380, 382}

@@ -56,13 +56,19 @@ if (zircon_project == "venus-ci") {
       "//garnet/bin/guest/tests/zenoh_vsock_peer(//build/toolchain:linux_arm64)"
   fl_vm_label = "//garnet/bin/key_manager/fl_vm(//build/toolchain:linux_arm64)"
 
+  # crosvm is built by Cargo rather than by the linux_arm64 toolchain, so its
+  # binary is in the target directory of its own BUILD.gn.
+  crosvm_label = "//third_party/crosvm:crosvm"
+
   romfs_image("test_utils") {
     deps = [
+      crosvm_label,
       fl_vm_label,
       virtio_vsock_test_util_label,
       zenoh_vsock_peer_label,
     ]
     inputs = [
+      get_label_info(crosvm_label, "target_out_dir") + "/crosvm",
       get_label_info(fl_vm_label, "root_out_dir") + "/fl_vm",
       get_label_info(virtio_vsock_test_util_label, "root_out_dir") +
           "/virtio_vsock_test_util",

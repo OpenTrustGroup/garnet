@@ -16,7 +16,8 @@ The user VM needs a shell and nothing else. This packs:
                            stripped
   /lib64                   a link to /lib, where glibc's loader looks
   /bin/<applet>            links for the shell's common applets
-  /dev/console, /dev/kmsg  nodes, as the kernel has no devtmpfs
+  /dev/console, /dev/kmsg, nodes, as the kernel has no devtmpfs
+  /dev/hvc0
   /proc, /sys              mount points
 
 The result is a gzipped newc cpio, which the kernel unpacks
@@ -33,7 +34,7 @@ import subprocess
 import sys
 import tempfile
 
-APPLETS = ['sh', 'mount', 'echo', 'cat', 'ls', 'uname']
+APPLETS = ['sh', 'mount', 'echo', 'cat', 'ls', 'uname', 'grep', 'tty']
 
 
 def write_newc(entries):
@@ -152,6 +153,9 @@ def build(init, busybox, libdirs, objcopy, inputs):
     # so making it ttyS0 (4:64) puts init and the shell on crosvm's UART.
     out['dev/console'] = (stat.S_IFCHR | 0o600, 4, 64, b'')
     out['dev/kmsg'] = (stat.S_IFCHR | 0o644, 1, 11, b'')
+    # The first virtio console (229:0), where init puts the shell when
+    # crosvm gives the user VM one.
+    out['dev/hvc0'] = (stat.S_IFCHR | 0o600, 229, 0, b'')
     out['init'] = (stat.S_IFREG | 0o755, 0, 0, read(init))
     return gzip.compress(write_newc(out), mtime=0)
 

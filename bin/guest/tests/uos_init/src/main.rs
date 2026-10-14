@@ -23,6 +23,17 @@
 //! it holds no /init, and switches root to it. The /init it then starts is
 //! its own copy on the disk, which finds the root there already, prints a
 //! marker saying so and carries on as above.
+//!
+//! Run from the shell with a first argument, it is a benchmark instead of an
+//! init (Jira OT-283), since it is the one program of ours the initramfs
+//! carries:
+//!
+//! * `/init mmio-bench PATH OFFSET N` maps PATH (a PCI `resourceN` file, as
+//!   the kernel has no /dev/mem) and reads the 32-bit register at OFFSET N
+//!   times, timestamping each read; the gaps between reads are MMIO round
+//!   trips through nebula, the HSM and crosvm.
+//! * `/init blk-bench MIB BLOCK_KIB` writes MIB MiB to the raw virtio disk
+//!   and syncs it, drops the page cache, and reads it back, timing both.
 
 use std::ffi::CString;
 use std::fs;
@@ -38,6 +49,7 @@ use std::process::Command;
 use std::process::Stdio;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 const SHELL: &str = "/bin/busybox";
 const READY: &str = "UOS_INIT_READY";
@@ -50,6 +62,32 @@ const ROOT_READY: &str = "UOS_ROOT_VDA";
 // The ext2 superblock starts 1024 bytes in; its magic is 56 bytes into it.
 const EXT2_MAGIC_OFFSET: u64 = 1024 + 56;
 const EXT2_MAGIC: [u8; 2] = [0x53, 0xef];
+
+// How long find_hvc0 waits for the hvc0 tty: 50 looks, 100 ms apart.
+const HVC0_POLLS: u32 = 50;
+const HVC0_POLL_INTERVAL: Duration = Duration::from_millis(100);
+// Slow enough not to bury the console log if the shell keeps dying.
+const SHELL_RESTART_DELAY: Duration = Duration::from_secs(5);
+
+const PAGE_SIZE: usize = 4096;
+// mmio_bench's register: 32 bits.
+const REGISTER_SIZE: usize = 4;
+// The untimed reads mmio_bench makes before it times any (a warm-up).
+const MMIO_WARMUP_READS: usize = 100;
+
+const NANOS_PER_MICRO: u64 = 1000;
+const MILLIS_PER_SECOND: f64 = 1e3;
+const BYTES_PER_KIB: usize = 1024;
+const KIB_PER_MIB: usize = 1024;
+const BYTES_PER_MIB: usize = BYTES_PER_KIB * KIB_PER_MIB;
+const BYTES_PER_MB: f64 = 1e6;
+
+// The period of blk_bench's fill pattern: a prime, so the pattern does not
+// repeat at a power-of-two offset such as a sector or a block.
+const FILL_PATTERN_PERIOD: usize = 251;
+// Written to /proc/sys/vm/drop_caches: free the page cache and the
+// reclaimable slab objects (Linux's Documentation/admin-guide/sysctl/vm.rst).
+const DROP_ALL_CACHES: &str = "3\n";
 
 fn kmsg(line: &str) {
     if let Ok(mut f) = OpenOptions::new().write(true).open("/dev/kmsg") {
@@ -206,7 +244,207 @@ fn switch_to_disk() {
     mount("sysfs", "/sys");
 }
 
+// The gaps between successive reads, summarised in the same form as
+// hsm_probe's timed mode so the two read alike.
+fn report_gaps(marker: &str, read_times: &[Instant]) {
+    let mut gaps: Vec<u64> =
+        read_times.windows(2).map(|w| w[1].duration_since(w[0]).as_nanos() as u64).collect();
+    let total: u64 = gaps.iter().sum();
+    gaps.sort_unstable();
+    let percentile = |p: usize| gaps[(gaps.len() - 1) * p / 100];
+    println!(
+        "{} n={} gaps={} total_us={} mean_ns={} p50_ns={} p99_ns={} min_ns={} max_ns={}",
+        marker,
+        read_times.len(),
+        gaps.len(),
+        total / NANOS_PER_MICRO,
+        total / gaps.len() as u64,
+        percentile(50),
+        percentile(99),
+        gaps[0],
+        gaps[gaps.len() - 1]
+    );
+}
+
+fn mmio_bench(path: &str, offset: usize, count: usize) -> Result<(), String> {
+    if count < 2 || offset % REGISTER_SIZE != 0 || offset >= PAGE_SIZE {
+        return Err("needs N >= 2 and a 4-byte-aligned OFFSET in the first page".into());
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("open {}: {}", path, e))?;
+    let page = map_first_page(&file, path)?;
+    let register = (page as *const u8).wrapping_add(offset) as *const u32;
+    // SAFETY: register lies aligned inside the page mapped above (offset is
+    // checked to be below PAGE_SIZE and a multiple of REGISTER_SIZE), which
+    // stays mapped until unmap_page below.
+    let read_times = unsafe { time_reads(register, count) };
+    unmap_page(page, path)?;
+    report_gaps("UOS_MMIO_BENCH", &read_times);
+    Ok(())
+}
+
+// Maps the first page of `file`, at `path`, shared and read-only.
+fn map_first_page(file: &File, path: &str) -> Result<*mut libc::c_void, String> {
+    // SAFETY: mmap takes no Rust references: it maps one fresh page of the
+    // file, shared and read-only, at an address the kernel chooses.
+    let page = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            PAGE_SIZE,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            std::os::unix::io::AsRawFd::as_raw_fd(file),
+            0,
+        )
+    };
+    if page == libc::MAP_FAILED {
+        return Err(format!("mmap {}: {}", path, std::io::Error::last_os_error()));
+    }
+    Ok(page)
+}
+
+fn unmap_page(page: *mut libc::c_void, path: &str) -> Result<(), String> {
+    // SAFETY: page is a mapping map_first_page made, of PAGE_SIZE bytes, and
+    // nothing reads through it after this.
+    if unsafe { libc::munmap(page, PAGE_SIZE) } != 0 {
+        return Err(format!("munmap {}: {}", path, std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+// Reads `register` MMIO_WARMUP_READS times untimed, then `count` times,
+// and returns when each of those reads came back.
+//
+// # Safety
+//
+// `register` must be aligned and inside a mapping that lives for the call.
+unsafe fn time_reads(register: *const u32, count: usize) -> Vec<Instant> {
+    let read = || {
+        // SAFETY: as the caller promises; volatile, because each read is a
+        // device access crosvm serves.
+        unsafe { std::ptr::read_volatile(register) }
+    };
+    for _ in 0..MMIO_WARMUP_READS {
+        read();
+    }
+    let mut read_times = Vec::with_capacity(count);
+    for _ in 0..count {
+        read();
+        read_times.push(Instant::now());
+    }
+    read_times
+}
+
+fn blk_bench(mib: usize, block_kib: usize) -> Result<(), String> {
+    if mib == 0 || block_kib == 0 || (mib * KIB_PER_MIB) % block_kib != 0 {
+        return Err("needs MIB > 0 and a BLOCK_KIB that divides it".into());
+    }
+    if !make_disk_node() {
+        return Err(format!("no {}", DISK));
+    }
+    let block = fill_pattern(block_kib * BYTES_PER_KIB);
+    let blocks = mib * KIB_PER_MIB / block_kib;
+    let bytes = mib * BYTES_PER_MIB;
+    let megabytes_per_second = |seconds: f64| bytes as f64 / seconds / BYTES_PER_MB;
+
+    let write_seconds = time_disk_write(&block, blocks)?;
+    drop_caches()?;
+    let mut disk = File::open(DISK).map_err(|e| format!("open {}: {}", DISK, e))?;
+    let read_seconds = time_disk_read(&mut disk, &block, blocks)?;
+    println!(
+        "UOS_BLK_BENCH bytes={} block={} write_ms={:.1} write_MBps={:.2} read_ms={:.1} read_MBps={:.2}",
+        bytes,
+        block.len(),
+        write_seconds * MILLIS_PER_SECOND,
+        megabytes_per_second(write_seconds),
+        read_seconds * MILLIS_PER_SECOND,
+        megabytes_per_second(read_seconds)
+    );
+    Ok(())
+}
+
+fn fill_pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % FILL_PATTERN_PERIOD) as u8).collect()
+}
+
+// Writes `block` `blocks` times to the start of the disk and syncs it;
+// returns how long that took, in seconds.
+fn time_disk_write(block: &[u8], blocks: usize) -> Result<f64, String> {
+    let mut disk =
+        OpenOptions::new().write(true).open(DISK).map_err(|e| format!("open {}: {}", DISK, e))?;
+    let start = Instant::now();
+    for _ in 0..blocks {
+        disk.write_all(block).map_err(|e| format!("write: {}", e))?;
+    }
+    disk.sync_data().map_err(|e| format!("fdatasync: {}", e))?;
+    Ok(start.elapsed().as_secs_f64())
+}
+
+// Syncs and drops the page cache, so that the disk is read from the device.
+fn drop_caches() -> Result<(), String> {
+    // SAFETY: sync takes no arguments.
+    unsafe { libc::sync() };
+    fs::write("/proc/sys/vm/drop_caches", DROP_ALL_CACHES)
+        .map_err(|e| format!("drop_caches: {}", e))
+}
+
+// Reads `blocks` blocks back from `disk`, checking that the first is
+// `block`; returns how long that took, in seconds.
+fn time_disk_read(disk: &mut File, block: &[u8], blocks: usize) -> Result<f64, String> {
+    let mut read_back = vec![0u8; block.len()];
+    let start = Instant::now();
+    for i in 0..blocks {
+        disk.read_exact(&mut read_back).map_err(|e| format!("read: {}", e))?;
+        if i == 0 && read_back != block {
+            return Err("the first block read back differs from what was written".into());
+        }
+    }
+    Ok(start.elapsed().as_secs_f64())
+}
+
+// A hexadecimal register offset, with or without "0x". One that does not
+// parse is usize::MAX, which mmio_bench refuses as outside the first page.
+fn parse_hex_offset(text: &str) -> usize {
+    usize::from_str_radix(text.trim_start_matches("0x"), 16).unwrap_or(usize::MAX)
+}
+
+// Runs a benchmark when the shell starts /init with arguments; PID 1 gets
+// none from the kernel.
+fn bench(args: &[String]) -> Option<i32> {
+    let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
+    let result = match arg(1) {
+        "mmio-bench" => {
+            // /init mmio-bench PATH OFFSET N
+            let resource_path = arg(2);
+            let register_offset = parse_hex_offset(arg(3));
+            let read_count = arg(4).parse().unwrap_or(0);
+            mmio_bench(resource_path, register_offset, read_count)
+        }
+        "blk-bench" => {
+            // /init blk-bench MIB BLOCK_KIB
+            let total_mib = arg(2).parse().unwrap_or(0);
+            let block_kib = arg(3).parse().unwrap_or(0);
+            blk_bench(total_mib, block_kib)
+        }
+        _ => return None,
+    };
+    Some(match result {
+        Ok(()) => 0,
+        Err(e) => {
+            println!("UOS_BENCH_FAILED {}", e);
+            1
+        }
+    })
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = bench(&args) {
+        std::process::exit(code);
+    }
     kmsg("running");
     mount("proc", "/proc");
     mount("sysfs", "/sys");
@@ -231,12 +469,6 @@ fn main() {
         thread::sleep(SHELL_RESTART_DELAY);
     }
 }
-
-// How long find_hvc0 waits for the hvc0 tty: 50 looks, 100 ms apart.
-const HVC0_POLLS: u32 = 50;
-const HVC0_POLL_INTERVAL: Duration = Duration::from_millis(100);
-// Slow enough not to bury the console log if the shell keeps dying.
-const SHELL_RESTART_DELAY: Duration = Duration::from_secs(5);
 
 // hvc0, if the kernel registered a virtio console. Its PCI probe runs
 // before init, but the tty may follow shortly, so wait a little for it.

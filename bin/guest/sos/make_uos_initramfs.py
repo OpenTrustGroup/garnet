@@ -16,7 +16,7 @@ The user VM needs a shell and nothing else. This packs:
                            stripped
   /lib64                   a link to /lib, where glibc's loader looks
   /bin/<applet>            links for the shell's common applets
-  /dev/console, /dev/kmsg, nodes, as the kernel has no devtmpfs
+  /dev/console, /dev/kmsg, /dev/null, nodes, as the kernel has no devtmpfs
   /dev/hvc0
   /proc, /sys              mount points
 
@@ -153,6 +153,9 @@ def build(init, busybox, libdirs, objcopy, inputs):
     # so making it ttyS0 (4:64) puts init and the shell on crosvm's UART.
     out['dev/console'] = (stat.S_IFCHR | 0o600, 4, 64, b'')
     out['dev/kmsg'] = (stat.S_IFCHR | 0o644, 1, 11, b'')
+    # Anything that discards output opens this: init's helpers do, and so
+    # does Rust's Stdio::null().
+    out['dev/null'] = (stat.S_IFCHR | 0o666, 1, 3, b'')
     # The first virtio console (229:0), where init puts the shell when
     # crosvm gives the user VM one.
     out['dev/hvc0'] = (stat.S_IFCHR | 0o600, 229, 0, b'')

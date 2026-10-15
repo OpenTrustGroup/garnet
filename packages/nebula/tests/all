@@ -1,6 +1,7 @@
 {
     "imports": [
         "garnet/packages/tests/guest",
+        "garnet/packages/tests/littlefs",
         "garnet/packages/nebula/tests/keymaster_ut",
         "garnet/packages/nebula/tests/leak_test",
         "garnet/packages/nebula/tests/libc",

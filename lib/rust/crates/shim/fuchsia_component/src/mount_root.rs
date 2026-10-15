@@ -472,7 +472,7 @@ where
     match op {
         ZXRIO_CLOSE => {
             message.data.clear();
-            message.arg = zx::Status::OK.into_raw();
+            message.arg = close_node(node).into_raw();
             action.done = true;
         }
         ZXRIO_CLONE | ZXRIO_OPEN => {
@@ -918,6 +918,35 @@ fn fdio_protocol_for_node(node: &ModernNode) -> u32 {
     match node {
         ModernNode::Directory(_) => FDIO_PROTOCOL_DIRECTORY,
         ModernNode::File(_) => FDIO_PROTOCOL_FILE,
+    }
+}
+
+/// Closes the modern node behind a legacy ZXRIO_CLOSE, and answers with its status.
+///
+/// fuchsia.io's Close is where a filesystem finishes a file: fxfs writes the
+/// file's cached data back there and replies once it is on disk, and a modern
+/// fdio client waits for that reply. Only replying OK and dropping the channel
+/// left the write-back to a background task the filesystem cancels on
+/// unmount, so a file closed just before an unmount lost what had not been
+/// flushed yet -- all of it, for a file closed within the 20 s flush period
+/// (OT-268).
+fn close_node(node: Option<&ModernNode>) -> zx::Status {
+    #[cfg(not(fxfs_mount_root_bridge))]
+    {
+        let _ = node;
+        return zx::Status::OK;
+    }
+    #[cfg(fxfs_mount_root_bridge)]
+    match node {
+        Some(ModernNode::File(file)) => match bridge_block_on(file.close()) {
+            Ok(status) => zx::Status::from_raw(status),
+            Err(error) => fidl_error_status(error),
+        },
+        Some(ModernNode::Directory(directory)) => match bridge_block_on(directory.close()) {
+            Ok(status) => zx::Status::from_raw(status),
+            Err(error) => fidl_error_status(error),
+        },
+        None => zx::Status::OK,
     }
 }
 

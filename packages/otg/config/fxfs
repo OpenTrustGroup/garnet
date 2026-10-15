@@ -2,6 +2,7 @@
     "packages": {
         "debug_test_package": "//garnet/lib/rust/crates/debug:debug_test_package",
         "fxfs_lib_test_package": "//garnet/lib/rust/crates/fxfs:fxfs_lib_test_package",
+        "fxfs_mount_tests": "//garnet/lib/rust/crates/fxfs/tests/mount:fxfs_mount_tests",
         "interval_tree_test_package": "//garnet/lib/rust/crates/interval_tree:interval_tree_test_package",
         "modern_vfs_tests": "//garnet/bin/rust_smoke:modern_vfs_tests",
         "remote_block_device_test_package": "//garnet/lib/rust/crates/storage/block_client:remote_block_device_test_package",

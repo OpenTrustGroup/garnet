@@ -1,0 +1,5 @@
+{
+    "packages": {
+        "littlefs_tests": "//garnet/lib/littlefs/tests:littlefs_tests"
+    }
+}

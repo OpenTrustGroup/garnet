@@ -106,6 +106,9 @@ class VnodeDir : public VnodeLittleFs {
                            lfs_t* lfs,
                            fbl::String path);
   zx_status_t PopulateLittleFsDirsLocked() __TA_REQUIRES(mutex_);
+  // Reads this directory's entries from disk the first time anything needs
+  // them -- an open, a lookup of a name in it, a listing.
+  zx_status_t EnsurePopulatedLocked() __TA_REQUIRES(mutex_);
   zx_status_t CreateDirectory(fbl::RefPtr<fs::Vnode>* out,
                               fbl::StringPiece name,
                               uint32_t mode);
@@ -136,5 +139,9 @@ class VnodeDir : public VnodeLittleFs {
 
   uint64_t next_node_id_ __TA_GUARDED(mutex_) = kDotId + 1;
   EntryList entries_ __TA_GUARDED(mutex_);
+  // Whether entries_ holds what is on disk. An empty list is not the same:
+  // the directory may be empty, or a create may have added the only entry
+  // known so far.
+  bool populated_ __TA_GUARDED(mutex_) = false;
 };
 }  // namespace littlefs

@@ -4,6 +4,7 @@
 #include <fbl/auto_lock.h>
 #include <algorithm>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <zircon/device/vfs.h>
 #include <fs/vfs.h>
@@ -110,6 +111,16 @@ zx_status_t VnodeLittleFs::Getattr(vnattr_t* attr) {
 zx_status_t VnodeLittleFs::Ioctl(uint32_t op, const void* in_buf, size_t in_len,
                                 void* out_buf, size_t out_len,
                                 size_t* out_actual) {
+  if (op == IOCTL_VFS_UNMOUNT_FS) {
+    // The VFS has uninstalled its mounts and hands the unmount to the
+    // filesystem, as minfs does. littlefs writes through on every sync and
+    // close, so there is nothing left to flush: unmount and exit, which
+    // closes the block device's FIFO so the device can be mounted again.
+    // Without this the server outlived its unmount and kept the device.
+    FXL_LOG(INFO) << "littlefs: unmounting";
+    lfs_unmount(lfs_);
+    exit(0);
+  }
   if (op != IOCTL_VFS_QUERY_FS) {
     return fs::Vnode::Ioctl(op, in_buf, in_len, out_buf, out_len, out_actual);
   }
@@ -155,25 +166,38 @@ zx_status_t VnodeLittleFs::Ioctl(uint32_t op, const void* in_buf, size_t in_len,
 
 bool VnodeDir::IsEmpty() {
   fbl::AutoLock lock(&mutex_);
+  if (EnsurePopulatedLocked() != ZX_OK)
+    return false;  // unknown: never let it be removed as empty
   return entries_.is_empty();
+}
+
+zx_status_t VnodeDir::EnsurePopulatedLocked() {
+  if (populated_)
+    return ZX_OK;
+  zx_status_t status = PopulateLittleFsDirsLocked();
+  if (status == ZX_OK)
+    populated_ = true;
+  return status;
 }
 
 zx_status_t VnodeDir::Open(uint32_t flags, fbl::RefPtr<Vnode>* out_redirect) {
   FXL_VLOG(1) << "Dir Open, path=" << path_.data() << ", flags=0x" << std::hex
               << flags;
   fbl::AutoLock lock(&mutex_);
-
-  if (entries_.is_empty())
-    return PopulateLittleFsDirsLocked();
-
-  return ZX_OK;
+  return EnsurePopulatedLocked();
 }
 
+// A lookup must not depend on the directory having been opened first: a path
+// walk opens only its last component, so /data/guest/kernel looks "kernel" up
+// in a "guest" that nothing may have opened in this mount.
 zx_status_t VnodeDir::Lookup(fbl::RefPtr<fs::Vnode>* out,
                              fbl::StringPiece name) {
   FXL_VLOG(1) << "Dir Lookup, path=" << path_.data()
               << ", name=" << name.data();
   fbl::AutoLock lock(&mutex_);
+  zx_status_t status = EnsurePopulatedLocked();
+  if (status != ZX_OK)
+    return status;
 
   for (const auto& entry : entries_) {
     if (entry.name().ToStringPiece() == name) {
@@ -206,6 +230,10 @@ zx_status_t VnodeDir::Readdir(fs::vdircookie_t* cookie,
   }
 
   fbl::AutoLock lock(&mutex_);
+  if ((r = EnsurePopulatedLocked()) != ZX_OK) {
+    *out_actual = df.BytesFilled();
+    return r;
+  }
 
   for (const auto& entry : entries_) {
     if (cookie->n >= entry.id()) {
@@ -317,7 +345,6 @@ zx_status_t VnodeDir::CreateFile(fbl::RefPtr<fs::Vnode>* out,
   auto path = fbl::String::Concat({path_, "/", name});
   vn->lfs_ = lfs_;
   vn->path_ = std::move(path);
-  AddEntry(fbl::String(name.data(), name.length()), vn);
 
   FXL_VLOG(1) << "CreateFile path=" << vn->path_.data() << ", mode=0x" << std::hex
                 << mode;
@@ -328,6 +355,8 @@ zx_status_t VnodeDir::CreateFile(fbl::RefPtr<fs::Vnode>* out,
   if (status != ZX_OK) {
     return status;
   }
+  // Only a file that now exists on disk is listed.
+  AddEntry(fbl::String(name.data(), name.length()), vn);
 
   *out = fbl::move(redirect);
   return ZX_OK;
@@ -446,6 +475,7 @@ zx_status_t VnodeDir::RemoveEntry(fbl::StringPiece name) {
 void VnodeDir::RemoveAllEntries() {
   fbl::AutoLock lock(&mutex_);
   entries_.clear();
+  populated_ = false;  // read again, under the new paths, when next needed
 }
 
 zx_status_t VnodeDir::Alloc(fbl::RefPtr<VnodeDir>* out,

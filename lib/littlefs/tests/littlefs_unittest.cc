@@ -243,6 +243,23 @@ TEST_F(LittleFsTest, ListingSeesFilesCreatedInTheSameMount) {
   EXPECT_EQ(stat(Path("d/f39").c_str(), &st), 0);
 }
 
+// More entries than one readdir reply holds: every one must be listed, and a
+// directory emptied file by file must then be removable (rm -r does both).
+TEST_F(LittleFsTest, ListsAndEmptiesALargeDirectory) {
+  ASSERT_EQ(mkdir(Path("many").c_str(), 0755), 0);
+  for (int i = 0; i < 200; i++) {
+    ASSERT_NO_FATAL_FAILURE(WriteFile("many/file-number-" + std::to_string(i), "x"));
+  }
+  EXPECT_EQ(List("many").size(), 200u);
+  ASSERT_NO_FATAL_FAILURE(Remount());
+  EXPECT_EQ(List("many").size(), 200u);
+  for (const auto& name : List("many")) {
+    EXPECT_EQ(unlink(Path("many/" + name).c_str()), 0) << name;
+  }
+  EXPECT_EQ(List("many").size(), 0u);
+  EXPECT_EQ(rmdir(Path("many").c_str()), 0);
+}
+
 // A filesystem in the production format -- 4 KiB blocks, as the BSP ships
 // nbl_data -- made here with littlefs itself, then mounted by the server:
 // the dev line's server takes its block size from the superblock, so it must

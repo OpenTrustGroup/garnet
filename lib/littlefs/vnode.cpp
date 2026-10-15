@@ -247,8 +247,13 @@ zx_status_t VnodeDir::Readdir(fs::vdircookie_t* cookie,
 
     if ((r = df.Next(entry.name().ToStringPiece(),
                      VTYPE_TO_DTYPE(attr.mode))) != ZX_OK) {
+      // The reply is full: return what it holds, and the next call carries on
+      // from the cookie, as minfs does. Failing here lost the whole reply, so
+      // a directory with more entries than one reply holds listed nothing,
+      // and rm -r could not empty it. Only a reply too small for even one
+      // entry is an error.
       *out_actual = df.BytesFilled();
-      return r;
+      return *out_actual > 0 ? ZX_OK : r;
     }
     cookie->n = entry.id();
   }

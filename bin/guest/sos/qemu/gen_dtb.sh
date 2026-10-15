@@ -15,4 +15,7 @@ dtb_path="${1}"
 
 mkdir -p "$(dirname ${dtb_path})"
 
-dtc -o ${dtb_path} -S 4096 ${dts_path}
+# -@ keeps the labels in /__symbols__: on hardware vmm finds the guest's GIC ITS
+# through the "its" symbol (get_its_paddr), and without it the ITS is not
+# emulated and the guest faults on its first ITS register access.
+dtc -@ -o ${dtb_path} -S 4096 ${dts_path}

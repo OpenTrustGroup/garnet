@@ -11,8 +11,13 @@ executable("littlefs_unittests") {
     "littlefs_unittest.cc",
   ]
 
+  # The test drives littlefs itself too; lfs_config has lock/unlock members
+  # only under this define, which //third_party/littlefs is built with.
+  defines = [ "LFS_THREADSAFE" ]
+
   deps = [
     "//third_party/googletest:gtest_main",
+    "//third_party/littlefs",
     "//zircon/public/lib/fdio",
     "//zircon/public/lib/fs-management",
   ]

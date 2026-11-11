@@ -485,6 +485,46 @@ zx_status_t Guest::CreateMapping(TrapType type,
   return ZX_OK;
 }
 
+zx_status_t Guest::map_ipa_pa(uintptr_t gpaddr, uintptr_t size)
+{
+  zx::resource root_resource;
+  zx_status_t status = get_root_resource(&root_resource);
+  if (status != ZX_OK) {
+          FXL_LOG(ERROR) << "Failed to get root resource " << status;
+          return status;
+  }
+
+  zx::vmo vmo;
+  status = zx_vmo_create_physical(root_resource.get(), gpaddr, size,
+                            vmo.reset_and_get_address());
+  if (status != ZX_OK) {
+          FXL_LOG(ERROR) << "dynamic, Failed to create physical VMO " << status;
+          return status;
+  }
+
+  status = vmo.set_cache_policy(ZX_CACHE_POLICY_CACHED);
+  if (status != ZX_OK) {
+    FXL_LOG(ERROR) << "Failed to set cache policy on VMO: " << status;
+    return status;
+  }
+
+  uintptr_t addr; // The addr value is the same as spec.gpa_base after zx_vmar_map
+  status = zx_vmar_map(vmar_,
+                  ZX_VM_FLAG_PERM_READ | ZX_VM_FLAG_PERM_WRITE |
+                  ZX_VM_FLAG_PERM_EXECUTE | ZX_VM_FLAG_SPECIFIC |
+                  ZX_VM_FLAG_MAP_CONTIGUOUS,
+                  gpaddr, vmo.get(), 0, size, &addr);
+  if (status != ZX_OK) {
+          FXL_LOG(ERROR) << "dynamic, Failed to map guest physical memory " << status;
+          return -1;
+  }
+  FXL_LOG(INFO) << "dynamic, map ipa pa gpaddr " << std::hex << gpaddr
+                << " size " << std::hex << size
+                << " status " << status;
+
+  return ZX_OK;
+}
+
 zx_status_t Guest::MapPhysicalMemory(uintptr_t gpaddr,
                                      std::vector<uintptr_t>& page_list,
                                      bool writeable) {
@@ -618,6 +658,17 @@ zx_status_t Guest::ReserveGpaRange(uintptr_t gpaddr,
   return ZX_OK;
 }
 
+zx_status_t Guest::NotifyExtraGpaRange(uint64_t gpa_base, uint64_t size) {
+  zx_status_t status = ZX_OK;
+  for (auto& listener : extra_gpa_range_listeners_) {
+    zx_status_t ret = listener(gpa_base, size);
+    if (ret != ZX_OK && status == ZX_OK) {
+      status = ret;
+    }
+  }
+  return status;
+}
+
 bool Guest::ContainsGpaRange(const GpaRange* range,
                              uintptr_t gpaddr,
                              size_t size) const {
@@ -741,6 +792,8 @@ void Guest::RegisterVhmRequestHandler(VhmRequestHandler* handler) {
 #define HC_HEART_BEAT 0xB0000015
 #define HC_GUEST_KTRACE_SNAPSHORT_CTL 0xB0000016
 #define HC_GUEST_PATCH_DEVICE_TREE_MD 0xB0000017
+#define HC_GUEST_UNMAP_STAGE2_MEM 0xB000001A
+#define HC_GUEST_MAP_STAGE2_MEM 0xB000001B
 #define HC_GUEST_STOP_I2C_DMA 0xB0000101
 #define GUEST_IPC_REQUEST     0xFFFF0000
 
@@ -1125,6 +1178,20 @@ zx_status_t Guest::HandleGuestCall(zx_vcpu_state_t* state) {
       ioctl_grt_monitor_send_data(fd, &data);
 
       close(fd);
+      break;
+    }
+    case HC_GUEST_UNMAP_STAGE2_MEM: {
+      uintptr_t base_addr = (uintptr_t)arg1;
+      size_t size = (size_t)arg2;
+      UnmapPhysicalMemory(base_addr, size);
+
+      break;
+    }
+    case HC_GUEST_MAP_STAGE2_MEM: {
+      uintptr_t base_addr = (uintptr_t)arg1;
+      size_t size = (size_t)arg2;
+      map_ipa_pa(base_addr, size);
+
       break;
     }
     default:

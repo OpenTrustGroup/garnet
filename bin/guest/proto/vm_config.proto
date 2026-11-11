@@ -93,5 +93,4 @@ message VmConfig {
   uint32 schema_version = 31;
   repeated DefaultRegSpec reg_info = 32;
   repeated uint32 gpu_sched_vcpus = 33;
-  bool pvblk_enabled = 34;
 };

@@ -61,12 +61,13 @@ class Utrace {
   //   GetInstanceNoLock can only be called in utrace()
   static std::shared_ptr<Utrace> GetInstanceNoLock() { return pinstance_; }
 
-  zx_status_t TraceMemFromDtb(Guest& guest, uintptr_t guest_phys_base, uint8_t enable);
+  zx_status_t TraceMemFromDtb(Guest& guest, uintptr_t guest_phys_base,
+                              uint8_t enable);
   zx_status_t MapTraceBuf(Guest& guest, bool is_sos);
   zx_status_t PatchTraceDts(Guest& guest, uintptr_t guest_phys_base);
+  zx_status_t PatchNblCoredumpDts(Guest& guest, uintptr_t guest_phys_base);
   zx_status_t SetTraceBufToKernel();
-  zx_status_t SetTraceBufToCpuFreq();
-  zx_vaddr_t GetTraceBuf(uint32_t group);
+  zx_vaddr_t GetTraceBuf(uint32_t group, size_t* buffer_size = nullptr);
 
   void SetTraceMem(uintptr_t paddr, size_t size) {
     trace_mem_pa_ = paddr;

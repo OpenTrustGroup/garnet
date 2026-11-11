@@ -759,7 +759,6 @@ GuestConfigParser::OptionMap GuestConfigParser::GetRootOptionHandlers() {
                    parse_number(&cfg_->balloon_pages_threshold_));
   handlers.emplace("display", parse_display(&cfg_->display_));
   handlers.emplace("block-wait", set_flag(&cfg_->block_wait_, true));
-  handlers.emplace("pvblk-enabled", set_flag(&cfg_->pvblk_enabled_, true));
   handlers.emplace("gic", parse_gic(&cfg_->gic_version_));
   handlers.emplace("vmem", parse_vmem(&cfg_->vmem_spec_));
   handlers.emplace("device-tree", parse_device_tree(&cfg_->dtb_spec_));
@@ -801,6 +800,7 @@ GuestConfigParser::OptionMap GuestConfigParser::GetRootOptionHandlers() {
   handlers.emplace("cmdq-irqs", parse_vgic_irq(&cfg_->cmdq_irqs_));
   handlers.emplace("vtee-notifier-irq", parse_irq(&cfg_->vtee_notifier_irq_));
   handlers.emplace("nbl-trace-mem-enable", parse_number(&cfg_->nbl_trace_mem_enable_));
+  handlers.emplace("nbl-coredump-irq", parse_number(&cfg_->nbl_coredump_irq_));
   handlers.emplace("sos-wdt-timeout", parse_number(&cfg_->sos_wdt_timeout_));
   handlers.emplace("crossvm-times", parse_timesout_u32(&cfg_->crossvm_times_));
   handlers.emplace("arbiter-gpu-vcpus", parse_array_u32(&cfg_->arbiter_gpu_.vcpus));
@@ -1017,6 +1017,7 @@ zx_status_t GuestConfigParser::ParseProductConfigFromLua(const std::string& cfg_
     .addFunction("setVmem", &GuestConfig::setProductVmem)
     .addFunction("setVmemAuto", &GuestConfig::setVmemAuto)
     .addFunction("setDeviceTree", &GuestConfig::setDeviceTree)
+    .addFunction("setNbltraceMemEnable", &GuestConfig::setNbltraceMemEnable)
     .addFunction("setProductSpec", &GuestConfig::setProductSpec)
     .addFunction("addRegAccess", &GuestConfig::addRegAccess)
     .endClass();
@@ -1214,12 +1215,12 @@ zx_status_t GuestConfigParser::ParseConfigFromLua(const std::string& cfg_path, G
     .addFunction("setTipcVqNotifierIrq", &GuestConfig::setTipcVqNotifierIrq)
     .addFunction("setVhmIrq", &GuestConfig::setVhmIrq)
     .addFunction("setGuestReservedMemory", &GuestConfig::setGuestReservedMemory)
-    .addFunction("setPvblkEnabled", &GuestConfig::setPvblkEnabled)
     .addFunction("setCpufreq", &GuestConfig::setCpufreq)
     .addFunction("setVsmmu", &GuestConfig::setVsmmu)
     .addFunction("setCmdqIrqs", &GuestConfig::setCmdqIrqs)
     .addFunction("setMonitorSpec", &GuestConfig::setMonitorSpec)
     .addFunction("setNbltraceMemEnable", &GuestConfig::setNbltraceMemEnable)
+    .addFunction("setNblCoredumpIrq", &GuestConfig::setNblCoredumpIrq)
     .addFunction("setMemController", &GuestConfig::setMemController)
     .addFunction("setArbiterGpuEnable", &GuestConfig::setArbiterGpuEnable)
     .addFunction("setArbiterGpuRegion", &GuestConfig::setArbiterGpuRegion)
@@ -1278,8 +1279,9 @@ uint64_t GuestConfig::phys_size() const {
 }
 
 /*
- * "ipc-mbox" "sched-irq" "dump-irq" "tipc-vq-notifier-irq" "vhm-irq"
+ * "ipc-mbox" "sched-irq" "dump-irq" "tipc-vq-notifier-irq"
  * is virtual interrupt, Do not allow set passthrough.
+ * "vhm-irq" is a physical passthrough interrupt.
  * */
 void GuestConfig::ConfigCheck() {
   auto& irqs = vgic_spec_.irqs;
@@ -1327,9 +1329,9 @@ void GuestConfig::ConfigCheck() {
     FXL_CHECK(movable == irqs_movable.end()) << "tipc-vq-notifier-irq can not set movable:"
               << tipc_vq_notifier_irq_;
   }
-  {
+  if (vhm_irq_) {
     auto irq = std::find(irqs.begin(), irqs.end(), vhm_irq_);
-    FXL_CHECK(irq == irqs.end()) << "vhm-irq can not set passthrough:" << vhm_irq_;
+    FXL_CHECK(irq != irqs.end()) << "vhm-irq must set passthrough:" << vhm_irq_;
 
     auto movable = std::find(irqs_movable.begin(), irqs_movable.end(), vhm_irq_);
     FXL_CHECK(movable == irqs_movable.end()) << "vhm-irq can not set movable:" << vhm_irq_;

@@ -40,6 +40,7 @@
 #include <trusty_syscalls.h>
 #include <lib/zx/vmar.h>
 #include "garnet/lib/block_locator/block_locator.h"
+#include "garnet/bin/guest/crash_dump.h"
 #include "garnet/bin/guest/watchdog_bootstrap.h"
 #include "lib/fxl/files/file.h"
 #include "lib/fxl/files/unique_fd.h"
@@ -78,9 +79,8 @@ static zx_status_t get_root_resource(zx::resource* resource) {
 }
 
 static bool should_use_pvblk_for_guest(const GuestFeatures& features,
-                                       const GuestConfig& cfg,
                                        int32_t vmid) {
-  return features.pvblk_enabled() && cfg.pvblk_enabled() &&
+  return features.pvblk_enabled() &&
          (machina::IsSosVmid(vmid) || machina::IsAlpsVmid(vmid) ||
           machina::IsTboxVmid(vmid));
 }
@@ -356,46 +356,33 @@ static std::vector<int> get_reserve_memory_multi(void* dtb,
   return find_resv_mem_nodes_with_string(dtb, suffix, true);
 }
 
-static zx_status_t probe_guest_reserved_memory(void* dtb,
-                                               uint64_t* base,
-                                               uint64_t* size) {
-  uint64_t rk1_base, rk1_size;
-  zx_status_t status = ZX_ERR_BAD_STATE;
+struct GuestReservedMemoryRegion {
+  int node_offset;
+  uint64_t base;
+  uint64_t size;
+};
 
-  int gz_guest_off1 = get_reserve_memory(dtb, "gz-guest-rk1");
-  if (gz_guest_off1 > 0) {
-    fdt_getprop_cells_u64(dtb, gz_guest_off1, "reg", 2, &rk1_base, &rk1_size);
+static zx_status_t probe_guest_reserved_memory(
+    void* dtb, std::vector<GuestReservedMemoryRegion>* regions) {
+  const char* const region_names[] = {"gz-guest-rk0", "gz-guest-rk1"};
+  for (const char* region_name : region_names) {
+    int node_offset = get_reserve_memory(dtb, region_name);
+    if (node_offset <= 0) {
+      continue;
+    }
+
+    GuestReservedMemoryRegion region = {node_offset, 0, 0};
+    if (fdt_getprop_cells_u64(dtb, node_offset, "reg", 2, &region.base,
+                              &region.size) < 0) {
+      FXL_LOG(ERROR) << "Failed to read reserved memory region " << region_name;
+      return ZX_ERR_IO_DATA_INTEGRITY;
+    }
+    FXL_LOG(INFO) << "Guest reserved memory " << region_name << ": base=0x"
+                  << std::hex << region.base << ", size=0x" << region.size;
+    regions->push_back(region);
   }
 
-  uint64_t rk0_base, rk0_size;
-  int gz_guest_off0 = get_reserve_memory(dtb, "gz-guest-rk0");
-  if (gz_guest_off0 > 0) {
-    fdt_getprop_cells_u64(dtb, gz_guest_off0, "reg", 2, &rk0_base, &rk0_size);
-  }
-
-  if ((gz_guest_off1 > 0) && (gz_guest_off0 > 0)) {
-    FXL_CHECK(rk0_base + rk0_size == rk1_base)
-        << "guest reserved memory is not contiguous";
-    *base = rk0_base;
-    *size = rk0_size + rk1_size;
-  } else if (gz_guest_off1 > 0) {
-    *base = rk1_base;
-    *size = rk1_size;
-  } else if (gz_guest_off0 > 0) {
-    *base = rk0_base;
-    *size = rk0_size;
-  }
-
-  if (gz_guest_off1 > 0) {
-    fdt_del_node(dtb, gz_guest_off1);
-    status = ZX_OK;
-  }
-  if (gz_guest_off0 > 0) {
-    fdt_del_node(dtb, gz_guest_off0);
-    status = ZX_OK;
-  }
-
-  return status;
+  return regions->empty() ? ZX_ERR_NOT_FOUND : ZX_OK;
 }
 
 static bool is_qemu_platform() {
@@ -570,22 +557,29 @@ static zx_status_t create_acrn_vhm_node(const machina::Guest& guest,
   int reserved_mem_offset = fdt_path_offset(dtb, "/reserved-memory");
   check_status(ret, "reserved_mem_offset");
 
-  int guest_mem_offset =
-      fdt_add_subnode(dtb, reserved_mem_offset, "acrn_guest_memory");
-  check_status(guest_mem_offset, "acrn_guest_memory");
+  std::vector<GuestReservedMemoryRegion> guest_regions;
+  if (probe_guest_reserved_memory(dtb, &guest_regions) == ZX_OK) {
+    for (const auto& region : guest_regions) {
+      ret = fdt_setprop_string(dtb, region.node_offset, "compatible",
+                               "nbl,guest-memory");
+      check_status(ret, "compatible");
 
-  ret = fdt_setprop_string(dtb, guest_mem_offset, "compatible",
-                           "nbl,guest-memory");
-  check_status(ret, "compatible");
-
-  ret = fdt_setprop(dtb, guest_mem_offset, "no_map", nullptr, 0);
-  check_status(ret, "no-map");
-
-  uint64_t base, size;
-  if (probe_guest_reserved_memory(dtb, &base, &size) == ZX_OK) {
-    ret = fdt_setprop_cells_u64(dtb, guest_mem_offset, "reg", 2, base, size);
-    check_status(ret, "reg");
+      ret = fdt_delprop(dtb, region.node_offset, "no-map");
+      if (ret < 0 && ret != -FDT_ERR_NOTFOUND)
+        check_status(ret, "no-map");
+    }
   } else {
+    int guest_mem_offset =
+        fdt_add_subnode(dtb, reserved_mem_offset, "acrn_guest_memory");
+    check_status(guest_mem_offset, "acrn_guest_memory");
+
+    ret = fdt_setprop_string(dtb, guest_mem_offset, "compatible",
+                             "nbl,guest-memory");
+    check_status(ret, "compatible");
+
+    ret = fdt_setprop(dtb, guest_mem_offset, "no_map", nullptr, 0);
+    check_status(ret, "no-map");
+
     if (cfg.guest_reserved_memory() != 0) {
       ret = fdt_setprop_u64(dtb, guest_mem_offset, "size",
                             cfg.guest_reserved_memory() * kMegaBytes);
@@ -1243,6 +1237,10 @@ static int nbl_loading_show_task_start(void* ctx) {
   return nbl_loading_show_task(ctx);
 }
 
+static int nbl_crash_dump_task_start(void* args) {
+  return nbl_crash_dump_process(args);
+}
+
 static uint64_t parse_node_address(const std::string& node_path) {
   size_t pos = node_path.rfind('@');
   if (pos == std::string::npos || pos + 1 >= node_path.size()) {
@@ -1538,6 +1536,28 @@ Vmm::Vmm(component::ApplicationContext* app_context)
       mmio_bus_(&guest_, &interrupt_controller_, kMmioIrqVector) {}
 
 Vmm::~Vmm() {
+  if (nbl_loading_show_thread_started_) {
+    nbl_loading_show_stop_event_.signal(0, ZX_USER_SIGNAL_0);
+    int thread_result = 0;
+    int ret = thrd_join(nbl_loading_show_thread_, &thread_result);
+    if (ret != thrd_success) {
+      FXL_LOG(ERROR) << "nbl_trace: failed to join nbl_loading_show thread "
+                     << ret;
+    }
+    nbl_loading_show_thread_started_ = false;
+    nbl_loading_show_stop_event_.reset();
+  }
+  if (nbl_coredump_thread_started_) {
+    nbl_coredump_stop_event_.signal(0, ZX_USER_SIGNAL_0);
+    int thread_result = 0;
+    int ret = thrd_join(nbl_coredump_thread_, &thread_result);
+    if (ret != thrd_success) {
+      FXL_LOG(ERROR) << "nbl_coredump: failed to join nebula_core_dump thread "
+                     << ret;
+    }
+    nbl_coredump_thread_started_ = false;
+    nbl_coredump_stop_event_.reset();
+  }
   FXL_DCHECK(!nested_environment_created_ || shutdown_started_);
   interrupt_controller_.Shutdown();
   guest_.Join();
@@ -1845,54 +1865,133 @@ zx_status_t Vmm::PatchDeviceTree(uint64_t dtb_base, uint64_t size) {
 #endif
 
   ipc_msg_->SetCvmdMem(guest_.cvmd_mem_pa(), guest_.cvmd_mem_size());
+  const bool is_sos = machina::IsSosVmid(guest_.vmid());
+  bool sos_trace_kernel_ready = false;
   auto trace = machina::Utrace::GetInstance();
-  zx_status_t trace_status;
-  if (trace) {
-    trace_status = trace->TraceMemFromDtb(guest_, cfg_.phys_base(),
-                                          cfg_.nbl_trace_mem_enable());
-    if (ZX_OK == trace_status) {
+  if (is_sos) {
+    guest_.SetNblcoredumpIRQ(cfg_.nbl_coredump_irq());
+    if (trace == nullptr) {
+      FXL_LOG(INFO) << "nbl_trace: Utrace instance is unavailable; guest boot "
+                    << "continues without trace";
+    } else {
+      status = trace->TraceMemFromDtb(guest_, cfg_.phys_base(), true);
+      if (status != ZX_OK || trace->pa() == 0 || trace->size() == 0) {
+        FXL_LOG(INFO) << "nbl_trace: SOS trace reservation is unavailable; "
+                      << "guest boot continues: " << status;
+      } else {
+        guest_.SetTraceMem(trace->pa(), trace->size());
       status = trace->MapTraceBuf(guest_, true);
       if (status != ZX_OK) {
-        FXL_LOG(ERROR) << "Trace: Map trace buffer failed! " << status;
-        return status;
+          FXL_LOG(ERROR) << "nbl_trace: failed to map SOS trace buffer: "
+                         << status;
+        } else {
+          status = trace->SetTraceBufToKernel();
+          if (status != ZX_OK) {
+            FXL_LOG(ERROR) << "nbl_trace: failed to set SOS trace buffer to "
+                           << "kernel: " << status;
+          } else {
+            sos_trace_kernel_ready = true;
+            ipc_msg_->set_trace_mem(trace->pa(), trace->size());
+          }
+        }
       }
-
-      status = trace->SetTraceBufToKernel();
-      if (status != ZX_OK) {
-        FXL_LOG(ERROR) << "Trace: Failed to set trace to kernel! " << status;
-        return status;
-      }
-
-      status = trace->SetTraceBufToCpuFreq();
-      if (status != ZX_OK) {
-        FXL_LOG(ERROR) << "Trace: Failed to set trace to cpufreq! " << status;
-        return status;
-      }
-
-      guest_.SetTraceMem(trace->pa(), trace->size());
-    } else {
-      FXL_LOG(INFO) << "May not support nebula_trace!" << status;
-      trace_status = ZX_ERR_NO_RESOURCES;
     }
   } else {
-    FXL_LOG(INFO) << "Do not support nebula_trace!" << status;
-    trace_status = ZX_ERR_NO_RESOURCES;
+    const machina::VmemSpec* trace_vmem = nullptr;
+    for (const auto& vmem : guest_.vmems()) {
+      if (vmem.name == "nbl_trace") {
+        trace_vmem = &vmem;
+        break;
+      }
+    }
+
+    if (trace == nullptr) {
+      FXL_LOG(INFO) << "nbl_trace: Utrace instance is unavailable for vmid="
+                    << guest_.vmid() << "; guest boot continues";
+    } else if (trace_vmem == nullptr || trace_vmem->hpa_base == 0 ||
+               trace_vmem->size == 0) {
+      FXL_LOG(INFO) << "nbl_trace: no nbl_trace Vmem for vmid=" << guest_.vmid()
+                    << "; skipping local trace setup";
+    } else {
+      FXL_LOG(INFO) << "nbl_trace: configuring vmid=" << guest_.vmid()
+                    << " trace_pa=0x" << std::hex << trace_vmem->hpa_base
+                    << " trace_size=0x" << trace_vmem->size;
+      trace->SetTraceMem(trace_vmem->hpa_base, trace_vmem->size);
+      guest_.SetTraceMem(trace->pa(), trace->size());
+      zx_status_t dtb_status = trace->PatchTraceDts(guest_, cfg_.phys_base());
+      if (dtb_status != ZX_OK) {
+        FXL_LOG(ERROR) << "nbl_trace: failed to patch trace DTB for vmid="
+                       << guest_.vmid() << ": " << dtb_status;
+      } else {
+        zx_status_t map_status = trace->MapTraceBuf(guest_, false);
+        if (map_status != ZX_OK) {
+          FXL_LOG(ERROR) << "nbl_trace: failed to map local trace buffer for "
+                         << "vmid=" << guest_.vmid() << ": " << map_status;
+        }
+      }
+    }
   }
 
-  if (ZX_OK == trace_status) {
-    auto args = new top_task_args_t{(machina::Utrace*)&trace};
-    thrd_t thread;
-    int ret = thrd_create_with_name(&thread, nbl_loading_show_task_start, args,
-                                    "nbl_loading_show");
-    if (ret != thrd_success)
-      FXL_LOG(ERROR) << "Failed to create nbl_loading_show thread " << ret;
-
-    ret = thrd_detach(thread);
-    if (ret != thrd_success)
-      FXL_LOG(ERROR) << "Failed to detach balloon thread " << ret;
+  if (is_sos && sos_trace_kernel_ready && !nbl_loading_show_thread_started_) {
+    status = zx::event::create(0, &nbl_loading_show_stop_event_);
+    if (status != ZX_OK) {
+      FXL_LOG(ERROR) << "nbl_trace: failed to create nbl_loading_show stop "
+                     << "event: " << status;
+    } else {
+      FXL_LOG(INFO) << "nbl_trace: starting nbl_loading_show: vmid="
+                    << guest_.vmid() << " trace_pa=0x" << std::hex
+                    << trace->pa() << " trace_size=0x" << trace->size();
+      auto args =
+          new top_task_args_t{trace.get(), nbl_loading_show_stop_event_.get()};
+      int ret = thrd_create_with_name(&nbl_loading_show_thread_,
+                                      nbl_loading_show_task_start, args,
+                                      "nbl_loading_show");
+      if (ret != thrd_success) {
+        FXL_LOG(ERROR) << "nbl_trace: failed to create nbl_loading_show "
+                       << "thread " << ret;
+        delete args;
+        nbl_loading_show_stop_event_.reset();
+      } else {
+        nbl_loading_show_thread_started_ = true;
+        FXL_LOG(INFO) << "nbl_trace: created nbl_loading_show thread";
+      }
+    }
+  } else if (is_sos && nbl_loading_show_thread_started_) {
+    FXL_LOG(INFO) << "nbl_trace: nbl_loading_show thread already started";
   }
-  if (trace_status == ZX_OK)
-    ipc_msg_->set_trace_mem(trace->pa(), trace->size());
+
+  if (is_sos && sos_trace_kernel_ready && cfg_.nbl_coredump_irq() >= 32 &&
+      !nbl_coredump_thread_started_) {
+    status = trace->PatchNblCoredumpDts(guest_, cfg_.phys_base());
+    if (status != ZX_OK) {
+      FXL_LOG(ERROR) << "nbl_coredump: failed to patch device tree: " << status;
+    } else {
+      status = zx::event::create(0, &nbl_coredump_stop_event_);
+      if (status != ZX_OK) {
+        FXL_LOG(ERROR) << "nbl_coredump: failed to create stop event: "
+                       << status;
+      } else {
+        auto args = new nbl_crash_dump_task_args_t{
+            &guest_, nbl_coredump_stop_event_.get()};
+        int ret = thrd_create_with_name(&nbl_coredump_thread_,
+                                        nbl_crash_dump_task_start, args,
+                                        "nebula_core_dump");
+        if (ret != thrd_success) {
+          FXL_LOG(ERROR) << "nbl_coredump: failed to create thread " << ret;
+          delete args;
+          nbl_coredump_stop_event_.reset();
+        } else {
+          nbl_coredump_thread_started_ = true;
+          FXL_LOG(INFO) << "nbl_coredump: created nebula_core_dump thread";
+        }
+      }
+    }
+  } else if (is_sos && nbl_coredump_thread_started_) {
+    FXL_LOG(INFO) << "nbl_coredump: nebula_core_dump thread already started";
+  } else if (is_sos && sos_trace_kernel_ready &&
+             cfg_.nbl_coredump_irq() != 0 && cfg_.nbl_coredump_irq() < 32) {
+    FXL_LOG(ERROR) << "nbl_coredump: invalid IRQ " << cfg_.nbl_coredump_irq();
+  }
 
   status = guest_.SchedMemFromDtb(cfg_.phys_base());
   if (status == ZX_OK) {
@@ -1980,7 +2079,7 @@ zx_status_t Vmm::PatchDeviceTree(uint64_t dtb_base, uint64_t size) {
     }
   }
 
-  if (should_use_pvblk_for_guest(features_, cfg_, guest_.vmid())) {
+  if (should_use_pvblk_for_guest(features_, guest_.vmid())) {
     for (uint32_t i = 0; i < machina::kPvBlockDeviceCount; ++i) {
       if (!pvblk_backend_visible_to_guest(guest_.vmid(), i)) {
         continue;
@@ -1997,9 +2096,6 @@ zx_status_t Vmm::PatchDeviceTree(uint64_t dtb_base, uint64_t size) {
         return status;
       }
     }
-  } else if (cfg_.pvblk_enabled() && !features_.pvblk_enabled()) {
-    FXL_LOG(INFO) << "Skip pvblk nodes for guest=" << guest_.vmid()
-                  << " because the platform pvblk feature is disabled";
   }
 
   status = add_pmu_irq_node(guest_, cfg_);
@@ -2083,14 +2179,12 @@ zx_status_t Vmm::Initialize(virtualization::Config vmm_cfg,
     FXL_LOG(INFO) << "event=vmm_skip_sos_product_config vmid="
                   << zx_log_guest_vmid(user_vmid);
   }
-
   const std::string& pfile = get_product_path(guest_, vmm_cfg, cfg_);
   status = read_guest_cfg(pfile.c_str(), &cfg_);
   if (status != ZX_OK) {
     FXL_LOG(ERROR) << "Failed to read sos config " << status;
     return status;
   }
-
   fxl::UniqueFD alloc_fd(open(kGuestMemoryAllocator, O_RDWR));
   if (!alloc_fd.is_valid()) {
     FXL_LOG(ERROR) << "Failed to open guest memory allocator";
@@ -2137,6 +2231,18 @@ zx_status_t Vmm::Initialize(virtualization::Config vmm_cfg,
     if (ret < 0) {
       FXL_LOG(WARNING) << "Failed to get reserved memory " << vmem.name << ", ignored";
       continue;
+    }
+
+    if (vmem.name == "nbl_trace") {
+      if (resp.addr == 0 || resp.size == 0) {
+        FXL_LOG(WARNING) << "nbl_trace: invalid reservation; ignored";
+        continue;
+      }
+      if (resp.size < NBL_TRACE_MIN_RESERVE_MEM) {
+        FXL_LOG(WARNING) << "nbl_trace: reservation is smaller than the "
+                         << "minimum buffer; ignored";
+        continue;
+      }
     }
 
     auto resv = vmem;
@@ -2356,7 +2462,7 @@ zx_status_t Vmm::Initialize(virtualization::Config vmm_cfg,
   }
 
   if (!is_qemu_platform()) {
-    if (should_use_pvblk_for_guest(features_, cfg_, guest_.vmid())) {
+    if (should_use_pvblk_for_guest(features_, guest_.vmid())) {
       static const uint16_t kUfsLuns[] = {0, 1, 2};
       for (uint32_t index = 0; index < machina::kPvBlockDeviceCount; ++index) {
         if (!pvblk_backend_visible_to_guest(guest_.vmid(), index)) {
@@ -2371,7 +2477,7 @@ zx_status_t Vmm::Initialize(virtualization::Config vmm_cfg,
       }
     }
 
-    if (!should_use_pvblk_for_guest(features_, cfg_, guest_.vmid()) &&
+    if (!should_use_pvblk_for_guest(features_, guest_.vmid()) &&
         features_.mmio_virtio_block_enabled()) {
       status = InitializeMmioVirtioBlock();
       if (status != ZX_OK) {
@@ -2381,7 +2487,7 @@ zx_status_t Vmm::Initialize(virtualization::Config vmm_cfg,
       }
     }
 
-    if (!should_use_pvblk_for_guest(features_, cfg_, guest_.vmid()) &&
+    if (!should_use_pvblk_for_guest(features_, guest_.vmid()) &&
         features_.pci_virtio_block_enabled()) {
       status = InitializePciVirtioBlock();
       if (status != ZX_OK) {
@@ -2392,8 +2498,8 @@ zx_status_t Vmm::Initialize(virtualization::Config vmm_cfg,
     }
 
     if (features_.ufs_enabled()) {
-      if (!features_.pci_virtio_block_enabled()) {
-        FXL_LOG(ERROR) << "virtio-rpmb requires PCI virtio-block backend";
+      if (!features_.pci_bus_enabled()) {
+        FXL_LOG(ERROR) << "virtio-rpmb requires PCI bus";
         return ZX_ERR_BAD_STATE;
       }
       status = InitializeVirtioRpmb();
@@ -2881,7 +2987,7 @@ zx_status_t Vmm::StartPrimaryVcpu(
       bool priority =
           machina::IsGpuSchedVcpuSelected(cfg_.arbiter_gpu().vcpus, id);
 
-      if (cfg_.arbiter_gpu().vcpus.size() == 0 && id == 4) {
+      if (cfg_.arbiter_gpu().vcpus.size() == 0 && id == 0) {
         priority = true;
       }
 

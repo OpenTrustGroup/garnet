@@ -14,7 +14,6 @@
 #include <acrn/atomic.h>
 
 #include <libfdt.h>
-#include <zircon/device/cpufreq.h>
 #include <zircon/device/ktrace.h>
 #include <zircon/device/sysinfo.h>
 #include <zircon/nbl_trace/nbl_trace.h>
@@ -142,7 +141,6 @@ void utrace(uint32_t tag,
 namespace machina {
 
 static constexpr char kKtraceDevPath[] = "/dev/misc/ktrace";
-static constexpr char kCpuFreqDevPath[] = "/dev/misc/cpufreq";
 
 // Static methods should be defined outside the class.
 std::shared_ptr<Utrace> Utrace::pinstance_{nullptr};
@@ -176,22 +174,6 @@ zx_status_t Utrace::SetTraceBufToKernel(void) {
 
   close(fd);
   return status;
-}
-
-zx_status_t Utrace::SetTraceBufToCpuFreq(void) {
-  int fd = open(kCpuFreqDevPath, O_WRONLY);
-  if (fd < 0) {
-    FXL_LOG(ERROR) << "failed to open cpufreq!";
-    return ZX_ERR_BAD_PATH;
-  }
-
-  uint64_t args[2] = {trace_mem_pa_, trace_mem_sz_};
-  ssize_t ret = ioctl_cpufreq_trace_set_buf(fd, &args[0]);
-  if (ret < 0)
-    FXL_LOG(ERROR) << "ioctl_cpufreq_trace_set_buf failed: ret=" << ret;
-
-  close(fd);
-  return ret;
 }
 
 zx_status_t Utrace::MapTraceBuf(Guest& guest, bool is_sos) {
@@ -251,45 +233,46 @@ zx_status_t Utrace::PatchTraceDts(Guest& guest, uintptr_t guest_phys_base) {
     return ZX_ERR_IO_DATA_INTEGRITY;
   }
 
-  int offs = fdt_path_offset(dtb, "/reserved-memory");
-  if (offs < 0) {
+  int reserved_mem_offs = fdt_path_offset(dtb, "/reserved-memory");
+  if (reserved_mem_offs < 0) {
     FXL_LOG(INFO) << "can not find /reserved-memory, now create a new node";
 
-    offs = fdt_add_subnode(dtb, 0, "reserved-memory");
-    check_status(offs, "reserved-memory");
-    ret = fdt_setprop(dtb, offs, "ranges", nullptr, 0);
+    reserved_mem_offs = fdt_add_subnode(dtb, 0, "reserved-memory");
+    check_status(reserved_mem_offs, "reserved-memory");
+    ret = fdt_setprop(dtb, reserved_mem_offs, "ranges", nullptr, 0);
     check_status(ret, "ranges");
-    fdt_setprop_cell(dtb, offs, "#size-cells", 0x02);
-    fdt_setprop_cell(dtb, offs, "#address-cells", 0x02);
-
-    offs = fdt_path_offset(dtb, "/reserved-memory");
-    offs = fdt_add_subnode(dtb, offs, "nbl_trace");
-    check_status(offs, "nbl_trace");
-    ret = fdt_setprop_string(dtb, offs, "compatible", "mediatek,nbl_trace");
-    check_status(ret, "compatible");
-    ret = fdt_setprop_cells_u64(dtb, offs, "reg", 2, trace_mem_pa_,
-                                trace_mem_sz_);
-    check_status(ret, "reg");
-    ret = fdt_setprop(dtb, offs, "no_map", nullptr, 0);
-    check_status(ret, "no-map");
-  } else {
-    offs = fdt_add_subnode(dtb, offs, "nbl_trace");
-    check_status(offs, "nbl_trace");
-    ret = fdt_setprop_string(dtb, offs, "compatible", "mediatek,nbl_trace");
-    check_status(ret, "compatible");
-    ret = fdt_setprop_cells_u64(dtb, offs, "reg", 2, trace_mem_pa_,
-                                trace_mem_sz_);
-    check_status(ret, "reg");
-    ret = fdt_setprop(dtb, offs, "no_map", nullptr, 0);
-    check_status(ret, "no-map");
+    ret = fdt_setprop_cell(dtb, reserved_mem_offs, "#size-cells", 0x02);
+    check_status(ret, "#size-cells");
+    ret = fdt_setprop_cell(dtb, reserved_mem_offs, "#address-cells", 0x02);
+    check_status(ret, "#address-cells");
   }
+
+  int offs = fdt_node_offset_by_compatible(dtb, reserved_mem_offs,
+                                            "mediatek,nbl_trace");
+  if (offs < 0) {
+    offs = fdt_subnode_offset(dtb, reserved_mem_offs, "nbl_trace");
+  }
+  if (offs < 0) {
+    offs = fdt_add_subnode(dtb, reserved_mem_offs, "nbl_trace");
+    check_status(offs, "nbl_trace");
+  }
+
+  ret = fdt_setprop_string(dtb, offs, "compatible", "mediatek,nbl_trace");
+  check_status(ret, "compatible");
+  ret = fdt_setprop_cells_u64(dtb, offs, "reg", 2, trace_mem_pa_,
+                              trace_mem_sz_);
+  check_status(ret, "reg");
+  ret = fdt_setprop(dtb, offs, "no_map", nullptr, 0);
+  check_status(ret, "no-map");
 
   fdt_pack(dtb);
 
   return ZX_OK;
 }
 
-zx_status_t Utrace::TraceMemFromDtb(Guest& guest, uintptr_t guest_phys_base, uint8_t enable) {
+zx_status_t Utrace::TraceMemFromDtb(Guest& guest,
+                                    uintptr_t guest_phys_base,
+                                    uint8_t enable) {
   uint64_t gpaddr, gsize;
   auto dtb_spec = guest.dtb_spec();
   uintptr_t dtb_offset = dtb_spec.base - guest_phys_base;
@@ -325,16 +308,22 @@ zx_status_t Utrace::TraceMemFromDtb(Guest& guest, uintptr_t guest_phys_base, uin
 
   FXL_LOG(INFO) << "nbl_trace: mem-enable " << trace_enable;
 
+  if (gsize < NBL_TRACE_MIN_RESERVE_MEM) {
+    FXL_LOG(ERROR) << "nbl_trace: reservation is smaller than the minimum "
+                   << "buffer: size=0x" << std::hex << gsize;
+    return ZX_ERR_OUT_OF_RANGE;
+  }
+
   if (!trace_enable) {
     ret = fdt_setprop_cells_u64(dtb, offs, "reg", 2, gpaddr,
                                 NBL_TRACE_MIN_RESERVE_MEM);
     check_status(ret, "reg");
   }
 
-  fdt_pack(dtb);
-
   trace_mem_pa_ = gpaddr;
   trace_mem_sz_ = gsize;
+
+  fdt_pack(dtb);
 
   if (!trace_enable) {
     trace_mem_sz_ = NBL_TRACE_MIN_RESERVE_MEM;
@@ -343,14 +332,74 @@ zx_status_t Utrace::TraceMemFromDtb(Guest& guest, uintptr_t guest_phys_base, uin
   FXL_LOG(INFO) << "nbl_trace: paddr & size " << trace_mem_pa_ << " "
                 << trace_mem_sz_ << " #" << __func__;
   return ZX_OK;
-};
+}
 
-zx_vaddr_t Utrace::GetTraceBuf(uint32_t group) {
-  if (!buf())
+zx_status_t Utrace::PatchNblCoredumpDts(Guest& guest,
+                                         uintptr_t guest_phys_base) {
+  if (!trace_mem_pa_ || !trace_mem_sz_ || guest.nbl_coredump_irq() < 32) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  auto dtb_spec = guest.dtb_spec();
+  uintptr_t dtb_offset = dtb_spec.base - guest_phys_base;
+  void* dtb = guest.phys_mem().as<void>(dtb_offset, dtb_spec.size);
+  int ret = fdt_open_into(dtb, dtb, dtb_spec.size);
+  if (ret < 0) {
+    FXL_LOG(ERROR) << "Invalid device tree";
+    return ZX_ERR_IO_DATA_INTEGRITY;
+  }
+
+  int root_offs = fdt_path_offset(dtb, "/");
+  if (root_offs < 0) {
+    return ZX_ERR_NO_RESOURCES;
+  }
+
+  int device_offs = fdt_subnode_offset(dtb, root_offs, "nbl_coredump");
+  if (device_offs < 0) {
+    device_offs = fdt_add_subnode(dtb, root_offs, "nbl_coredump");
+    check_status(device_offs, "nbl_coredump");
+  }
+
+  ret = fdt_setprop_string(dtb, device_offs, "compatible", "grt,nbl_coredump");
+  check_status(ret, "compatible");
+  ret = fdt_setprop_cells_u64(dtb, device_offs, "reg", 2, trace_mem_pa_,
+                              trace_mem_sz_);
+  check_status(ret, "reg");
+
+  uint32_t cells_size = 3;
+  guest.GetGICInterruptCellSize(dtb, cells_size);
+
+  std::vector<uint32_t> props;
+  props.push_back(cpu_to_fdt32(GIC_FDT_IRQ_TYPE_SPI));
+  props.push_back(cpu_to_fdt32(guest.nbl_coredump_irq() - 32));
+  props.push_back(cpu_to_fdt32(GIC_FDT_IRQ_FLAGS_EDGE_LO_HI));
+  if (cells_size == 4) {
+    props.push_back(0);
+  }
+
+  ret = fdt_setprop(dtb, device_offs, "interrupts", props.data(),
+                    props.size() * sizeof(uint32_t));
+  check_status(ret, "interrupts");
+
+  fdt_pack(dtb);
+  return ZX_OK;
+}
+
+zx_vaddr_t Utrace::GetTraceBuf(uint32_t group, size_t* buffer_size) {
+  if (buffer_size != nullptr)
+    *buffer_size = 0;
+
+  if (!buf() || group >= GRP_TYPE_CNT ||
+      trace_mem_sz_ < sizeof(nbl_trace_header_t))
     return 0;
+
   auto header = reinterpret_cast<nbl_trace_header_t*>(trace_mem_va_);
   if (header->magic != NBL_TRACE_MAGIC)
     // trace buffer is not ready
+    return 0;
+
+  if (header->tracer_cnt > GRP_TYPE_CNT || group >= header->tracer_cnt ||
+      header->buf_offs < sizeof(*header) || header->buf_offs > trace_mem_sz_)
     return 0;
 
   auto info = &header->tracers[group];
@@ -358,8 +407,15 @@ zx_vaddr_t Utrace::GetTraceBuf(uint32_t group) {
     // this tracer group is not supported
     return 0;
 
-  auto offs = info->buf_offs;
-  return trace_mem_va_ + header->buf_offs + offs;
+  const size_t available_size = trace_mem_sz_ - header->buf_offs;
+  if (info->buf_offs > available_size || info->buf_size == 0 ||
+      info->buf_size > available_size - info->buf_offs)
+    return 0;
+
+  if (buffer_size != nullptr)
+    *buffer_size = info->buf_size;
+
+  return trace_mem_va_ + header->buf_offs + info->buf_offs;
 }
 
 }  // namespace machina

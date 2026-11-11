@@ -2,7 +2,9 @@
 
 #pragma once
 
+#include <threads.h>
 #include <vector>
+
 
 #include "garnet/bin/guest/bootloader/bootloader.h"
 #include "garnet/bin/guest/guest_config.h"
@@ -43,6 +45,7 @@
 #include "lib/app/cpp/application_context.h"
 #include "lib/app/cpp/environment_services.h"
 #include "lib/svc/cpp/service_provider_bridge.h"
+#include "lib/zx/event.h"
 #include "lib/zx/socket.h"
 #include "garnet/lib/machina/gpu_ping.h"
 #include "garnet/lib/machina/reg_access.h"
@@ -140,4 +143,10 @@ class Vmm : public GuestController {
   GuestFeatures features_;
   bool nested_environment_created_ = false;
   bool shutdown_started_ = false;
+  zx::event nbl_loading_show_stop_event_;
+  thrd_t nbl_loading_show_thread_{};
+  bool nbl_loading_show_thread_started_ = false;
+  zx::event nbl_coredump_stop_event_;
+  thrd_t nbl_coredump_thread_{};
+  bool nbl_coredump_thread_started_ = false;
 };

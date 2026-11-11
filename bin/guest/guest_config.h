@@ -81,7 +81,6 @@ class GuestConfig {
   const std::vector<uint16_t>& apu_irqs() const { return apu_irqs_; }
   const std::vector<uint16_t>& cmdq_irqs() const { return cmdq_irqs_; }
   uint32_t guest_reserved_memory() const { return guest_reserved_memory_; }
-  bool pvblk_enabled() const { return pvblk_enabled_; }
   std::vector<uint32_t>& bind_pcpus() { return bind_pcpus_; }
   std::vector<uint64_t>& budgets() { return budgets_; }
   std::vector<uint64_t>& periods() { return periods_; }
@@ -96,6 +95,7 @@ class GuestConfig {
   uint8_t sched_id() const { return sched_id_; }
   uint8_t nbl_trace_mem_enable() const { return nbl_trace_mem_enable_; }
   std::vector<uint32_t>& pci_global_irqs() { return pci_global_irqs_; }
+  uint32_t nbl_coredump_irq() const { return nbl_coredump_irq_; }
   uint32_t sos_wdt_timeout() const { return sos_wdt_timeout_; }
   const std::vector<uint32_t>& crossvm_times() const { return crossvm_times_; }
   bool mem_controller_enable() const { return mem_controller_enable_; }
@@ -243,10 +243,6 @@ class GuestConfig {
   {
     guest_reserved_memory_ = id;
   }
-  void setPvblkEnabled(uint8_t enabled)
-  {
-    pvblk_enabled_ = enabled != 0;
-  }
   void setCpufreq(std::string freq);
   void setVsmmu(uint64_t paddr, uint16_t irq, std::vector<uint16_t> sids)
   {
@@ -349,6 +345,10 @@ class GuestConfig {
   {
     nbl_trace_mem_enable_ = enable;
   }
+  void setNblCoredumpIrq(uint32_t irq)
+  {
+    nbl_coredump_irq_ = irq;
+  }
   void setArbiterGpuEnable(bool enable)
   {
     arbiter_gpu_.enable = enable;
@@ -440,7 +440,6 @@ class GuestConfig {
   std::vector<machina::VmemSpec> vmem_auto_spec_;
   std::vector<machina::RegAccessSpec> reg_access_specs_;
   uint32_t guest_reserved_memory_ = 0;
-  bool pvblk_enabled_ = false;
   uint32_t sched_irq_;
   uint8_t sched_id_ = 0;
   uint32_t dump_irq_;
@@ -449,6 +448,7 @@ class GuestConfig {
   uint32_t cvm_lock_irq_{0};
   std::vector<uint32_t> wakeup_irqs_;
   uint8_t nbl_trace_mem_enable_ = 0;
+  uint32_t nbl_coredump_irq_ = 0;
   uint32_t uos_exp_irq_;
   bool mem_controller_enable_ = false;
   std::string mem_controller_cma_compatible_;

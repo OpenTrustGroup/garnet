@@ -219,6 +219,8 @@ class Guest {
 
   using DeviceTreePatcher =
       fbl::Function<void(uint64_t dtb_base, uint64_t dtb_size)>;
+  using ExtraGpaRangeFn =
+      fbl::Function<zx_status_t(uint64_t gpa_base, uint64_t size)>;
 
   ~Guest();
 
@@ -244,6 +246,11 @@ class Guest {
     static const WatchdogPolicy legacy_policy(true);
     return watchdog_policy_ ? *watchdog_policy_ : legacy_policy;
   }
+  void RegisterExtraGpaRangeListener(ExtraGpaRangeFn fn) {
+    extra_gpa_range_listeners_.push_back(fbl::move(fn));
+  }
+  zx_status_t NotifyExtraGpaRange(uint64_t gpa_base, uint64_t size);
+
   void SetDeviceAccessPolicy(GuestDeviceAccessPolicy policy) {
     device_access_policy_ = policy;
   }
@@ -260,7 +267,7 @@ class Guest {
                             size_t size,
                             uint64_t offset,
                             IoHandler* handler);
-
+  zx_status_t map_ipa_pa(uintptr_t gpaddr, uintptr_t size);
   zx_status_t MapPhysicalMemory(uintptr_t gpaddr,
                                 std::vector<uintptr_t>& page_list,
                                 bool writeable);
@@ -371,6 +378,11 @@ class Guest {
   bool IsUosException() { return uos_exception_; }
   void SetUosException(bool exception) { uos_exception_ = exception; }
   zx::event* vm_dmp_event() { return &vm_dump_event_; }
+  void SetNblcoredumpIRQ(uint32_t coredump_irq) {
+    nbl_coredump_irq_ = coredump_irq;
+  }
+  uint32_t nbl_coredump_irq() { return nbl_coredump_irq_; }
+
   uintptr_t sched_phys_base() { return sched_mem_pa_; }
   uintptr_t sched_size() { return sched_mem_sz_; }
   zx_status_t InitDump();
@@ -474,6 +486,7 @@ class Guest {
   zx::vmo cvmd_vmo_;
   uint32_t dump_irq_{0};
   uint32_t monitor_irq_{0};
+  uint32_t nbl_coredump_irq_{0};
   int32_t vmid_;
   uint32_t uos_exp_irq_;
   uint32_t sched_id_;
@@ -489,6 +502,7 @@ class Guest {
   Watchdog *wdt_ = nullptr;
   GuestDeviceAccessPolicy device_access_policy_;
   InterruptController *interrupt_controller_;
+  std::vector<ExtraGpaRangeFn> extra_gpa_range_listeners_;
 };
 
 }  // namespace machina

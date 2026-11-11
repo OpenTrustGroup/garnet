@@ -34,6 +34,8 @@
 #define RTC_ALARM_IRQ           215
 #define SPMI_MAX_SLAVE_ID       16
 #define SPMI_RTC_IRQ_ID         9
+#define RTC_SPMI_MMIO_COUNT     2
+#define RTC_PMIC_HYP_MMIO_INDEX RTC_SPMI_MMIO_COUNT
 #define YOCTO_VMID              ZX_GUEST_VMID_SOS
 #define ANDROID_VMID            ZX_GUEST_VMID_ALPS
 #define TBOX_VMID               ZX_GUEST_VMID_TBOX
@@ -53,9 +55,9 @@ static bool alarm_from_vms_flag = false;
 static mtx_t rtc_array_lock;
 
 struct mtk_spmi {
-    void *spmimst_base_mmio[3];
-    size_t spmimst_mmio_size[3];
-    zx_handle_t spmimst_mmio_vmo[3];
+    void *spmimst_base_mmio[RTC_SPMI_MMIO_COUNT];
+    size_t spmimst_mmio_size[RTC_SPMI_MMIO_COUNT];
+    zx_handle_t spmimst_mmio_vmo[RTC_SPMI_MMIO_COUNT];
     uint32_t *spmimst_regs;
 };
 
@@ -85,6 +87,9 @@ typedef struct {
     } wakeup_state;
     zx_handle_t handle;
     struct mtk_spmi spmi;
+    void* pmic_hyp_base;
+    size_t pmic_hyp_size;
+    zx_handle_t pmic_hyp_vmo;
 
 #ifdef RTC_ALARM_SIM_MODE
 	bool alarm_sim_mode;
@@ -851,7 +856,7 @@ static int mtk_spmi_irq_state(rtc_device_t* rtc) {
     unsigned int slv_irq_sta = 0;
     int result = 0;
 
-    for (uint32_t index = 0; index < rtc->dev_info.mmio_count; index++) {
+    for (uint32_t index = 0; index < RTC_SPMI_MMIO_COUNT; index++) {
         for (int i = 0; i < SPMI_MAX_SLAVE_ID; i++) {
             slv_irq_sta = read_reg(rtc->spmi.spmimst_base_mmio[index], rtc->spmi.spmimst_regs[SPMI_SLV_3_0_EINT + (i / 4)]);
             slv_irq_sta = (slv_irq_sta >> ((i % 4) * 8)) & 0xFF;
@@ -882,7 +887,8 @@ static void rtc_irq_handler(rtc_device_t* rtc, uint32_t irq, uint32_t *call) {
     }
 
     mtx_lock(&rtc->lock);
-    if (rtc->wakeup_state == RTC_WAKEUP_IDLE) {
+    if (rtc->wakeup_state == RTC_WAKEUP_IDLE &&
+        rtc->handle != ZX_HANDLE_INVALID) {
         rtc->wakeup_state = RTC_WAKEUP_IRQ_HELD;
         need_lock = true;
     }
@@ -913,7 +919,7 @@ static void rtc_irq_handler(rtc_device_t* rtc, uint32_t irq, uint32_t *call) {
         }
         mtx_unlock(&rtc->lock);
         zxlogf(INFO, "irq is not rtc.\n");
-        if (should_unlock)
+        if (should_unlock && rtc->handle != ZX_HANDLE_INVALID)
             zx_wakeup_source_unlock(rtc->handle);
         return;
     }
@@ -1032,6 +1038,11 @@ exit:
     return status;
 }
 
+#ifdef SPMI_HW_WITH_RTC
+static void pmic_hyp_release(rtc_device_t* rtc);
+static void spmi_hw_release(rtc_device_t* rtc);
+#endif
+
 static void rtc_release(void* ctx) {
     rtc_device_t* rtc = ctx;
 
@@ -1077,6 +1088,11 @@ static void rtc_release(void* ctx) {
         }
     }
     mtx_unlock(&rtc_array_lock);
+
+#ifdef SPMI_HW_WITH_RTC
+    pmic_hyp_release(rtc);
+    spmi_hw_release(rtc);
+#endif
 
     free(rtc);
 }
@@ -1258,7 +1274,7 @@ static zx_protocol_device_t rtc_device_proto = {
 static zx_status_t spmi_hw_init(rtc_device_t* rtc) {
     zx_status_t status = ZX_OK;
 
-    for(uint32_t i = 0; i < rtc->dev_info.mmio_count; i++) {
+    for (uint32_t i = 0; i < RTC_SPMI_MMIO_COUNT; i++) {
         status = pdev_map_mmio(&rtc->pdev, i, ZX_CACHE_POLICY_UNCACHED_DEVICE,
                         &rtc->spmi.spmimst_base_mmio[i], &rtc->spmi.spmimst_mmio_size[i],
                         &rtc->spmi.spmimst_mmio_vmo[i]);
@@ -1270,11 +1286,44 @@ static zx_status_t spmi_hw_init(rtc_device_t* rtc) {
 }
 
 static void spmi_hw_release(rtc_device_t* rtc) {
-    for (uint32_t i = 0; i < rtc->dev_info.mmio_count; i++) {
+    for (uint32_t i = 0; i < RTC_SPMI_MMIO_COUNT; i++) {
         if (rtc->spmi.spmimst_mmio_vmo[i] != ZX_HANDLE_INVALID) {
             zx_handle_close(rtc->spmi.spmimst_mmio_vmo[i]);
             rtc->spmi.spmimst_base_mmio[i] = NULL;
         }
+    }
+}
+
+static zx_status_t pmic_hyp_init(rtc_device_t* rtc) {
+    if (rtc->dev_info.mmio_count <= RTC_PMIC_HYP_MMIO_INDEX)
+        return ZX_ERR_NOT_FOUND;
+
+    zx_status_t status = pdev_map_mmio(&rtc->pdev, RTC_PMIC_HYP_MMIO_INDEX,
+                                       ZX_CACHE_POLICY_UNCACHED_DEVICE,
+                                       &rtc->pmic_hyp_base, &rtc->pmic_hyp_size,
+                                       &rtc->pmic_hyp_vmo);
+    if (status != ZX_OK)
+        return status;
+
+    if (rtc->pmic_hyp_size < (PMIC_SMC_VM_ID + 1) * sizeof(struct pmif_req)) {
+        zx_handle_close(rtc->pmic_hyp_vmo);
+        rtc->pmic_hyp_vmo = ZX_HANDLE_INVALID;
+        rtc->pmic_hyp_base = NULL;
+        return ZX_ERR_BUFFER_TOO_SMALL;
+    }
+
+    smc_pmic_set_shared_memory(&rtc->pmic, rtc->pmic_hyp_base, PMIC_SMC_VM_ID);
+    zxlogf(INFO, "rtc: pmic_hyp mapped size=0x%zx vm_id=%u\n",
+           rtc->pmic_hyp_size, PMIC_SMC_VM_ID);
+    return ZX_OK;
+}
+
+static void pmic_hyp_release(rtc_device_t* rtc) {
+    smc_pmic_set_shared_memory(&rtc->pmic, NULL, PMIC_SMC_VM_ID);
+    if (rtc->pmic_hyp_vmo != ZX_HANDLE_INVALID) {
+        zx_handle_close(rtc->pmic_hyp_vmo);
+        rtc->pmic_hyp_vmo = ZX_HANDLE_INVALID;
+        rtc->pmic_hyp_base = NULL;
     }
 }
 #endif
@@ -1295,6 +1344,7 @@ static zx_status_t rtc_bind(void* ctx, zx_device_t* dev) {
 
     rtc->mclk_counter = 0;
     rtc->wakeup_state = RTC_WAKEUP_IDLE;
+    rtc->pmic_hyp_vmo = ZX_HANDLE_INVALID;
 
     mtx_init(&rtc->lock, mtx_plain);
     mtx_init(&rtc->clk_lock, mtx_plain);
@@ -1343,7 +1393,12 @@ static zx_status_t rtc_bind(void* ctx, zx_device_t* dev) {
     status = spmi_hw_init(rtc);
     if (status != ZX_OK) {
         zxlogf(ERROR, "%s: pdev_map_mmio failed\n", __func__);
-        goto fail_thread;
+        goto fail_spmi;
+    }
+    status = pmic_hyp_init(rtc);
+    if (status != ZX_OK) {
+        zxlogf(ERROR, "%s: pmic_hyp map failed: %d\n", __func__, status);
+        goto fail_spmi;
     }
 #endif
     rtc->addr_base = RTC_DSN_ID;
@@ -1357,12 +1412,18 @@ static zx_status_t rtc_bind(void* ctx, zx_device_t* dev) {
     else
         zxlogf(ERROR, "read rtc hwid failed.\n");
 
-#ifndef RTC_ALARM_SIM_MODE
+    const char* name = "rtc-alarm";
+    status = zx_wakeup_source_create(name, strlen(name), &rtc->handle);
+    if (status != ZX_OK) {
+        zxlogf(ERROR, "rtc: failed to zx_wakeup_source_create: %d\n", status);
+        goto fail_spmi;
+    }
 
+#ifndef RTC_ALARM_SIM_MODE
     if (device_get_protocol(dev, ZX_PROTOCOL_EINT, &rtc->eint_p) != ZX_OK) {
         printf("ERROR: rtc device '%s': does not support eint protocol\n",
                device_get_name(dev));
-        goto fail_spmi;
+        goto fail_wakeup;
     }
     if (rtc->eint_p.ops->register_irq)
         rtc->eint_p.ops->register_irq(rtc->eint_p.ctx, rtc->irq, GPIO_TRIGGER_HIGH, rtc_irq_handler, (void *)rtc);
@@ -1393,19 +1454,8 @@ static zx_status_t rtc_bind(void* ctx, zx_device_t* dev) {
     }
     device_make_visible(rtc->zxdev);
 
-    const char* name = "rtc-alarm";
-    status = zx_wakeup_source_create(name, strlen(name), &rtc->handle);
-    if (status != ZX_OK) {
-        zxlogf(ERROR, "rtc: failed to zx_wakeup_source_create: %d\n", status);
-        goto fail_device;
-    }
-
     zxlogf(INFO, "rtc: bound successfully\n");
     return ZX_OK;
-
-fail_device:
-    if (rtc->zxdev)
-        device_remove(rtc->zxdev);
 
 fail_eint:
 #ifndef RTC_ALARM_SIM_MODE
@@ -1413,8 +1463,15 @@ fail_eint:
         rtc->eint_p.ops->unregister_irq(rtc->eint_p.ctx, rtc->irq);
 #endif
 
+fail_wakeup:
+    if (rtc->handle != ZX_HANDLE_INVALID) {
+        zx_handle_close(rtc->handle);
+        rtc->handle = ZX_HANDLE_INVALID;
+    }
+
 fail_spmi:
 #ifdef SPMI_HW_WITH_RTC
+    pmic_hyp_release(rtc);
     spmi_hw_release(rtc);
 #endif
 

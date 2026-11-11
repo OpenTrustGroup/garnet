@@ -25,32 +25,14 @@
 #include "spi.h"
 #include "sync_write.h"
 #include <ddk/io-buffer.h>
-#include <time.h>
 
 static struct mtk_spi_bus bus[MAX_SPI_BUS];
-zx_handle_t spi_bti;
 #define IO_SIZE				0x02000000
-#define SPI_CS_HOLD_WARN_NS ZX_MSEC(100)
 
 static void __mtk_spi_hw_set_cs(int bus_id, bool enable);
 
-static void mtk_spi_log_cs_release(spi_device_t* dev, bool forced)
+static void mtk_spi_release_cs_locked(spi_device_t* dev, int bus_id)
 {
-	if (!dev->cs_acquired_at) {
-		return;
-	}
-
-	zx_duration_t held_ns = zx_clock_get(ZX_CLOCK_MONOTONIC) - dev->cs_acquired_at;
-	if (held_ns >= SPI_CS_HOLD_WARN_NS) {
-		zxlogf(ERROR, "spi: bus %d CS held for %lld us%s\n", dev->bus_id,
-			(long long)(held_ns / ZX_USEC(1)), forced ? " before forced release" : "");
-	}
-	dev->cs_acquired_at = 0;
-}
-
-static void mtk_spi_release_cs_locked(spi_device_t* dev, int bus_id, bool forced)
-{
-	mtk_spi_log_cs_release(dev, forced);
 	__mtk_spi_hw_set_cs(bus_id, true);
 	dev->cs_owner = NULL;
 	dev->cs_active = false;
@@ -223,106 +205,6 @@ int mt_set_gpio_mode(enum GPIO_PIN pin, enum GPIO_MODE mode, zx_device_t* dev)
 	return RSUCCESS;
 }
 
-static void mtk_spi_dump_data(char *name, const char *data, int size)
-{
-#ifdef DUMP_SPI_DATA
-	int i;
-
-	zxlogf(INFO, "%s:\n", name);
-	for (i = 0; i < size; i++) {
-		if (!(i % 6))
-			zxlogf(INFO, "\n");
-		zxlogf(INFO, "%x ", data[i]);
-	}
-	zxlogf(INFO, "\n");
-#endif
-}
-
-static void mtk_spi_dump_register(int bus_id)
-{
-	void* base = bus[bus_id].base;
-	zxlogf(INFO, "spi_cfg0_reg:0x%x\n", readl(base + SPI_CFG0_REG));
-	zxlogf(INFO, "spi_cfg1_reg:0x%x\n", readl(base + SPI_CFG1_REG));
-	zxlogf(INFO, "spi_tx_src_reg:0x%x\n", readl(base + SPI_TX_SRC_REG));
-	zxlogf(INFO, "spi_rx_dst_reg:0x%x\n", readl(base + SPI_RX_DST_REG));
-	zxlogf(INFO, "spi_tx_src_reg:0x%x\n", readl(base + SPI_TX_SRC_REG_64));
-	zxlogf(INFO, "spi_rx_dst_reg:0x%x\n", readl(base + SPI_RX_DST_REG_64));
-	zxlogf(INFO, "spi_cmd_reg:0x%x\n", readl(base + SPI_CMD_REG));
-	zxlogf(INFO, "spi_status1_reg:0x%x\n", readl(base + SPI_STATUS1_REG));
-}
-
-static void print_spi_tx_rx_data(zx_paddr_t tx, zx_paddr_t rx, int size)
-{
-	int print_head = 10;
-	int print_tail = 10;
-	int print_random = 30;
-	const size_t page = 4096;
-	io_buffer_t buffer_tx;
-	io_buffer_t buffer_rx;
-	zx_status_t status;
-
-	zx_paddr_t tx_base = tx & ~(page - 1);
-	zx_paddr_t rx_base = rx & ~(page - 1);
-	size_t tx_off = (size_t)(tx - tx_base);
-	size_t rx_off = (size_t)(rx - rx_base);
-	size_t tx_len = (tx_off + size + page - 1) & ~(page - 1);
-	size_t rx_len = (rx_off + size + page - 1) & ~(page - 1);
-
-	if (size < 50) {
-		print_head = size / 2;
-		print_tail = size - print_head;
-		print_random = 0;
-	}
-
-	status = io_buffer_init_physical(&buffer_tx, spi_bti, tx_base, tx_len,
-							get_root_resource(), ZX_CACHE_POLICY_UNCACHED_DEVICE);
-	if (status != ZX_OK) {
-		zxlogf(ERROR, "tx_buf: io_buffer_init_physical failed: %d\n", status);
-	}
-
-	status = io_buffer_init_physical(&buffer_rx, spi_bti, rx_base, rx_len,
-							get_root_resource(), ZX_CACHE_POLICY_UNCACHED_DEVICE);
-	if (status != ZX_OK) {
-		zxlogf(ERROR, "tx_buf: io_buffer_init_physical failed: %d\n", status);
-	}
-
-	const uint8_t* tx_ptr = (const uint8_t*)io_buffer_virt(&buffer_tx) + tx_off;
-	const uint8_t* rx_ptr = (const uint8_t*)io_buffer_virt(&buffer_rx) + rx_off;
-
-	for (int i = 0; i < print_head; i++) {
-		zxlogf(INFO, "DEBUG_SPI:HEAD idx:%d tx:%02x rx:%02x \n", i, tx_ptr[i], rx_ptr[i]);
-	}
-
-	srand((unsigned int)time(NULL));
-	for (int j = 0; j < print_random; j++) {
-		int i = print_head + (rand() % (size - print_head - print_tail));
-		zxlogf(INFO, "DEBUG_SPI:MID idx:%d tx:%02x rx:%02x \n", i, tx_ptr[i], rx_ptr[i]);
-	}
-
-	for (int i = size - print_tail; i < size; i++) {
-		zxlogf(INFO, "DEBUG_SPI:TAIL idx:%d tx:%02x rx:%02x \n", i, tx_ptr[i], rx_ptr[i]);
-	}
-	zxlogf(INFO, "\n");
-
-	io_buffer_release(&buffer_tx);
-	io_buffer_release(&buffer_rx);
-}
-
-static void boot_ticks (void) {
-	uint64_t freq, tk;
-
-	__asm__ volatile("mrs %0, cntfrq_el0" : "=r" (freq));
-
-	__asm__ volatile("mrs %0, cntvct_el0" : "=r" (tk));
-
-	uint64_t time_s  = tk / freq;
-	uint64_t time_ms = (tk * 1000ULL) / freq;
-	uint64_t time_us = (tk * 1000000ULL) / freq;
-
-	zxlogf(INFO, "HZ: %lu, tick: %lu, seconds: %lu, ms: %lu, us: %lu\n",
-		   freq, tk, time_s, time_ms, time_us);
-}
-
 static void mtk_spi_set_gpio_mode(int bus_id, zx_device_t* dev)
 {
 	const spi_gpio_group_t* group = &spi_gpio_groups[bus_id];
@@ -391,9 +273,6 @@ static void mtk_spi_init(unsigned int speed_hz, int bus_id, zx_device_t* dev)
 	/* set deassert mode */
 	reg_val &= ~SPI_CMD_DEASSERT_EN;
 
-	/* set self loop mode */
-	// reg_val |= SPI_CMD_SELF_LOOP_EN;
-
 	/* set tick dly */
 	reg_val &= ~SPI_CMD_SPIM_TICK_DLY_MASK;
 	reg_val |= (0x17) << SPI_CMD_SPIM_TICK_DLY_SHIFT;
@@ -416,20 +295,6 @@ static void mtk_spi_reset(int bus_id)
 	mt_reg_sync_writel(reg_val, base + SPI_CMD_REG);
 }
 
-static void mtk_spi_start(int bus_id)
-{
-	int reg_val;
-	void* base = bus[bus_id].base;
-}
-
-static void mtk_spi_stop(int bus_id)
-{
-	int reg_val;
-	void* base = bus[bus_id].base;
-
-	mtk_spi_reset(bus_id);
-}
-
 static void mtk_spi_prepare_transfer(spi_client_device_t* spi, int bus_id)
 {
 	unsigned int div, sck_time, reg_val;
@@ -448,6 +313,16 @@ static void mtk_spi_prepare_transfer(spi_client_device_t* spi, int bus_id)
 	reg_val |= SPI_CMD_NONIDLE_MODE_EN;
 	reg_val |= SPI_CMD_CS_PIN_SEL_EN;
 	reg_val &= ~SPI_CMD_DEASSERT_EN;
+	reg_val &= ~(SPI_CMD_CPHA_EN | SPI_CMD_CPOL_EN | SPI_CMD_SELF_LOOP_EN |
+		SPI_CMD_TXMSBF_EN | SPI_CMD_RXMSBF_EN);
+	if (spi->data->head.mode & GRT_SPI_MODE_CPHA)
+		reg_val |= SPI_CMD_CPHA_EN;
+	if (spi->data->head.mode & GRT_SPI_MODE_CPOL)
+		reg_val |= SPI_CMD_CPOL_EN;
+	if (spi->data->head.mode & GRT_SPI_MODE_LOOP)
+		reg_val |= SPI_CMD_SELF_LOOP_EN;
+	if (!(spi->data->head.mode & GRT_SPI_MODE_LSB_FIRST))
+		reg_val |= SPI_CMD_TXMSBF_EN | SPI_CMD_RXMSBF_EN;
 	mt_reg_sync_writel(reg_val, base + SPI_CMD_REG);
 
 	reg_val = readl(base + SPI_CFG2_REG);
@@ -461,7 +336,7 @@ static void mtk_spi_prepare_transfer(spi_client_device_t* spi, int bus_id)
 static void mtk_spi_packet(int size, int bus_id)
 {
 	void* base = bus[bus_id].base;
-	uint32_t reg_val = 0;
+	uint32_t reg_val = readl(base + SPI_CFG1_REG);
 	uint32_t packet_size, packet_size_low, packet_size_high;
 
 	reg_val &= ~(SPI_CFG1_IPM_PACKET_LENGTH_MASK | SPI_CFG1_PACKET_LOOP_MASK);
@@ -493,7 +368,7 @@ static int mtk_spi_transfer_is_end(int bus_id)
 		i++;
 		udelay(1);
 		if (i > MTK_TXRX_TIMEOUT_US) {
-			zxlogf(INFO, "Timeout waiting for spi status1 register.\n");
+			zxlogf(ERROR, "Timeout waiting for spi status1 register.\n");
 			goto error;
 		}
 	}
@@ -503,7 +378,7 @@ static int mtk_spi_transfer_is_end(int bus_id)
 		i++;
 		udelay(1);
 		if (i > MTK_TXRX_TIMEOUT_US) {
-			zxlogf(INFO, "Timeout waiting for spi status0 register.\n");
+			zxlogf(ERROR, "Timeout waiting for spi status0 register.\n");
 			goto error;
 		}
 	}
@@ -570,7 +445,6 @@ static int mtk_spi_fifo_transfer(unsigned char *rx_buf, unsigned char *tx_buf, i
 				reg_val = readl(base + SPI_RX_DATA_REG);
 			*(rx_buf + i) = (reg_val >> ((i & 0x03) << 3)) & 0xff;
 		}
-		mtk_spi_dump_data("spi after transfer rx_buf data is", rx_buf, size);
 	}
 
 	return ret;
@@ -587,16 +461,21 @@ static int mtk_spi_dma_transfer(spi_client_device_t* spi, int size, int bus_id)
 	/* If a guest reboot already requested stop, bail out before we program
 	 * any guest-supplied physical address into the SPI engine. */
 	if (spi->spi->stop_transfer || atomic_load(&spi->spi->tearing_down)) {
-		zxlogf(INFO, "spi: stop_transfer set, abort dma_transfer bus=%d\n", bus_id);
-		return -1;
+		return ZX_ERR_BAD_STATE;
 	}
 
 	if (spi->data->head.speed_hz)
 		speed = spi->data->head.speed_hz;
-	uint32_t timeout_ms = 2 * size * 8 * 1000 / speed + 200;
+	uint32_t timeout_ms = ((uint64_t)2 * size * 8 * 1000 + speed - 1) / speed + 200;
 
-	//clean dma event
+	/* Drain any IRQ left by the previous transfer before arming DMA.
+	 * Serialize with the IRQ thread so an old snapshot cannot signal the
+	 * newly cleared event after a timeout/reset.
+	 */
+	mtx_lock(&spi->spi->irq_lock);
+	(void)readl(base + SPI_STATUS0_REG);
 	zx_object_signal(spi->spi->dma_event, ZX_USER_SIGNAL_0, 0);
+	mtx_unlock(&spi->spi->irq_lock);
 
 	reg_val = readl(base + SPI_CMD_REG);
 	reg_val |= SPI_CMD_FINISH_IE_EN;
@@ -628,8 +507,23 @@ static int mtk_spi_dma_transfer(spi_client_device_t* spi, int size, int bus_id)
 											&observed);
 	if (status == ZX_OK && (observed & ZX_USER_SIGNAL_0)) {
 		zx_object_signal(spi->spi->dma_event, ZX_USER_SIGNAL_0, 0);
+		/* A teardown wakeup is not a successful DMA completion. */
+		if (spi->spi->stop_transfer || atomic_load(&spi->spi->tearing_down)) {
+			status = ZX_ERR_CANCELED;
+			goto error;
+		}
 	} else if (status == ZX_ERR_TIMED_OUT) {
-		zxlogf(ERROR, "spi wait irq timeout, (observed=0x%x)!\n", observed);
+		zxlogf(ERROR,
+			"spi: transfer timeout bus=%d observed=0x%x cmd=0x%x status0=0x%x status1=0x%x cfg1=0x%x\n",
+			bus_id, observed, readl(base + SPI_CMD_REG),
+			readl(base + SPI_STATUS0_REG), readl(base + SPI_STATUS1_REG),
+			readl(base + SPI_CFG1_REG));
+		goto error;
+	} else {
+		if (status == ZX_OK)
+			status = ZX_ERR_IO;
+		zxlogf(ERROR, "spi: wait irq failed bus=%d status=%d observed=0x%x\n",
+			bus_id, status, observed);
 		goto error;
 	}
 
@@ -639,11 +533,13 @@ static int mtk_spi_dma_transfer(spi_client_device_t* spi, int size, int bus_id)
 	reg_val = readl(base + SPI_CMD_REG);
 	reg_val &= ~(SPI_CMD_RX_DMA_EN | SPI_CMD_TX_DMA_EN);
 	mt_reg_sync_writel(reg_val, base + SPI_CMD_REG);
-
 	return 0;
 
 error:
-	return -1;
+	reg_val = readl(base + SPI_CMD_REG);
+	reg_val &= ~(SPI_CMD_RX_DMA_EN | SPI_CMD_TX_DMA_EN);
+	mt_reg_sync_writel(reg_val, base + SPI_CMD_REG);
+	return status;
 }
 
 int mtk_spi_transfer(spi_client_device_t* spi, int size, int bus_id)
@@ -654,11 +550,9 @@ int mtk_spi_transfer(spi_client_device_t* spi, int size, int bus_id)
 		mt_set_gpio_out(CS, OUT_LOW);
 	#endif
 
-	mtk_spi_start(bus_id);
-
 	if(size > MTK_PACKET_SIZE ){
-		zxlogf(INFO, "spi transfer data size > MTK_PACKET_SIZE \n");
-		return 1;
+		zxlogf(ERROR, "spi transfer data size > MTK_PACKET_SIZE \n");
+		return ZX_ERR_INVALID_ARGS;
 	}
 
 	mtk_spi_prepare_transfer(spi, bus_id);
@@ -667,16 +561,17 @@ int mtk_spi_transfer(spi_client_device_t* spi, int size, int bus_id)
 		min_size = size < MTK_PACKET_SIZE ? size : MTK_PACKET_SIZE;
 		ret = mtk_spi_dma_transfer(spi, min_size, bus_id);
 
-		if (ret) {
-			mtk_spi_reset(bus_id);
+		if (ret)
 			return ret;
-		}
 
 		size -= min_size;
 	}
 
-	mtk_spi_stop(bus_id);
-
+	/* A transfer is only one segment of a Linux SPI message. Keep the
+	 * software-controlled CS asserted for the next segment (for example,
+	 * spi_write_then_read). SET_CS release owns the successful-path reset;
+	 * the ioctl error path resets and releases an aborted transfer.
+	 */
 	return ret;
 }
 
@@ -687,7 +582,10 @@ static void __mtk_spi_hw_set_cs(int bus_id, bool enable)
 
 	reg_val = readl(base + SPI_CMD_REG);
 	if (!enable) {
-		reg_val |= SPI_CMD_CS_POL_EN;
+		/* Select software CS before asserting it. This keeps CS under
+		 * software control from SET_CS acquire through every DMA segment.
+		 */
+		reg_val |= SPI_CMD_CS_PIN_SEL_EN | SPI_CMD_CS_POL_EN;
 		mt_reg_sync_writel(reg_val, base + SPI_CMD_REG);
 	} else {
 		reg_val &= ~SPI_CMD_CS_POL_EN;
@@ -700,10 +598,18 @@ zx_status_t mtk_spi_set_cs(spi_client_device_t *client,
 							int bus_id,
 							bool enable)
 {
-	spi_device_t *dev = client->spi;
+	spi_device_t *dev;
 	zx_status_t ret = ZX_OK;
 
-	mtx_lock(&dev->cs_lock);
+	if (!client || !client->spi)
+		return ZX_ERR_INVALID_ARGS;
+	dev = client->spi;
+	if (bus_id != dev->bus_id || bus_id < 0 || bus_id >= MAX_SPI_BUS ||
+	    !bus[bus_id].base || atomic_load(&dev->tearing_down))
+		return ZX_ERR_BAD_STATE;
+	if (mtx_trylock(&dev->cs_lock) != thrd_success) {
+		return ZX_ERR_SHOULD_WAIT;
+	}
 
 	if (enable) {
 
@@ -730,7 +636,6 @@ zx_status_t mtk_spi_set_cs(spi_client_device_t *client,
 		/* Acquire CS ownership normally */
 		dev->cs_owner  = client;
 		dev->cs_active = true;
-		dev->cs_acquired_at = zx_clock_get(ZX_CLOCK_MONOTONIC);
 
 		__mtk_spi_hw_set_cs(bus_id, !enable);
 	}
@@ -738,7 +643,8 @@ zx_status_t mtk_spi_set_cs(spi_client_device_t *client,
 		/* disable */
 
 		if (!dev->cs_active) {
-			ret = ZX_ERR_BAD_STATE;
+			/* Linux releases CS during setup and may release it again
+			 * while it is already idle. There is no ownership to drop. */
 			goto out;
 		}
 
@@ -748,7 +654,7 @@ zx_status_t mtk_spi_set_cs(spi_client_device_t *client,
 		}
 
 		/* Release CS */
-		mtk_spi_release_cs_locked(dev, bus_id, false);
+		mtk_spi_release_cs_locked(dev, bus_id);
 	}
 
 out:
@@ -777,7 +683,6 @@ out:
 // dereference parent storage that had already been freed when SOS exited.
 static void spi_unbind(void* ctx) {
 	spi_device_t* spi = ctx;
-	zxlogf(INFO, "%s: %d\n", __func__, __LINE__);
 
 	atomic_store(&spi->tearing_down, true);
 
@@ -785,7 +690,7 @@ static void spi_unbind(void* ctx) {
 	 * the bus asserted while we tear down. */
 	mtx_lock(&spi->cs_lock);
 	if (spi->cs_active) {
-		mtk_spi_release_cs_locked(spi, spi->bus_id, true);
+		mtk_spi_release_cs_locked(spi, spi->bus_id);
 	}
 	mtx_unlock(&spi->cs_lock);
 
@@ -855,12 +760,11 @@ static zx_status_t spi_client_ioctl(void* ctx, uint32_t op, const void* in_buf, 
 
 			grt_spi_cs_t *cs_info = (grt_spi_cs_t *)in_buf;
 
-			zxlogf(INFO, "spi: SET_CS bus %d enable %d\n",
-				cs_info->bus, !cs_info->enable);
-
 			return mtk_spi_set_cs(spi, cs_info->bus, !cs_info->enable);
 		}
 		case IOCTL_GRT_SPI_DMA_TRANSFER: {
+			if (in_len != sizeof(grt_spi_dma_transfer_t))
+				return ZX_ERR_INVALID_ARGS;
 			grt_spi_dma_transfer_t *trans = (grt_spi_dma_transfer_t *)in_buf;
 			spi_device_t *dev = spi->spi;
 			zx_status_t status = ZX_OK;
@@ -876,18 +780,35 @@ static zx_status_t spi_client_ioctl(void* ctx, uint32_t op, const void* in_buf, 
 			spi->data->head.bits_per_word = trans->trans_head.bits_per_word;
 			spi->data->head.cs_change = trans->trans_head.cs_change;
 
-			if (trans->size < 1 || trans->rx == 0 || trans->tx == 0) {
+			uint32_t supported_mode = GRT_SPI_MODE_CPHA | GRT_SPI_MODE_CPOL |
+				GRT_SPI_MODE_LSB_FIRST | GRT_SPI_MODE_LOOP;
+			if (trans->trans_head.bus != (uint32_t)dev->bus_id ||
+			    trans->size < 1 || trans->size > MTK_PACKET_SIZE ||
+			    trans->trans_head.len != (uint32_t)trans->size ||
+			    !trans->trans_head.spi_clk_hz ||
+			    trans->trans_head.speed_hz < 10000 ||
+			    trans->trans_head.bits_per_word != 8 ||
+			    (trans->trans_head.mode & ~supported_mode) ||
+			    trans->rx == 0 || trans->tx == 0) {
+				zxlogf(ERROR,
+					"spi: invalid DMA bus=%u expected=%d len=%u size=%d speed=%u bits=%u mode=0x%x\n",
+					trans->trans_head.bus, dev->bus_id,
+					trans->trans_head.len, trans->size,
+					trans->trans_head.speed_hz,
+					trans->trans_head.bits_per_word, trans->trans_head.mode);
 				return ZX_ERR_INVALID_ARGS;
 			}
 
 			mtx_lock(&dev->cs_lock);
 
 			if (!dev->cs_active) {
+				zxlogf(ERROR, "spi: DMA rejected bus=%d: CS inactive\n", dev->bus_id);
 				status = ZX_ERR_BAD_STATE;
 				goto out;
 			}
 
 			if (dev->cs_owner != spi) {
+				zxlogf(ERROR, "spi: DMA rejected bus=%d: CS owned by another client\n", dev->bus_id);
 				status = ZX_ERR_ACCESS_DENIED;
 				goto out;
 			}
@@ -896,8 +817,27 @@ static zx_status_t spi_client_ioctl(void* ctx, uint32_t op, const void* in_buf, 
 			spi->data->rx_paddr = trans->rx;
 
 			status = mtk_spi_transfer(spi, trans->size, spi->spi->bus_id);
-
-			// print_spi_tx_rx_data(spi->data->tx_paddr, spi->data->rx_paddr, spi->data->head.len);
+			if (status != ZX_OK) {
+				zxlogf(ERROR, "spi: transfer failed bus=%d len=%d speed=%u status=%d\n",
+					dev->bus_id, trans->size, trans->trans_head.speed_hz, status);
+				/* Abort only this client's transaction, while cs_lock still
+				 * protects ownership. Stop DMA before dropping guest PAs.
+				 */
+				mtx_lock(&dev->irq_lock);
+				uint32_t reg_val = readl(dev->regs + SPI_CMD_REG);
+				reg_val &= ~(SPI_CMD_RX_DMA_EN | SPI_CMD_TX_DMA_EN);
+				mt_reg_sync_writel(reg_val, dev->regs + SPI_CMD_REG);
+				mtk_spi_release_cs_locked(dev, dev->bus_id);
+				mt_reg_sync_writel(0, dev->regs + SPI_TX_SRC_REG);
+				mt_reg_sync_writel(0, dev->regs + SPI_TX_SRC_REG_64);
+				mt_reg_sync_writel(0, dev->regs + SPI_RX_DST_REG);
+				mt_reg_sync_writel(0, dev->regs + SPI_RX_DST_REG_64);
+				spi->data->tx_paddr = 0;
+				spi->data->rx_paddr = 0;
+				(void)readl(dev->regs + SPI_STATUS0_REG);
+				zx_object_signal(dev->dma_event, ZX_USER_SIGNAL_0, 0);
+				mtx_unlock(&dev->irq_lock);
+			}
 
 		out:
 			mtx_unlock(&dev->cs_lock);
@@ -954,14 +894,10 @@ static zx_status_t spi_client_ioctl(void* ctx, uint32_t op, const void* in_buf, 
 			 * compare/clear here because client_lock + spi_detach_client
 			 * guarantee a released client never lingers as cs_owner. */
 			if (dev->cs_active) {
-				mtk_spi_release_cs_locked(dev, dev->bus_id, true);
+				mtk_spi_release_cs_locked(dev, dev->bus_id);
 			}
 
 			mtx_unlock(&dev->cs_lock);
-
-			zxlogf(INFO, "spi: IOCTL_GRT_STOP_SPI_DMA_TRANSFER bus=%d (cleaned)\n",
-				dev->bus_id);
-			boot_ticks();
 
 			return ZX_OK;
 		}
@@ -988,8 +924,7 @@ static zx_status_t spi_client_close(void* ctx, uint32_t flags) {
 
     mtx_lock(&dev->cs_lock);
     if (dev->cs_owner == client) {
-        zxlogf(INFO, "SPI: force release CS from closing client\n");
-        mtk_spi_release_cs_locked(dev, dev->bus_id, true);
+        mtk_spi_release_cs_locked(dev, dev->bus_id);
     }
     mtx_unlock(&dev->cs_lock);
 
@@ -1016,7 +951,7 @@ static void spi_client_release(void* ctx) {
      * is always invoked on device removal). Take the lock and clear it. */
     mtx_lock(&dev->cs_lock);
     if (dev->cs_owner == client) {
-        mtk_spi_release_cs_locked(dev, dev->bus_id, true);
+        mtk_spi_release_cs_locked(dev, dev->bus_id);
     }
     mtx_unlock(&dev->cs_lock);
 
@@ -1112,16 +1047,13 @@ void spi_irq_handler(spi_device_t* dev) {
 	zx_status_t status;
 	uint32_t reg_val;
 
-	reg_val = readl(dev->regs + SPI_STATUS0_REG);
-
 	mtx_lock(&dev->irq_lock);
-
-#ifdef __IRQ_DEBUG__
-	if (((dev->irq_count / 100) % 2) == 0) {
-		zxlogf(INFO, "ramfb_irq_handler: 0x%x count:%lu\n", curr_addr, dev->irq_count);
+	reg_val = readl(dev->regs + SPI_STATUS0_REG);
+	/* Ignore an empty/stale IRQ after an aborted transfer's reset. */
+	if (!(reg_val & MTK_SPI_PAUSE_FINISH_INT_STATUS)) {
+		mtx_unlock(&dev->irq_lock);
+		return;
 	}
-	dev->irq_count++;
-#endif
 
 	status = zx_object_signal(dev->dma_event, 0, ZX_USER_SIGNAL_0);
 	if (status != ZX_OK) {
@@ -1213,8 +1145,6 @@ static zx_status_t spi_bind(void* ctx, zx_device_t* dev) {
 		goto fail;
 	}
 
-	spi_bti = device->bti;
-
 	// map register window
 	status = pdev_map_mmio(&device->pdev, 0, ZX_CACHE_POLICY_UNCACHED_DEVICE,
 								&device->regs, &device->regs_size,
@@ -1270,10 +1200,10 @@ static zx_status_t spi_bind(void* ctx, zx_device_t* dev) {
 	if (status != ZX_OK) {
 		goto fail;
 	}
-
 	return ZX_OK;
 
 fail:
+	zxlogf(ERROR, "spi: bind failed bus=%d status=%d\n", device->bus_id, status);
 	return status;
 }
 

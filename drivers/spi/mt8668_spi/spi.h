@@ -139,9 +139,6 @@ typedef struct spi_device {
     zx_handle_t irq_handle;
     pdev_irq_t out_irq;
     uint32_t irq;
-#ifdef __IRQ_DEBUG__
-    uint64_t irq_count;
-#endif
 
     bool stop_transfer;
     int bus_id;
@@ -155,7 +152,6 @@ typedef struct spi_device {
      */
     struct spi_client_device* cs_owner;
     bool cs_active;
-    zx_time_t cs_acquired_at;
 
     /*
      * Tracks all live spi_client_device instances spawned via spi_open().

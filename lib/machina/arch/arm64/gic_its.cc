@@ -8,6 +8,8 @@
 #include "garnet/lib/machina/arch/arm64/gic_its_private.h"
 #include "garnet/lib/machina/guest.h"
 
+#include <zircon/syscalls.h>
+
 #define COLLECTION_NOT_MAPPED ((uint32_t)~0)
 #define SZ_64K 0x00010000
 
@@ -197,9 +199,11 @@ void GicIts::ClearDevicItsCollectionLocked(uint32_t col_id) {
        device_iter != its_devices_.end(); device_iter++) {
     GicItsDevice* device = device_iter->second.get();
     for (int i = 0; i < device->max_event(); i++) {
-      if (device->ittes[i].collection->collection_id == col_id) {
-        device->ittes[i].collection = nullptr;
-      }
+      GicItsItte* ite = &device->ittes[i];
+      if (!ite->collection || ite->collection->collection_id != col_id)
+        continue;
+      RemoveKernelMsiMapping(device_iter->first, ite->event_id);
+      ite->collection = nullptr;
     }
   }
 }
@@ -401,6 +405,13 @@ void GicIts::ProcessMapdCmd(uint64_t* its_cmd) {
 
   auto device_iter = its_devices_.find(device_id);
   if (device_iter != its_devices_.end()) {
+    GicItsDevice* device = device_iter->second.get();
+    for (uint32_t i = 0; i < device->max_event(); i++) {
+      GicItsItte* ite = &device->ittes[i];
+      if (!ite->collection)
+        continue;
+      RemoveKernelMsiMapping(device_id, ite->event_id);
+    }
     its_devices_.erase(device_iter);
   }
 
@@ -582,6 +593,7 @@ void GicIts::ProcessMapiCmd(uint64_t* its_cmd) {
   lpi->irq = lpi_nr;
   ite->lpi = lpi.get();
   UpdateAffinity(lpi.get(), collection);
+  SyncKernelMsiMapping(device_id, event_id, lpi_nr, lpi->target_vcpu);
 
   gic_lpis_.push_back(std::move(lpi));
 }
@@ -616,6 +628,7 @@ void GicIts::ProcessMoviCmd(uint64_t* its_cmd) {
 
   ite->collection = collection;
   UpdateAffinity(ite->lpi, collection);
+  SyncKernelMsiMapping(device_id, event_id, ite->lpi->irq, ite->lpi->target_vcpu);
 }
 
 void GicIts::ProcessDiscardCmd(uint64_t* its_cmd) {
@@ -627,6 +640,7 @@ void GicIts::ProcessDiscardCmd(uint64_t* its_cmd) {
   if (ite && ite->collection) {
     ite->event_id = (uint32_t)-1;
     ite->collection = nullptr;
+    RemoveKernelMsiMapping(device_id, event_id);
   }
 }
 
@@ -647,6 +661,20 @@ void GicIts::ProcessMoveallCmd(uint64_t* its_cmd) {
 
   if (target1_addr == target2_addr)
     return;
+
+  for (const auto& device_iter : its_devices_) {
+    GicItsDevice* device = device_iter.second.get();
+    for (uint32_t i = 0; i < device->max_event(); i++) {
+      GicItsItte* ite = &device->ittes[i];
+      if (!ite->collection || !ite->lpi)
+        continue;
+      if (ite->lpi->target_vcpu != target1_addr)
+        continue;
+      ite->lpi->target_vcpu = target2_addr;
+      SyncKernelMsiMapping(device_iter.first, ite->event_id, ite->lpi->irq,
+                           target2_addr);
+    }
+  }
 
   for (auto lpi_iter = gic_lpis_.begin(); lpi_iter != gic_lpis_.end();
        lpi_iter++) {
@@ -871,6 +899,40 @@ void GicIts::InvalidLpiConfig(uint32_t irq) {
       UpdateLpiConfig(lpi, -1);
     }
   }
+}
+
+void GicIts::SyncKernelMsiMapping(uint64_t device_id, uint64_t event_id,
+                                  uint32_t vector, uint32_t target_vcpu) {
+#if MSI_IN_KERNEL
+  zx_status_t status = zx_guest_add_msi_mapping(guest_->handle(), device_id,
+                                                event_id, vector, target_vcpu);
+  if (status != ZX_OK) {
+    FXL_LOG(WARNING) << "Failed to sync MSI mapping to kernel: device_id="
+                     << device_id << ", event_id=" << event_id
+                     << ", vector=" << vector << ", target_vcpu=" << target_vcpu
+                     << ", status=" << status;
+  }
+#else
+  (void)device_id;
+  (void)event_id;
+  (void)vector;
+  (void)target_vcpu;
+#endif
+}
+
+void GicIts::RemoveKernelMsiMapping(uint64_t device_id, uint64_t event_id) {
+#if MSI_IN_KERNEL
+  zx_status_t status =
+      zx_guest_remove_msi_mapping(guest_->handle(), device_id, event_id);
+  if (status != ZX_OK) {
+    FXL_LOG(WARNING) << "Failed to remove MSI mapping from kernel: device_id="
+                     << device_id << ", event_id=" << event_id
+                     << ", status=" << status;
+  }
+#else
+  (void)device_id;
+  (void)event_id;
+#endif
 }
 
 }  // namespace machina

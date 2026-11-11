@@ -54,3 +54,5 @@ static inline bool is_sideband_chan(uint8_t vcpu_id) {
   return vcpu_id >= SIDEBAND_CHANNEL_MIN_VCPU &&
          vcpu_id <= SIDEBAND_CHANNEL_MAX_VCPU;
 }
+
+#define VHM_DEVICE_VIRTUAL  0

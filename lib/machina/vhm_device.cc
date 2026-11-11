@@ -22,7 +22,6 @@
 #include <lib/zx/vmar.h>
 #include <trusty_std.h>
 #include <uapi/err.h>
-#include <zircon/device/sysinfo.h>
 
 #include <trace/event.h>
 #include "utrace.h"
@@ -200,6 +199,27 @@ zx_status_t VhmDevice::Init(Guest* guest,
   interrupt_controller_ = interrupt_controller;
   gic_its_ = gic_its;
 
+  zx_status_t status = ZX_OK;
+
+#if VHM_IN_KERNEL
+  FXL_LOG(INFO) << "VHM device vmid=" << vmid_
+                << ": using kernel VHM path (VHM_IN_KERNEL)";
+  machina::VhmClientStatus vhm_err;
+  uint32_t kick_irq;
+
+  vhm_client_->GetKickIrq(vmid_, &vhm_err, &kick_irq);
+  FXL_LOG(INFO) << "VHM device: GetKickIrq returned, err=" << static_cast<int>(vhm_err)
+               << ", kick_irq=" << kick_irq;
+  FXL_CHECK(vhm_err == machina::VhmClientStatus::OK) << "VHM device: Failed to get kick_irq from SOS, cannot create UOS VHM";
+
+  status = zx_guest_vhm_setup(guest_->handle(), kick_irq, ioreq_vmo_.get());
+  FXL_CHECK(status == ZX_OK)  << "Failed to setup kernel VHM: " << status;
+  FXL_LOG(INFO) << "create el1 vhm successed with kick_irq=" << kick_irq;
+#else
+  FXL_LOG(INFO) << "VHM device vmid=" << vmid_
+                << ": using original userspace VHM path";
+#endif
+
   async::Loop loop;
   fidl::Binding<MappingListener> listener(this);
   machina::VhmClientStatus err;
@@ -222,7 +242,7 @@ zx_status_t VhmDevice::Init(Guest* guest,
       new std::condition_variable[NUM_VHM_SIDEBAND_CHANNELS]);
   side_chan_cv_ = std::move(cv);
 
-  zx_status_t status = zx::event::create(0, &vhm_shutdown_event_);
+  status = zx::event::create(0, &vhm_shutdown_event_);
   FXL_CHECK(status == ZX_OK);
   status = zx::port::create(0, &exception_port_);
   FXL_CHECK(status == ZX_OK);
@@ -391,8 +411,12 @@ void VhmDevice::OnInterrupt(uint32_t irq) {
 }
 
 void VhmDevice::OnNewMapping(uint64_t base, uint64_t size, uint8_t type) {
+#if VHM_IN_KERNEL
+  zx_status_t status = zx_guest_add_mmio_mapping(guest_->handle(), base, size, type);
+#else
   auto trap_type = static_cast<TrapType>(type);
   zx_status_t status = guest_->CreateMapping(trap_type, base, size, base, this);
+#endif
   FXL_CHECK(status == ZX_OK) << "unable to create mapping";
 }
 
@@ -615,10 +639,17 @@ zx_status_t VhmDevice::WriteInternal(uint8_t vcpu_id,
     FXL_LOG(INFO) << "change pci bar address, old:" << std::hex
                   << req->reqs.bar_realloc.old_addr << ", new:" << std::hex
                   << req->reqs.bar_realloc.new_addr;
+#if VHM_IN_KERNEL
+    zx_guest_remove_mmio_mapping(guest_->handle(),
+                                 req->reqs.bar_realloc.old_addr);
+    zx_guest_remove_mmio_mapping(guest_->handle(),
+                                 req->reqs.bar_realloc.new_addr);
+#else
     zx_guest_remove_trap(guest_->handle(), ZX_GUEST_TRAP_MEM,
                          req->reqs.bar_realloc.old_addr);
     zx_guest_remove_trap(guest_->handle(), ZX_GUEST_TRAP_MEM,
                          req->reqs.bar_realloc.new_addr);
+#endif
     this->OnNewMapping(req->reqs.bar_realloc.new_addr,
                        req->reqs.bar_realloc.size,
                        req->reqs.bar_realloc.type_type);

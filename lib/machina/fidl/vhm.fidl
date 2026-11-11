@@ -34,4 +34,5 @@ interface VhmService {
   7: GetMmioMappings(uint16 vmid, MappingListener listener) -> (VhmClientStatus @status);
   8: RegisterMessageListener(uint16 vmid, MessageListener listener) -> (VhmClientStatus @status);
   9: SetupChannel(uint16 vmid) -> (VhmClientStatus @status, handle<channel> cli, handle<channel> srv);
+  10: GetKickIrq(uint16 vmid) -> (VhmClientStatus @status, uint32 kick_irq);
 };

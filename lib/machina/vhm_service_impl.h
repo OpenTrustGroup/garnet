@@ -81,6 +81,7 @@ class VmContext {
   void get_vm_config(fsl::SizedVmo* vmo);
   zx::event* get_vm_ready_event() { return &vm_ready_event_; };
   void set_uos_exp_irq(uint32_t uos_exp_irq){ uos_exp_irq_ = uos_exp_irq; }
+  uint32_t kick_irq() const { return kick_irq_; }
 
 #ifdef _VHM_USE_CHANNEL_
   void HandleVhmChannelMsgLoop();
@@ -164,6 +165,9 @@ class VhmServiceImpl : public VhmRequestHandler, public VhmService {
 
   virtual void SetupChannel(uint16_t vmid, SetupChannelCallback callback);
 
+  virtual void GetKickIrq(uint16_t vmid,
+                         GetKickIrqCallback callback) final;
+
   // |VhmRequestHandler|
   virtual zx_status_t HandleVhmRequest(zx_vcpu_state_t* state) final;
 
@@ -176,7 +180,7 @@ class VhmServiceImpl : public VhmRequestHandler, public VhmService {
   uint64_t start_vm(uint64_t vmid);
   uint64_t set_ioreq_buffer(uint64_t vmid, uint64_t ioreq_buffer);
   uint64_t signal_ioreq_completion(uint64_t vmid, uint8_t vcpu_id);
-  uint64_t inject_msi(uint64_t vmid, uint64_t inject_msi_paddr);
+  uint64_t inject_msi(uint64_t vmid, uint64_t msi_addr, uint64_t msi_data);
   uint64_t set_vm_config(uint64_t vmid,
                          uint64_t config_addr,
                          uint64_t config_size);

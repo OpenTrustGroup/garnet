@@ -104,7 +104,7 @@ class GicIts : public IoHandler {
   void ProcessMoviCmd(uint64_t* its_cmd) __TA_REQUIRES(its_mutex_);
   void ProcessDiscardCmd(uint64_t* its_cmd) __TA_REQUIRES(its_mutex_);
   void ProcessClearCmd(uint64_t* its_cmd);
-  void ProcessMoveallCmd(uint64_t* its_cmd);
+  void ProcessMoveallCmd(uint64_t* its_cmd) __TA_REQUIRES(its_mutex_);
   void ProcessIntCmd(uint64_t* its_cmd) __TA_REQUIRES(its_mutex_);
   zx_status_t ResolveLpiLocked(uint64_t devid,
                                uint16_t evt_inx,
@@ -114,6 +114,9 @@ class GicIts : public IoHandler {
   void ProcessInvCmd(uint64_t* its_cmd) __TA_REQUIRES(its_mutex_);
   void ProcessInvAllCmd(uint64_t* its_cmd) __TA_REQUIRES(its_mutex_);
   void UpdateLpiConfig(GicLpiIrq* irq, int filter_vcpu);
+  void SyncKernelMsiMapping(uint64_t device_id, uint64_t event_id,
+                            uint32_t vector, uint32_t target_vcpu);
+  void RemoveKernelMsiMapping(uint64_t device_id, uint64_t event_id);
 
   Guest* guest_;
 

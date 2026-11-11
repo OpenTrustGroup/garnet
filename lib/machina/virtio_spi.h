@@ -3,7 +3,6 @@
 #ifndef GARNET_LIB_MACHINA_VIRTIO_SPI_H_
 #define GARNET_LIB_MACHINA_VIRTIO_SPI_H_
 #include <atomic>
-#include <deque>
 #include <fbl/intrusive_hash_table.h>
 #include <fbl/unique_ptr.h>
 #include <mutex>
@@ -108,48 +107,22 @@ class VirtioSPI : public VirtioDeviceBase<VIRTIO_ID_SPI, VIRTIO_SPI_Q_COUNT,
   virtual zx_status_t HandleSPICommand(VirtioQueue* queue,
                                uint16_t head,
                                uint32_t* used);
- protected:
-  static zx_status_t QueueHandler(VirtioQueue* queue,
-                                  uint16_t head,
-                                  uint32_t* used,
-                                  void* ctx);
 private:
   zx_status_t ReleaseSpiTrans(void);
-  uint8_t native_spi_proc(struct virtio_spi *vspi, struct virtio_spi_req *req, VirtioQueue* queue, uint16_t head);
+  uint8_t native_spi_proc(struct virtio_spi *vspi,
+                          struct virtio_spi_req *req);
+  static int XferQueueThread(void* ctx);
   static int CsQueueThread(void* ctx);
-  zx_status_t HandleSPICommandCsDeferred(VirtioQueue* queue, uint16_t head);
-  void TryCompletePendingCs(uint32_t bus);
-  // grt_spi_transfer_t trans[MAX_SPI_DEVICE_NUM];
+  zx_status_t HandleSPICommandCs(VirtioQueue* queue, uint16_t head);
   grt_spi_dma_transfer_t trans[MAX_SPI_DEVICE_NUM];
-  struct PendingCsRequest {
-    VirtioQueue* queue;
-    uint16_t head;
-    grt_spi_cs_t cs;
-  };
-  std::mutex pending_cs_lock_;
-  std::deque<PendingCsRequest> pending_cs_[MAX_SPI_DEVICE_NUM];
+  thrd_t xfer_thread_;
+  std::atomic<bool> xfer_thread_run_{false};
+  bool xfer_thread_started_ = false;
   thrd_t cs_thread_;
-  /*
-   * cs_thread_started_ : true once thrd_create succeeded; ~VirtioSPI uses
-   *                      this to know whether it must join.
-   * cs_thread_run_     : the cs worker keeps looping while this is true.
-   *                      ~VirtioSPI clears it, signals cs_wake_event_,
-   *                      then joins.
-   * cs_wake_event_     : zx_event_t used to wake the cs worker out of its
-   *                      idle wait whenever new work shows up (queue notify
-   *                      from guest, or another caller wants the loop to
-   *                      re-poll TryCompletePendingCs after releasing CS).
-   *                      It is also used to break the worker out of its
-   *                      idle wait at shutdown.
-   */
-  bool cs_thread_started_ = false;
   std::atomic<bool> cs_thread_run_{false};
-  zx_handle_t cs_wake_event_ = ZX_HANDLE_INVALID;
-  // zx_vaddr_t tx_memory[MAX_SPI_DEVICE_NUM];
-  // zx_vaddr_t rx_memory[MAX_SPI_DEVICE_NUM];
-  // bool fail_next = false;
-  struct virtio_spi *vspi;
-  int fd;
+  bool cs_thread_started_ = false;
+  struct virtio_spi *vspi = nullptr;
+  int fd = -1;
 };
 }  // namespace machina
 #endif  // GARNET_LIB_MACHINA_VIRTIO_SPI_H_

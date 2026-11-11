@@ -19,6 +19,12 @@ static const char* kSpiNodes[] = {
 };
 const int kSpiNodesCount = sizeof(kSpiNodes) / sizeof(kSpiNodes[0]);
 
+/* Linux SPI mode bits are carried verbatim by the virtio request. */
+#define GRT_SPI_MODE_CPHA      0x01U
+#define GRT_SPI_MODE_CPOL      0x02U
+#define GRT_SPI_MODE_LSB_FIRST 0x08U
+#define GRT_SPI_MODE_LOOP      0x20U
+
 typedef struct spi_transfer_head {
     uint32_t spi_clk_hz;
     uint32_t bus;

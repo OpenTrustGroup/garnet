@@ -1,29 +1,46 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "garnet/lib/machina/virtio_spi.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <string.h>
 #include <fbl/intrusive_hash_table.h>
 #include <fbl/unique_ptr.h>
+#include <new>
+#include <mutex>
 #include <thread>
 #include "lib/fxl/logging.h"
 #include <zircon/process.h>
 #include <zircon/syscalls.h>
 namespace machina {
 #define VIRTIO_SPI_F_ZERO_LENGTH_REQUEST	0
+#define VIRTIO_SPI_F_CS_RESULT	1
 #define VIRTIO_SPI_MSG_OK	0
 #define VIRTIO_SPI_MSG_ERR	1
+#define VIRTIO_SPI_MSG_BUSY	2
 
-constexpr zx_duration_t kSpiCsWorkerIdleDelay = ZX_MSEC(10);
+constexpr uint32_t kSpiMaxTransferSize = 65536;
+constexpr uint32_t kSpiMinSpeedHz = 10000;
+constexpr uint8_t kSpiBitsPerWord = 8;
+constexpr uint32_t kSpiSupportedMode = GRT_SPI_MODE_CPHA | GRT_SPI_MODE_CPOL |
+	GRT_SPI_MODE_LSB_FIRST | GRT_SPI_MODE_LOOP;
 
-static bool spi_cs_retryable(zx_status_t status) {
-	return status == ZX_ERR_ALREADY_BOUND || status == ZX_ERR_SHOULD_WAIT;
+static bool spi_guest_range_valid(const PhysMem& phys_mem, uint64_t addr,
+				  uint32_t len) {
+	const uint64_t phys_base = phys_mem.phys_base();
+	const size_t mem_size = phys_mem.size();
+
+	return addr >= phys_base && len <= mem_size &&
+		addr - phys_base <= mem_size - len;
 }
 
 struct native_spi_dev {
-	int fd;
-	int bus;
-	int chip_select;
+	/* queue(0) transfer handling and the CS worker can both lazily open the
+	 * same devfs node. Keep fd creation/destruction serialized. */
+	std::mutex open_lock;
+	int fd = -1;
+	int bus = -1;
+	int chip_select = 0;
 };
 
 struct virtio_spi_transfer_head {
@@ -39,26 +56,67 @@ struct virtio_spi_transfer_head {
 	uint8_t cs_change;
 	uint8_t tx_en;
 	uint8_t rx_en;
+	uint64_t send_time;
 };
 
 struct virtio_spi_transfer_end {
 	int result;
+	uint64_t time;
 };
 
 struct virtio_spi_req {
 	struct virtio_spi_transfer_head *head;
 	uint64_t rx_pa_buf;
 	uint64_t tx_pa_buf;
-	struct virtio_spi_transfer_end *end;
 };
 
 struct virtio_spi_cs {
 	bool enable;
 	uint32_t bus;
 };
+struct virtio_spi_cs_result {
+	uint8_t status;
+};
 
-static bool spi_cs_is_acquire(const grt_spi_cs_t* spi_cs) {
-	return !spi_cs->enable;
+static_assert(sizeof(virtio_spi_transfer_head) == 40,
+	"virtio-SPI request ABI changed");
+static_assert(sizeof(virtio_spi_transfer_end) == 16,
+	"virtio-SPI response ABI changed");
+static_assert(sizeof(virtio_spi_cs) == 8, "virtio-SPI CS ABI changed");
+static_assert(sizeof(virtio_spi_cs_result) == 1, "virtio-SPI CS response ABI changed");
+
+static bool spi_read_desc(VirtioQueue* queue, uint16_t index,
+			  size_t expected_len, bool writable, bool has_next,
+			  virtio_desc_t* desc, const char* name) {
+	zx_status_t status = queue->ReadDesc(index, desc);
+
+	if (status != ZX_OK || desc->addr == nullptr ||
+		desc->len != expected_len || desc->writable != writable ||
+		desc->has_next != has_next) {
+		FXL_LOG(ERROR) << "invalid virtio-spi " << name
+			<< " descriptor index=" << index << " status=" << status
+			<< " expected_len=" << expected_len;
+		if (status == ZX_OK)
+			FXL_LOG(ERROR) << "virtio-spi descriptor actual_len=" << desc->len
+				<< " writable=" << desc->writable
+				<< " has_next=" << desc->has_next;
+		return false;
+	}
+
+	return true;
+}
+
+static bool spi_transfer_valid(const PhysMem& phys_mem,
+			       const virtio_spi_transfer_head& head,
+			       const virtio_spi_req& req) {
+	return head.bus < MAX_SPI_DEVICE_NUM && head.len > 0 &&
+		head.len <= kSpiMaxTransferSize &&
+		spi_guest_range_valid(phys_mem, req.tx_pa_buf, head.len) &&
+		spi_guest_range_valid(phys_mem, req.rx_pa_buf, head.len) &&
+		head.spi_clk_hz > 0 && head.speed_hz >= kSpiMinSpeedHz &&
+		head.bits_per_word == kSpiBitsPerWord &&
+		!(head.mode & ~kSpiSupportedMode) &&
+		head.word_delay_usecs == 0 && head.delay_usecs == 0;
 }
 
 /*
@@ -67,11 +125,14 @@ static bool spi_cs_is_acquire(const grt_spi_cs_t* spi_cs) {
 struct virtio_spi {
 	struct native_spi_dev *native_spi[MAX_SPI_DEVICE_NUM];
 };
-char * native_spi_configs = ((char*)"0.0,1.0,2.0,3.0,4.0,5.0,6.0,7.0");
+/* MT8668 exposes the SPI buses selected by each guest's virtio DT nodes. */
+static const char native_spi_configs[] =
+	"0.0,1.0,4.0";
 static int dm_strtol(const char *s, char **end, unsigned int base, long *val)
 {
 	if (!s)
 		return -1;
+	errno = 0;
 	*val = strtol(s, end, base);
 	if ((end && *end == s) || errno == ERANGE)
 		return -1;
@@ -91,15 +152,13 @@ static int virtio_spi_parse(struct virtio_spi *vspi, char *optstr)
 {
 	int bus = 0, chip = 0;
 	int n_spi = 0;
-	int fd = 0;
-	char native_path[20];
 	char *cstr, *lstr, *tmp;
 	tmp = optstr;
 	while ((cstr = strsep(&tmp, ",")) != NULL) {
 		if (cstr[0] == '\0')
 			continue;
 		lstr = strsep(&cstr, ".");
-		if ((lstr[0] == '\0') || (cstr[0] == '\0'))
+		if (!lstr || !cstr || lstr[0] == '\0' || cstr[0] == '\0')
 			continue;
 
 		if (dm_strtoi(lstr, NULL, 10, &bus) || (bus < 0) ||
@@ -112,16 +171,11 @@ static int virtio_spi_parse(struct virtio_spi *vspi, char *optstr)
 			FXL_LOG(ERROR) << "too many adapter, only support " << MAX_SPI_DEVICE_NUM;
 			return 0;
 		}
-		memset(native_path, 0, 20);
-		snprintf(native_path, sizeof(native_path), "/dev/spidev%d.%d", bus, chip);
-		native_path[sizeof(native_path) - 1] = '\0';
-		printf("spi %s fd %d bus %d chip %d\n", native_path, fd, bus, chip);
-		vspi->native_spi[n_spi] = (struct native_spi_dev *)calloc(1, sizeof(struct native_spi_dev));
+		vspi->native_spi[n_spi] = new (std::nothrow) native_spi_dev;
 		if (!vspi->native_spi[n_spi]) {
 			FXL_LOG(ERROR) << "failed to allocate native spi config";
 			return 0;
 		}
-		vspi->native_spi[n_spi]->fd = -1;
 		vspi->native_spi[n_spi]->bus = bus;
 		vspi->native_spi[n_spi]->chip_select = chip;
 		n_spi++;
@@ -134,7 +188,7 @@ static struct native_spi_dev *native_spi_find(struct virtio_spi *vspi, int bus)
 	int i = 0;
 	if (!vspi)
 		return NULL;
-	if (bus >= kSpiNodesCount)
+	if (bus < 0 || bus >= kSpiNodesCount)
 		return NULL;
 	for (i =0; i< MAX_SPI_DEVICE_NUM; i++) {
 		if (!vspi->native_spi[i]) {
@@ -146,16 +200,49 @@ static struct native_spi_dev *native_spi_find(struct virtio_spi *vspi, int bus)
 	}
 	return NULL;
 }
-uint8_t VirtioSPI::native_spi_proc(struct virtio_spi *vspi, struct virtio_spi_req *req, VirtioQueue* queue, uint16_t head)
+
+/* The platform SPI driver and Machina are started independently.  Do not
+ * permanently disable the virtio device just because the devfs node was not
+ * published during VirtioSPI construction; retry the open when a guest first
+ * uses the controller. */
+static bool native_spi_ensure_open(struct native_spi_dev *native_spi)
+{
+	int fd;
+
+	if (!native_spi || native_spi->bus < 0 || native_spi->bus >= kSpiNodesCount)
+		return false;
+	std::lock_guard<std::mutex> lock(native_spi->open_lock);
+	if (native_spi->fd >= 0)
+		return true;
+
+	fd = open(kSpiNodes[native_spi->bus], O_RDWR);
+	if (fd < 0) {
+		FXL_LOG(ERROR) << "failed to open spi dev " << native_spi->bus
+				   << " (" << kSpiNodes[native_spi->bus]
+				   << "), errno=" << errno;
+		return false;
+	}
+
+	native_spi->fd = fd;
+	return true;
+}
+
+uint8_t VirtioSPI::native_spi_proc(struct virtio_spi *vspi,
+				  struct virtio_spi_req *req)
 {
 	struct native_spi_dev *native_spi;
-	uint8_t status;
+	zx_status_t status;
 	native_spi = native_spi_find(vspi, req->head->bus);
 	if (!native_spi) {
 		FXL_LOG(ERROR) << __func__ << ": could not find device for addr\n";
 		return VIRTIO_SPI_MSG_ERR;
 	}
-	if (native_spi->fd < 0) {
+	if (req->head->chip_select != native_spi->chip_select) {
+		FXL_LOG(ERROR) << __func__ << ": invalid chip select "
+				   << req->head->chip_select << " for bus " << req->head->bus;
+		return VIRTIO_SPI_MSG_ERR;
+	}
+	if (!native_spi_ensure_open(native_spi)) {
 		FXL_LOG(ERROR) << __func__ << ": invalid spi fd for bus " << req->head->bus;
 		return VIRTIO_SPI_MSG_ERR;
 	}
@@ -175,9 +262,20 @@ uint8_t VirtioSPI::native_spi_proc(struct virtio_spi *vspi, struct virtio_spi_re
 	trans[req->head->bus].rx = req->rx_pa_buf;
 	trans[req->head->bus].size = req->head->len;
 
-	FXL_LOG(ERROR) << "DEBUG_BE_SPI: spi dma transfer size: " << trans[req->head->bus].size << ", tx_pa: " << std::hex << trans[req->head->bus].tx << ", rx_pa: "  << std::hex << trans[req->head->bus].rx;
-
-	status = ioctl_grt_spi_dma_transfer(native_spi->fd, &trans[req->head->bus]);
+	const PhysMem& mem = phys_mem();
+	auto* tx = mem.as<uint8_t>(req->tx_pa_buf - mem.phys_base(), req->head->len);
+	auto* rx = mem.as<uint8_t>(req->rx_pa_buf - mem.phys_base(), req->head->len);
+	/* The DDK DMA engine reads guest TX and writes guest RX memory. */
+	zx_cache_flush(tx, req->head->len, ZX_CACHE_FLUSH_DATA);
+	zx_cache_flush(rx, req->head->len,
+		ZX_CACHE_FLUSH_DATA | ZX_CACHE_FLUSH_INVALIDATE);
+	status = ioctl_grt_spi_dma_transfer(native_spi->fd,
+		&trans[req->head->bus]);
+	zx_cache_flush(rx, req->head->len,
+		ZX_CACHE_FLUSH_DATA | ZX_CACHE_FLUSH_INVALIDATE);
+	if (status != ZX_OK)
+		FXL_LOG(ERROR) << "virtio-spi DMA ioctl failed bus="
+			<< req->head->bus << " status=" << status;
 	if (status != ZX_OK) {
 		status = VIRTIO_SPI_MSG_ERR;
 	} else {
@@ -187,99 +285,88 @@ uint8_t VirtioSPI::native_spi_proc(struct virtio_spi *vspi, struct virtio_spi_re
 	return status;
 }
 
-void VirtioSPI::TryCompletePendingCs(uint32_t bus)
+zx_status_t VirtioSPI::HandleSPICommandCs(VirtioQueue* queue, uint16_t head)
 {
-	struct native_spi_dev *native_spi;
-	PendingCsRequest pending;
-	zx_status_t status;
+	virtio_desc_t request_desc;
+	virtio_desc_t response_desc;
+	virtio_spi_cs request;
+	virtio_spi_cs_result response = { VIRTIO_SPI_MSG_ERR };
+	grt_spi_cs_t cs;
+	native_spi_dev* native_spi;
+	zx_status_t status = queue->ReadDesc(head, &request_desc);
+	bool has_result;
 
-	native_spi = native_spi_find(vspi, bus);
-	if (!native_spi || native_spi->fd < 0) {
-		return;
+	if (status != ZX_OK || request_desc.addr == nullptr ||
+	    request_desc.len != sizeof(request) || request_desc.writable) {
+		FXL_LOG(ERROR) << "virtio-spi invalid CS request descriptor";
+		return queue->Return(head, 0);
 	}
+	has_result = request_desc.has_next;
+	if (has_result && !spi_read_desc(queue, request_desc.next,
+			sizeof(response), true, false, &response_desc,
+			"CS response"))
+		return queue->Return(head, 0);
 
-	while (true) {
-		{
-			std::lock_guard<std::mutex> lock(pending_cs_lock_);
-			if (pending_cs_[bus].empty()) {
-				return;
-			}
-			pending = pending_cs_[bus].front();
-		}
-
-		status = ioctl_grt_spi_set_cs(native_spi->fd, &pending.cs);
-		if (spi_cs_retryable(status)) {
-			return;
-		}
-
-		{
-			std::lock_guard<std::mutex> lock(pending_cs_lock_);
-			if (!pending_cs_[bus].empty() && pending_cs_[bus].front().head == pending.head) {
-				pending_cs_[bus].pop_front();
-			}
-		}
-
-		if (status != ZX_OK) {
-			FXL_LOG(ERROR) << "SPI pending CS failed on bus " << bus << ", status " << status;
-			pending.queue->Return(pending.head, 0);
-			continue;
-		}
-
-		pending.queue->Return(pending.head, 0);
-		return;
+	memcpy(&request, request_desc.addr, sizeof(request));
+	status = ZX_ERR_NOT_FOUND;
+	native_spi = native_spi_find(vspi, request.bus);
+	if (native_spi_ensure_open(native_spi)) {
+		cs.bus = request.bus;
+		cs.enable = request.enable;
+		status = ioctl_grt_spi_set_cs(native_spi->fd, &cs);
 	}
+	if (status == ZX_OK)
+		response.status = VIRTIO_SPI_MSG_OK;
+	else if (status == ZX_ERR_ALREADY_BOUND || status == ZX_ERR_SHOULD_WAIT)
+		response.status = VIRTIO_SPI_MSG_BUSY;
+	if (status != ZX_OK && status != ZX_ERR_ALREADY_BOUND &&
+	    status != ZX_ERR_SHOULD_WAIT)
+		FXL_LOG(ERROR) << "virtio-spi CS ioctl failed bus="
+			<< request.bus << " status=" << status;
+	if (has_result)
+		memcpy(response_desc.addr, &response, sizeof(response));
+	return queue->Return(head, has_result ? sizeof(response) : 0);
 }
 
-zx_status_t VirtioSPI::HandleSPICommandCsDeferred(VirtioQueue* queue, uint16_t head)
+int VirtioSPI::XferQueueThread(void* ctx)
 {
-	virtio_desc_t request_cs_desc;
-	struct virtio_spi_cs *spi_cs;
-	struct native_spi_dev *native_spi;
-	zx_status_t status;
-	grt_spi_cs_t cs;
+	VirtioSPI* spi = reinterpret_cast<VirtioSPI*>(ctx);
+	VirtioQueue* queue = spi->queue(0);
 
-	queue->ReadDesc(head, &request_cs_desc);
-	if (request_cs_desc.addr == NULL) {
-		FXL_LOG(ERROR) << "request_cs_desc addr is invalid!\n";
-		return queue->Return(head, 0);
-	}
+	while (spi->xfer_thread_run_.load()) {
+		uint16_t head;
+		uint32_t used = 0;
+		zx_signals_t observed = 0;
+		zx_status_t status = queue->NextAvail(&head);
 
-	spi_cs = (struct virtio_spi_cs *)request_cs_desc.addr;
-	native_spi = native_spi_find(vspi, spi_cs->bus);
-	if (!native_spi || native_spi->fd < 0) {
-		FXL_LOG(ERROR) << "invalid spi device for CS bus " << spi_cs->bus;
-		return queue->Return(head, 0);
-	}
-
-	cs.bus = spi_cs->bus;
-	cs.enable = spi_cs->enable;
-	status = ioctl_grt_spi_set_cs(native_spi->fd, &cs);
-	if (spi_cs_is_acquire(&cs) && spi_cs_retryable(status)) {
-		std::lock_guard<std::mutex> lock(pending_cs_lock_);
-		pending_cs_[cs.bus].push_back({ queue, head, cs });
-		FXL_LOG(INFO) << "SPI CS acquire queued on bus " << cs.bus << ", status " << status;
-		/* Wake the worker so it polls TryCompletePendingCs without
-		 * waiting for the kSpiCsWorkerIdleDelay tick. */
-		if (cs_wake_event_ != ZX_HANDLE_INVALID) {
-			zx_object_signal(cs_wake_event_, 0, ZX_USER_SIGNAL_0);
+		if (status == ZX_ERR_SHOULD_WAIT) {
+			status = zx_object_wait_one(queue->event(),
+				VirtioQueue::SIGNAL_QUEUE_AVAIL, ZX_TIME_INFINITE,
+				&observed);
+			if (status != ZX_OK && spi->xfer_thread_run_.load()) {
+				FXL_LOG(ERROR) << "virtio-spi transfer wait failed: " << status;
+				break;
+			}
+			continue;
 		}
-		return ZX_OK;
-	}
-
-	if (status != ZX_OK) {
-		FXL_LOG(ERROR) << "SPI CS failed on bus " << cs.bus << ", status " << status;
-	}
-
-	status = queue->Return(head, 0);
-	if (!spi_cs_is_acquire(&cs)) {
-		TryCompletePendingCs(cs.bus);
-		/* Releasing CS may unblock another bus's pending acquire; ensure
-		 * the worker re-evaluates promptly. */
-		if (cs_wake_event_ != ZX_HANDLE_INVALID) {
-			zx_object_signal(cs_wake_event_, 0, ZX_USER_SIGNAL_0);
+		if (status != ZX_OK) {
+			FXL_LOG(ERROR) << "virtio-spi failed to get descriptor: " << status;
+			continue;
 		}
+		status = spi->HandleSPICommand(queue, head, &used);
+		zx_status_t return_status = queue->Return(head, used);
+		if (return_status != ZX_OK) {
+			FXL_LOG(ERROR) << "virtio-spi failed to return descriptor: "
+					   << return_status;
+			break;
+		}
+		if (status == ZX_ERR_STOP)
+			break;
+		if (status != ZX_OK)
+			FXL_LOG(ERROR) << "virtio-spi transfer handler failed: " << status;
 	}
-	return status;
+
+	return 0;
 }
 
 int VirtioSPI::CsQueueThread(void* ctx)
@@ -287,80 +374,47 @@ int VirtioSPI::CsQueueThread(void* ctx)
 	VirtioSPI* spi = reinterpret_cast<VirtioSPI*>(ctx);
 	VirtioQueue* cs_queue = spi->queue(1);
 
-	/*
-	 * Worker now exits cleanly when cs_thread_run_ becomes false and the
-	 * wake event is signaled by ~VirtioSPI. This eliminates the previous
-	 * unbounded `while (true)` loop and the busy 10ms polling.
-	 *
-	 * Idle wait strategy:
-	 *   - Wait on TWO objects via zx_object_wait_many:
-	 *       (a) the queue's event (set by guest notifying new descriptors,
-	 *           drained by NextAvailLocked when the avail ring empties)
-	 *       (b) cs_wake_event_, signaled by:
-	 *             * HandleSPICommandCsDeferred when a request was just
-	 *               enqueued for retry, or when CS was just released
-	 *             * ~VirtioSPI on shutdown
-	 *   - When pending_cs_ is non-empty (host CS owned by another OS),
-	 *     fall back to a finite timeout so we re-poll periodically.
-	 *   - Otherwise block indefinitely until either object signals.
-	 */
 	while (spi->cs_thread_run_.load()) {
 		uint16_t head;
-		bool did_work = false;
+		zx_signals_t observed = 0;
+		zx_status_t status = cs_queue->NextAvail(&head);
 
-		while (cs_queue->NextAvail(&head) == ZX_OK) {
-			did_work = true;
-			zx_status_t status = spi->HandleSPICommandCsDeferred(cs_queue, head);
-			if (status != ZX_OK) {
-				FXL_LOG(ERROR) << "virtio-spi-cs handler failed: " << status;
+		if (status == ZX_ERR_SHOULD_WAIT) {
+			/* Kick signals this event. NextAvail clears it when the queue
+			 * drains, so do not clear it here and race with a new kick. */
+			status = zx_object_wait_one(cs_queue->event(),
+				VirtioQueue::SIGNAL_QUEUE_AVAIL, ZX_TIME_INFINITE,
+				&observed);
+			if (status != ZX_OK && spi->cs_thread_run_.load()) {
+				FXL_LOG(ERROR) << "virtio-spi CS wait failed: " << status;
+				break;
 			}
-			if (!spi->cs_thread_run_.load()) {
-				return 0;
-			}
-		}
-
-		bool has_pending = false;
-		for (uint32_t bus = 0; bus < MAX_SPI_DEVICE_NUM; bus++) {
-			spi->TryCompletePendingCs(bus);
-			{
-				std::lock_guard<std::mutex> lock(spi->pending_cs_lock_);
-				if (!spi->pending_cs_[bus].empty()) {
-					has_pending = true;
-				}
-			}
-		}
-
-		if (!spi->cs_thread_run_.load()) {
-			break;
-		}
-		if (did_work) {
 			continue;
 		}
-
-		zx_wait_item_t items[2] = {};
-		items[0].handle = cs_queue->event();
-		items[0].waitfor = VirtioQueue::SIGNAL_QUEUE_AVAIL;
-		items[1].handle = spi->cs_wake_event_;
-		items[1].waitfor = ZX_USER_SIGNAL_0;
-
-		zx_time_t deadline = has_pending
-			? zx_deadline_after(kSpiCsWorkerIdleDelay)
-			: ZX_TIME_INFINITE;
-		zx_status_t st = zx_object_wait_many(items, 2, deadline);
-		(void)st;  /* timeouts and wake signals are both fine; we re-poll */
-		if (items[1].pending & ZX_USER_SIGNAL_0) {
-			zx_object_signal(spi->cs_wake_event_, ZX_USER_SIGNAL_0, 0);
+		if (status != ZX_OK) {
+			FXL_LOG(ERROR) << "virtio-spi failed to get CS descriptor: " << status;
+			break;
 		}
+
+		status = spi->HandleSPICommandCs(cs_queue, head);
+		if (status != ZX_OK)
+			FXL_LOG(ERROR) << "virtio-spi-cs handler failed: " << status;
 	}
 
 	return 0;
 }
 
 VirtioSPI::VirtioSPI(const PhysMem& phys_mem)
-	: VirtioDeviceBase(phys_mem) {
+	/* This SPI frontend uses PCI INTx. Advertising MSI-X currently routes
+	 * completions to ITS events that the guest has not mapped. Use the same
+	 * PCI interrupt configuration as RTC/EINT so Return wakes the guest. */
+	: VirtioDeviceBase(phys_mem, Transport::PCI, false) {
 	int i = 0, spi_cnt = 0;
-	zx_status_t status;
 	char * opts = strdup(native_spi_configs);
+	if (!opts) {
+		FXL_LOG(ERROR) << "failed to duplicate SPI configuration";
+		return;
+	}
 	vspi = (struct virtio_spi *)calloc(1, sizeof(struct virtio_spi));
 	if (!vspi) {
 		FXL_LOG(ERROR) << ("calloc returns NULL\n");
@@ -380,50 +434,40 @@ VirtioSPI::VirtioSPI(const PhysMem& phys_mem)
 		config_.chip_select[i] = vspi->native_spi[i]->chip_select;
 	}
 	free(opts);
-	add_device_features(1 << VIRTIO_SPI_F_ZERO_LENGTH_REQUEST);
+	add_device_features((1 << VIRTIO_SPI_F_ZERO_LENGTH_REQUEST) |
+		(1 << VIRTIO_SPI_F_CS_RESULT));
 	for (i = 0; i < spi_cnt; i++) {
 		int bus = vspi->native_spi[i]->bus;
 		if (bus >= kSpiNodesCount) {
 			FXL_LOG(ERROR) << "invalid spi bus " << bus;
 			continue;
 		}
-		fd = open(kSpiNodes[bus], O_RDWR);
-		if (fd < 0) {
-			FXL_LOG(ERROR) << "failed to open spi dev " << bus;
-			continue;
-		}
-		vspi->native_spi[i]->fd = fd;
+		/* This may legitimately fail during early boot, before the platform
+		 * driver has published its devfs child. native_spi_ensure_open()
+		 * retries on the first guest request. */
+		(void)native_spi_ensure_open(vspi->native_spi[i]);
 	}
 
-	status = queue(0)->Poll(&VirtioSPI::QueueHandler, this, "virtio-spi-xfer");
-	if (status != ZX_OK) {
-		FXL_LOG(ERROR) << "Failed to start transfer queue poll: " << status;
+	xfer_thread_run_.store(true);
+	int ret = thrd_create_with_name(&xfer_thread_, VirtioSPI::XferQueueThread,
+		this, "virtio-spi-xfer");
+	if (ret != thrd_success) {
+		xfer_thread_run_.store(false);
+		FXL_LOG(ERROR) << "Failed to start transfer queue thread: " << ret;
 		return;
 	}
-
-	/*
-	 * Create the wake event before spawning the cs worker. The worker uses
-	 * this event to block when there is no work, instead of busy-polling on
-	 * a 10ms timer. We also keep ownership of the thread (NOT detached), so
-	 * ~VirtioSPI can perform an orderly join. Without the join, when an SOS
-	 * process terminates the cs worker continues running against an already-
-	 * freed VirtioSPI / vspi, which races with descriptor cleanup and
-	 * eventually faults.
-	 */
-	status = zx_event_create(0, &cs_wake_event_);
-	if (status != ZX_OK) {
-		FXL_LOG(ERROR) << "Failed to create cs wake event: " << status;
-		return;
-	}
-
+	xfer_thread_started_ = true;
 	cs_thread_run_.store(true);
-	int ret = thrd_create_with_name(&cs_thread_, VirtioSPI::CsQueueThread, this,
+	ret = thrd_create_with_name(&cs_thread_, VirtioSPI::CsQueueThread, this,
 		"virtio-spi-cs");
 	if (ret != thrd_success) {
-		FXL_LOG(ERROR) << "Failed to start cs queue thread: " << ret;
 		cs_thread_run_.store(false);
-		zx_handle_close(cs_wake_event_);
-		cs_wake_event_ = ZX_HANDLE_INVALID;
+		FXL_LOG(ERROR) << "Failed to start cs queue thread: " << ret;
+		xfer_thread_run_.store(false);
+		zx_object_signal(queue(0)->event(), 0,
+			VirtioQueue::SIGNAL_QUEUE_AVAIL);
+		thrd_join(xfer_thread_, NULL);
+		xfer_thread_started_ = false;
 		return;
 	}
 	cs_thread_started_ = true;
@@ -432,57 +476,24 @@ VirtioSPI::VirtioSPI(const PhysMem& phys_mem)
 VirtioSPI::~VirtioSPI() {
 	int i;
 
-	if (queue(0)) {
-		queue(0)->Terminate();
-		queue(0)->Join();
+	xfer_thread_run_.store(false);
+	if (xfer_thread_started_) {
+		zx_object_signal(queue(0)->event(), 0,
+			VirtioQueue::SIGNAL_QUEUE_AVAIL);
+		thrd_join(xfer_thread_, NULL);
+		xfer_thread_started_ = false;
 	}
-
-	/*
-	 * Order matters here. The cs worker dereferences members of *this* and
-	 * of vspi (via native_spi_find) on every iteration, so we must stop &
-	 * join it before freeing those resources. Previously the worker was
-	 * detached, so ~VirtioSPI raced with the still-running thread; on SOS
-	 * exit this manifested as use-after-free in the worker.
-	 */
+	cs_thread_run_.store(false);
 	if (cs_thread_started_) {
-		cs_thread_run_.store(false);
-		if (cs_wake_event_ != ZX_HANDLE_INVALID) {
-			zx_object_signal(cs_wake_event_, 0, ZX_USER_SIGNAL_0);
-		}
-		thrd_join(cs_thread_, nullptr);
+		zx_object_signal(queue(1)->event(), 0,
+			VirtioQueue::SIGNAL_QUEUE_AVAIL);
+		thrd_join(cs_thread_, NULL);
 		cs_thread_started_ = false;
 	}
-	if (cs_wake_event_ != ZX_HANDLE_INVALID) {
-		zx_handle_close(cs_wake_event_);
-		cs_wake_event_ = ZX_HANDLE_INVALID;
-	}
-
-	/*
-	 * Drain any pending CS retry requests. These hold guest virtio queue
-	 * heads; if we do not return them, the guest's queue would leak entries
-	 * that may be reused by a fresh boot of the same guest after a reset
-	 * (which previously caused the worker to "complete" stale heads against
-	 * the new ring). Returning them here is harmless because the guest is
-	 * already detaching; if the guest is rebooting, it will re-issue any
-	 * needed CS acquires after restart.
-	 */
-	{
-		std::lock_guard<std::mutex> lock(pending_cs_lock_);
-		for (uint32_t bus = 0; bus < MAX_SPI_DEVICE_NUM; bus++) {
-			while (!pending_cs_[bus].empty()) {
-				PendingCsRequest pending = pending_cs_[bus].front();
-				pending_cs_[bus].pop_front();
-				if (pending.queue) {
-					pending.queue->Return(pending.head, 0);
-				}
-			}
-		}
-	}
-
 	ReleaseSpiTrans();
 	if (vspi) {
 		for (i = 0; i < MAX_SPI_DEVICE_NUM; i++) {
-			free(vspi->native_spi[i]);
+			delete vspi->native_spi[i];
 		}
 	}
 	free(vspi);
@@ -499,6 +510,7 @@ zx_status_t machina::VirtioSPI::ReleaseSpiTrans(void) {
 		if (!vspi->native_spi[i]) {
 			continue;
 		}
+		std::lock_guard<std::mutex> lock(vspi->native_spi[i]->open_lock);
 		if (vspi->native_spi[i]->fd >= 0) {
 			close(vspi->native_spi[i]->fd);
 			vspi->native_spi[i]->fd = -1;
@@ -509,62 +521,50 @@ zx_status_t machina::VirtioSPI::ReleaseSpiTrans(void) {
 	return ZX_OK;
 }
 
-zx_status_t VirtioSPI::QueueHandler(VirtioQueue* queue,
-									uint16_t head,
-									uint32_t* used,
-									void* ctx) {
-	VirtioSPI* spi = reinterpret_cast<VirtioSPI*>(ctx);
-	return spi->HandleSPICommand(queue, head, used);
-}
-
 zx_status_t VirtioSPI::HandleSPICommand(VirtioQueue* queue,
                                         uint16_t head,
                                         uint32_t* used) {
 	virtio_desc_t request_head_desc;
-    virtio_desc_t request_tx_pa_desc;
+	virtio_desc_t request_tx_pa_desc;
 	virtio_desc_t request_rx_pa_desc;
 	virtio_desc_t request_end_desc;
+	struct virtio_spi_transfer_head request_head;
+	struct virtio_spi_transfer_end response = {};
+	struct virtio_spi_req req = {};
 
-	struct virtio_spi_req req;
+	response.result = VIRTIO_SPI_MSG_ERR;
 
-	queue->ReadDesc(head, &request_head_desc);
-
-	if (!request_head_desc.has_next) {
-		FXL_LOG(ERROR) << " does not contain a tx_pa descriptor";
+	if (!spi_read_desc(queue, head, sizeof(request_head), false, true,
+			   &request_head_desc, "request header")) {
 		return ZX_OK;
 	}
-	queue->ReadDesc(request_head_desc.next, &request_tx_pa_desc);
-
-    if (!request_tx_pa_desc.has_next) {
-        FXL_LOG(ERROR) << "does not contain a rx_pa descriptor";
-        return ZX_OK;
-    }
-    queue->ReadDesc(request_tx_pa_desc.next, &request_rx_pa_desc);
-
-	if (!request_rx_pa_desc.has_next) {
-		FXL_LOG(ERROR) << "does not contain a end descriptor";
+	if (!spi_read_desc(queue, request_head_desc.next, sizeof(req.tx_pa_buf),
+			   false, true, &request_tx_pa_desc, "TX address")) {
 		return ZX_OK;
 	}
-    queue->ReadDesc(request_rx_pa_desc.next, &request_end_desc);
+	if (!spi_read_desc(queue, request_tx_pa_desc.next, sizeof(req.rx_pa_buf),
+			   false, true, &request_rx_pa_desc, "RX address")) {
+		return ZX_OK;
+	}
+	if (!spi_read_desc(queue, request_rx_pa_desc.next, sizeof(response), true,
+			   false, &request_end_desc, "response")) {
+		return ZX_OK;
+	}
 
-	req.head = (struct virtio_spi_transfer_head *)request_head_desc.addr;
-	req.end = (struct virtio_spi_transfer_end *)request_end_desc.addr;
-
-    if (request_tx_pa_desc.len != sizeof(uint64_t)) {
-        FXL_LOG(ERROR) << "tx_pa descriptor wrong size: " << request_tx_pa_desc.len;
-        return ZX_ERR_INVALID_ARGS;
-    }
-    req.tx_pa_buf = *(uint64_t *)request_tx_pa_desc.addr;
-
-    if (request_rx_pa_desc.len != sizeof(uint64_t)) {
-        FXL_LOG(ERROR) << "rx_pa descriptor wrong size: " << request_rx_pa_desc.len;
-        return ZX_ERR_INVALID_ARGS;
-    }
-    req.rx_pa_buf = *(uint64_t *)request_rx_pa_desc.addr;
-
-    req.end->result = native_spi_proc(vspi, &req, queue, head);
-
-	*used += sizeof(struct virtio_spi_transfer_end) + req.head->len;
+	memcpy(&request_head, request_head_desc.addr, sizeof(request_head));
+	memcpy(&req.tx_pa_buf, request_tx_pa_desc.addr, sizeof(req.tx_pa_buf));
+	memcpy(&req.rx_pa_buf, request_rx_pa_desc.addr, sizeof(req.rx_pa_buf));
+	req.head = &request_head;
+	if (spi_transfer_valid(phys_mem(), request_head, req)) {
+		response.result = native_spi_proc(vspi, &req);
+	} else {
+		FXL_LOG(ERROR) << "invalid virtio-spi transfer bus=" << request_head.bus
+			       << " len=" << request_head.len
+			       << " speed=" << request_head.speed_hz
+			       << " mode=0x" << std::hex << request_head.mode;
+	}
+	memcpy(request_end_desc.addr, &response, sizeof(response));
+	*used += sizeof(response);
 
 	return ZX_OK;
 }

@@ -31,6 +31,7 @@
 
 #include "dump.h"
 #include "garnet/lib/machina/monitor_virtio.h"
+#include "garnet/lib/machina/virtio_eint.h"
 #include "utrace.h"
 
 #define HC_CREATE_VM 0x80000010
@@ -98,11 +99,12 @@ zx_status_t VhmServiceImpl::HandleVhmRequest(zx_vcpu_state_t* state) {
     // Place the most frequently called case at the beginning of the
     // switch statement to improve branch hit rate
     case HC_INJECT_MSI: {
-      auto msi = phys_mem_.as<acrn_msi_entry>(to_offset(p1));
+      uint64_t msi_addr = p1;
+      uint64_t msi_data = p2;
 #ifdef WITH_CROSS_VM_DUMP
-      cvmd_tp_add_ticks(CROSS_VM_DUMP_VDEV_NOTIFY_H2G, 2, msi->msi_addr);
+      cvmd_tp_add_ticks(CROSS_VM_DUMP_VDEV_NOTIFY_H2G, 2, msi_addr);
 #endif
-      result = inject_msi(p0, p1);
+      result = inject_msi(p0, msi_addr, msi_data);
       break;
     }
     case HC_NOTIFY_REQUEST_FINISH:
@@ -168,34 +170,12 @@ uint64_t VhmServiceImpl::create_vm(uint64_t create_vm_paddr) {
   }
 
   int rc = nbl_act_feature(NMT_ACT_FEAT_MAX_VM);
-
-  if (rc < 0) {
-    int max_retries = 2;
-    int rc_retry = rc;
-
-    for (int i = 0; i < max_retries; i++) {
-        zx_nanosleep(zx_deadline_after(ZX_MSEC(100)));
-        rc_retry = nbl_act_feature(NMT_ACT_FEAT_MAX_VM);
-
-        FXL_LOG(ERROR) << "license max_vm failed, retry " << (i+1)
-                       << ", orig rc=" << rc
-                       << ", retry rc=" << rc_retry;
-
-        if (rc_retry >= 0) {
-            break;
-        }
-    }
-
-    rc = rc_retry;
-  }
-
   if (rc < 0) {
     FXL_LOG(ERROR) << "Failed to query license [max_vm], rc=" << rc;
-    return -1;
   }
 
   /* vm_map_.size() + 1: number of uos + single sos */
-  if (vm_map_.size() + 1 >= rc) {
+  if ((rc >= 0) && (vm_map_.size() + 1 >= rc)) {
     FXL_LOG(ERROR) << "Number of VMs reach license [max_vm]: " << rc;
     return -1;
   }
@@ -226,23 +206,22 @@ uint64_t VhmServiceImpl::create_vm(uint64_t create_vm_paddr) {
   return 0;
 }
 
-uint64_t VhmServiceImpl::inject_msi(uint64_t vmid, uint64_t inject_msi_paddr) {
+uint64_t VhmServiceImpl::inject_msi(uint64_t vmid, uint64_t msi_addr,
+                                    uint64_t msi_data) {
   std::lock_guard<std::mutex> lock(vm_map_lock_);
-  auto msi = phys_mem_.as<acrn_msi_entry>(to_offset(inject_msi_paddr));
   auto context = FindActiveVmContextLocked(vmid);
 #ifdef WITH_CROSS_VM_DUMP
-  cvmd_tp_add_ticks(CROSS_VM_DUMP_VDEV_NOTIFY_H2G, 3, inject_msi_paddr);
+  cvmd_tp_add_ticks(CROSS_VM_DUMP_VDEV_NOTIFY_H2G, 3, msi_addr);
 #endif
   if (likely(context)) {
 #ifdef WITH_CROSS_VM_DUMP
-    cvmd_tp_add(CROSS_VM_DUMP_VDEV_NOTIFY_H2G, 4, inject_msi_paddr,
-                msi->msi_addr);
+    cvmd_tp_add(CROSS_VM_DUMP_VDEV_NOTIFY_H2G, 4, msi_addr, msi_data);
 #endif
-    context->send_interrupt(msi->msi_addr, msi->msi_data);
+    context->send_interrupt(msi_addr, msi_data);
     return 0;
   } else {
 #ifdef WITH_CROSS_VM_DUMP
-    cvmd_tp_add_ticks(CROSS_VM_DUMP_VDEV_NOTIFY_H2G, 5, inject_msi_paddr);
+    cvmd_tp_add_ticks(CROSS_VM_DUMP_VDEV_NOTIFY_H2G, 5, msi_addr);
 #endif
     FXL_LOG(ERROR) << "vmid " << vmid << " not found";
     return -1;
@@ -274,6 +253,17 @@ uint64_t VhmServiceImpl::destroy_vm(uint64_t vmid) {
   }
   guest_->TeeVmDestroy((int32_t)vmid);
   context->Shutdown();
+
+  // UOS is force-killed above, so ~VirtioEINT() does not run. Drop this VM's
+  // host EINT pins the same way 78 standalone does.
+  zx_status_t eint_status =
+      DestroyEintVmState(static_cast<int32_t>(context->vmid()));
+  if (eint_status != ZX_OK) {
+    FXL_LOG(WARNING) << "Failed to clean up EINT state for vmid " << vmid
+                     << ", status:" << eint_status;
+  } else {
+    FXL_LOG(INFO) << "Cleaned up EINT state for vmid " << vmid;
+  }
 
   machina::GpuSchedulerServiceImpl* gpu_sched_raw = nullptr;
   gpu_sched_raw = guest_->GetGpuSchedService();
@@ -547,6 +537,25 @@ void VhmServiceImpl::SetupChannel(uint16_t vmid,
 
   callback(VhmClientStatus::OK, std::move(cli_remote), std::move(srv_remote));
 #endif
+}
+
+void VhmServiceImpl::GetKickIrq(uint16_t vmid,
+                               GetKickIrqCallback callback) {
+  std::lock_guard<std::mutex> lock(vm_map_lock_);
+
+  FXL_LOG(INFO) << "GetKickIrq called with vmid=" << vmid;
+
+  auto it = vm_map_.find(vmid);
+  if (it == vm_map_.end() || it->second.shutting_down || !it->second.context) {
+    FXL_LOG(ERROR) << "GetKickIrq: vmid " << vmid << " not found in vm_map_";
+    callback(VhmClientStatus::NOT_FOUND, 0);
+    return;
+  }
+
+  uint32_t kick_irq = it->second.context->kick_irq();
+  FXL_LOG(INFO) << "GetKickIrq: found vmid " << vmid << ", kick_irq=" << kick_irq;
+
+  callback(VhmClientStatus::OK, kick_irq);
 }
 
 uint64_t VhmServiceImpl::mmio_trap_dump(uint64_t vmid) {

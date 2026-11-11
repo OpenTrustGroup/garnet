@@ -121,13 +121,15 @@ class VirtioDevice {
   }
 
  protected:
-  VirtioDevice(uint8_t device_id,
+  VirtioDevice(uint16_t device_id,
                size_t config_size,
                VirtioQueue* queues,
                uint16_t num_queues,
                const PhysMem& phys_mem,
                Transport transport = Transport::PCI,
-               bool enable_msix = true);
+               bool enable_msix = true,
+               uint16_t subsystem_id = 0,
+               uint16_t subsystem_vendor_id = 0);
 
  private:
   // Temporarily expose our state to the PCI transport until the proper
@@ -151,7 +153,9 @@ class VirtioDevice {
   uint32_t driver_features_sel_ __TA_GUARDED(mutex_) = 0;
 
   // Virtio device id.
-  const uint8_t device_id_;
+  const uint16_t device_id_;
+  const uint16_t subsystem_id_;
+  const uint16_t subsystem_vendor_id_;
 
   // Device status field as defined in Virtio 1.0, Section 2.1.
   uint8_t status_ __TA_GUARDED(mutex_) = 0;
@@ -189,7 +193,9 @@ class VirtioDevice {
 template <uint16_t VIRTIO_ID,
           int NUM_QUEUES,
           typename ConfigType,
-          uint16_t QUEUE_SIZE_MAX = 128>
+          uint16_t QUEUE_SIZE_MAX = 128,
+          uint16_t SUBSYSTEM_ID = VIRTIO_ID,
+          uint16_t SUBSYSTEM_VENDOR_ID = 0>
 class VirtioDeviceBase : public VirtioDevice {
  public:
   VirtioDeviceBase(const PhysMem& phys_mem, Transport transport = Transport::PCI, bool enable_msix = true)
@@ -199,7 +205,9 @@ class VirtioDeviceBase : public VirtioDevice {
                      NUM_QUEUES,
                      phys_mem,
                      transport,
-                     enable_msix) {
+                     enable_msix,
+                     SUBSYSTEM_ID,
+                     SUBSYSTEM_VENDOR_ID) {
     // Advertise support for common/bus features.
     add_device_features(kVirtioBusFeatures);
     for (int i = 0; i < NUM_QUEUES; ++i) {

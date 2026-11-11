@@ -17,14 +17,18 @@
 
 namespace machina {
 
-VirtioDevice::VirtioDevice(uint8_t device_id,
+VirtioDevice::VirtioDevice(uint16_t device_id,
                            size_t config_size,
                            VirtioQueue* queues,
                            uint16_t num_queues,
                            const PhysMem& phys_mem,
                            Transport transport,
-                           bool enable_msix)
+                           bool enable_msix,
+                           uint16_t subsystem_id,
+                           uint16_t subsystem_vendor_id)
     : device_id_(device_id),
+      subsystem_id_(subsystem_id ? subsystem_id : device_id),
+      subsystem_vendor_id_(subsystem_vendor_id),
       device_config_size_(config_size),
       queues_(queues),
       num_queues_(num_queues),

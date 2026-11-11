@@ -32,10 +32,6 @@ namespace machina {
 static constexpr uint16_t kNumRpmbQueues = 1;
 static constexpr uint16_t kRpmbQueueSize = 128;
 
-#ifndef VIRTIO_ID_UFS_RPMB
-#define VIRTIO_ID_UFS_RPMB		56 /* virtio ufs rpmb */
-#endif
-
 struct virtio_rpmb_config_t {};
 
 struct virtio_rpmb_context {
@@ -45,7 +41,12 @@ struct virtio_rpmb_context {
 };
 
 class VirtioRpmb
-    : public VirtioDeviceBase<VIRTIO_ID_UFS_RPMB, kNumRpmbQueues, virtio_rpmb_config_t> {
+    : public VirtioDeviceBase<VIRTIO_TRANS_ID_MTK_PROPRIETARY,
+                              kNumRpmbQueues,
+                              virtio_rpmb_config_t,
+                              kRpmbQueueSize,
+                              VIRTIO_SUBSYSTEM_ID_MTK_UFS_RPMB,
+                              PCI_SUBVENDOR_ID_MTK> {
  public:
 	VirtioRpmb(const PhysMem& phys_mem, uint16_t vmid,
 	           Transport transport,

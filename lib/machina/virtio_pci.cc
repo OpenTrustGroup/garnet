@@ -15,7 +15,7 @@
 #include "garnet/lib/machina/virtio_device.h"
 #include "garnet/lib/machina/virtio_queue.h"
 #include "lib/fxl/logging.h"
-#define VIRTIO_ID_I2C_ADAPTER 34 
+#define VIRTIO_ID_I2C 44
 
 namespace machina {
 
@@ -504,7 +504,8 @@ static constexpr uint32_t virtio_pci_class_code(uint16_t virtio_id) {
     case VIRTIO_ID_EINT:
     case VIRTIO_ID_SPI:
     case VIRTIO_ID_RTC:
-    case VIRTIO_ID_I2C_ADAPTER:
+    case VIRTIO_ID_I2C:
+    case VIRTIO_TRANS_ID_MTK_PROPRIETARY:
       return 0x02000000;
     case VIRTIO_ID_CONSOLE:
       return 0x07020000;
@@ -530,10 +531,11 @@ VirtioQueue* VirtioPci::selected_queue() const {
 
 VirtioPci::VirtioPci(VirtioDevice* device)
     : PciDevice({
-          .device_id = virtio_pci_id(device->device_id_),
+          .device_id = device->subsystem_vendor_id_ ? device->device_id_
+                                                    : virtio_pci_id(device->device_id_),
           .vendor_id = kPciVendorIdVirtio,
-          .subsystem_id = device->device_id_,
-          .subsystem_vendor_id = 0,
+          .subsystem_id = device->subsystem_id_,
+          .subsystem_vendor_id = device->subsystem_vendor_id_,
           .device_class = virtio_pci_device_class(device->device_id_),
       }),
       device_(device),

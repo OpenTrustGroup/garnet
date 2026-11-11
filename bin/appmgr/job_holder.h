@@ -32,6 +32,10 @@
 
 namespace component {
 
+#ifdef __Nebula__
+void InitAppmgrDispatcher();
+#endif
+
 class JobHolder {
  public:
   JobHolder(JobHolder* parent,

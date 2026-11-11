@@ -52,6 +52,10 @@ int main(int argc, char** argv) {
     return -1;
   component::JobHolder root_job_holder(nullptr, std::move(h1), kRootLabel);
 
+#ifdef __Nebula__
+  component::InitAppmgrDispatcher();
+#endif
+
   component::ApplicationControllerPtr sysmgr;
   auto run_sysmgr = [&root_job_holder, &sysmgr] {
     component::ApplicationLaunchInfo launch_info;

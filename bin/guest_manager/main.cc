@@ -4,7 +4,6 @@
 #include "garnet/lib/machina/remoteproc_manager.h"
 #include "garnet/lib/machina/cross_vm_lock.h"
 #include "garnet/bin/smc_communication/smc_communication.h"
-#include "garnet/bin/suspend/device_suspend.h"
 #include "garnet/lib/features/features.h"
 #include "garnet/public/lib/guest_allocator/cpp/guest_allocator.h"
 #include "lib/fxl/files/file.h"
@@ -125,12 +124,6 @@ int main(int argc, char** argv) {
     if (status != ZX_OK) {
       FXL_LOG(ERROR) << "Failed to initialize SmcCommunication: " << status;
     }
-  }
-
-  DeviceSuspend* device_suspend = DeviceSuspend::GetInstance();
-  status = device_suspend->Initialize();
-  if (status != ZX_OK) {
-    FXL_LOG(WARNING) << "Failed to initialize DeviceSuspend: " << status;
   }
 
   auto vmm_manager = GuestManagerImpl::BuildFromFile(

@@ -183,7 +183,6 @@ shared_library("machina") {
     "//zircon/public/lib/hid",
     "//zircon/public/lib/virtio",
     "//zircon/public/lib/zx",
-    "//garnet/bin/suspend:lib",
   ]
 
   defines = [
@@ -192,6 +191,8 @@ shared_library("machina") {
     "RPROC_NOTIFY_WITH_PHYS_IRQ",
     "WITH_CROSS_VM_DUMP",
 #    "VHE_MMIO_TRAP_DEBUG"
+    "VHM_IN_KERNEL=1",
+    "MSI_IN_KERNEL=1",
   ]
 
   deps = [

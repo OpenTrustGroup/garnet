@@ -87,6 +87,8 @@ executable("bin_sos") {
     "tee-smc.h",
     "top.cc",
     "top.h",
+    "crash_dump.cc",
+    "crash_dump.h",
     "bootloader/bootloader.cc",
     "bootloader/dummy.cc",
     "bootloader/linux.cc",
@@ -106,12 +108,12 @@ executable("bin_sos") {
     ":vmm_controller_teardown",
     "//garnet/lib/block_locator",
     "//zircon/system/public:public",
+    "//garnet/lib/utrace",
     "//zircon/public/lib/block-client",
     "//zircon/public/lib/fdio",
     "//zircon/system/ulib/task-utils:compiler",
     "//garnet/public/lib/virtualization/fidl",
     "//garnet/lib/vmlog_store",
-    "//garnet/bin/suspend:lib",
   ]
 
   defines = [

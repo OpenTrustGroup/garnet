@@ -1,9 +1,83 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include <cerrno>
+#include <cctype>
+#include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <zircon/syscalls.h>
 
 #include "lib/fxl/logging.h"
 #include "smc_communication.h"
+
+namespace {
+
+constexpr char kDmctlPath[] = "/dev/misc/dmctl";
+
+zx_status_t WriteToDmctl(const char* cmd) {
+  size_t cmd_len = strlen(cmd);
+
+  int fd = open(kDmctlPath, O_WRONLY);
+  if (fd < 0) {
+    FXL_LOG(ERROR) << "Failed to open " << kDmctlPath << ", errno: " << errno;
+    return ZX_ERR_IO;
+  }
+
+  ssize_t ret = write(fd, cmd, cmd_len);
+  if (ret < 0) {
+    int saved_errno = errno;
+    close(fd);
+    FXL_LOG(ERROR) << "Failed to write '" << cmd << "' to " << kDmctlPath
+                   << ", errno: " << saved_errno;
+    return ZX_ERR_IO;
+  }
+
+  close(fd);
+  if (static_cast<size_t>(ret) != cmd_len) {
+    FXL_LOG(ERROR) << "Short write to " << kDmctlPath << ": " << ret
+                   << "/" << cmd_len;
+    return ZX_ERR_IO;
+  }
+
+  return ZX_OK;
+}
+
+zx_status_t ForceReboot() {
+  zx_status_t status = zx_smc_communication_force_reboot();
+  if (status == ZX_ERR_NO_RESOURCES) {
+    FXL_LOG(ERROR) << "smc communication not initialized, initializing";
+    status = zx_smc_communication_init();
+    if (status == ZX_OK) {
+      status = zx_smc_communication_force_reboot();
+    }
+  }
+  return status;
+}
+
+zx_status_t TriggerGracefulReboot() {
+  zx_status_t status = zx_smc_communication_prepare_reboot();
+  if (status != ZX_OK) {
+    FXL_LOG(ERROR) << "Failed to prepare VM reboot, ret: " << status
+                   << ", continue with devmgr reboot";
+  }
+
+  FXL_LOG(INFO) << "[SYS_SHUTDOWN] smc_communication: issuing reboot to devmgr";
+  status = WriteToDmctl("reboot");
+  if (status != ZX_OK) {
+    // prepare_reboot may already have told Yocto to power off. dmctl
+    // failure must not leave SOS running with guests shutting down.
+    FXL_LOG(ERROR) << "dmctl reboot failed: " << status
+                   << ", falling back to force reboot";
+    status = ForceReboot();
+    if (status != ZX_OK) {
+      FXL_LOG(ERROR) << "force reboot failed: " << status;
+    }
+  }
+  return status;
+}
+
+}  // namespace
 
 SmcCommunication* SmcCommunication::instance_ = nullptr;
 std::mutex SmcCommunication::instance_mutex_;
@@ -154,7 +228,7 @@ zx_status_t SmcCommunication::HandleCmd(const std::string& cmd,
   zx_status_t status;
 
   if (cmd == "secure reboot") {
-    status = zx_smc_communication_secure_reboot();
+    status = TriggerGracefulReboot();
     if (status != ZX_OK) {
       FXL_LOG(ERROR) << "Failed to secure reboot system, ret: " << status;
       return status;
@@ -169,6 +243,12 @@ zx_status_t SmcCommunication::HandleCmd(const std::string& cmd,
     status = zx_smc_communication_vm_poweroff(src_vmid, tgt_vmid);
     if (status != ZX_OK) {
       FXL_LOG(ERROR) << "Failed to poweroff vm: " << tgt_vmid << ", ret: "<< status;
+      return status;
+    }
+  } else if (cmd == "reboot soc") {
+    status = zx_smc_communication_reboot_soc();
+    if (status != ZX_OK) {
+      FXL_LOG(ERROR) << "Failed to reboot soc: " << status;
       return status;
     }
   } else {

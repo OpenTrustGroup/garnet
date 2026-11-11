@@ -4,18 +4,29 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 #include "garnet/bin/appmgr/job_holder.h"
+#include <algorithm>
+#include <errno.h>
 #include <fcntl.h>
 #include <fdio/namespace.h>
 #include <fdio/util.h>
 #include <launchpad/launchpad.h>
 #include <lib/async/default.h>
 #include <lib/zx/process.h>
+#include <string.h>
 #include <unistd.h>
 #include <zircon/process.h>
 #include <zircon/processargs.h>
 #include <zircon/status.h>
+#include <zircon/appmgr.h>
+#include <zircon/device/dmctl.h>
+#include <zircon/syscalls/port.h>
 
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <threads.h>
 #include <utility>
+#include <vector>
 
 #include "garnet/bin/appmgr/dynamic_library_loader.h"
 #include "garnet/bin/appmgr/namespace_builder.h"
@@ -36,6 +47,7 @@
 #include "nbl/grt_trusty_helper.h"
 #include "nbl/otrp_vfs_proxy.h"
 #include <zircon/syscalls.h>
+#include <zircon/syscalls/hypervisor.h>
 #include <zircon/syscalls/policy.h>
 #endif
 
@@ -50,6 +62,52 @@ constexpr char kAppArv0[] = "/pkg/bin/app";
 constexpr char kLegacyFlatExportedDirPath[] = "meta/legacy_flat_exported_dir";
 constexpr char kRuntimePath[] = "meta/runtime";
 constexpr char kSandboxPath[] = "meta/sandbox";
+
+#ifdef __Nebula__
+constexpr char kPowerWatcherDev[] = "/dev/misc/power-watcher";
+constexpr char kPmServiceDev[] = "/dev/misc/pm-service";
+constexpr uint32_t kPowerWatcherFanoutGraceMs =
+    (DMCTL_POWER_NOTIFY_GRACE_MS > 500)
+        ? (DMCTL_POWER_NOTIFY_GRACE_MS - 500)
+        : DMCTL_POWER_NOTIFY_GRACE_MS;
+constexpr uint32_t kFatalPowerWatcherFanoutGraceMs =
+    (DMCTL_POWER_FATAL_REBOOT_GRACE_MS > 50)
+        ? (DMCTL_POWER_FATAL_REBOOT_GRACE_MS - 50)
+        : DMCTL_POWER_FATAL_REBOOT_GRACE_MS;
+constexpr zx_duration_t kFatalRebootCompletionReserve = ZX_MSEC(50);
+
+struct PowerWatcherClient {
+  uint32_t id = 0;
+  bool subscribed = false;
+  bool fatal_reboot_subscribed = false;
+  std::string name;
+  zx::channel channel;
+};
+
+std::mutex g_power_watcher_lock;
+// Serializes BroadcastPowerMessageAndWait so two notifies cannot interleave
+// writes on the same client channels. The client-list mutex is not held
+// across wait/sleep.
+std::mutex g_power_watcher_fanout_lock;
+std::atomic<bool> g_power_watcher_fanout_in_progress{false};
+std::mutex g_power_watcher_init_lock;
+std::atomic<bool> g_fatal_reboot_pending{false};
+bool g_power_watcher_registered = false;
+uint32_t g_power_watcher_next_client_id = 1;
+std::atomic<uint32_t> g_fatal_reboot_power_watcher_seq{0};
+std::vector<PowerWatcherClient> g_power_watcher_clients;
+std::mutex g_pm_service_broker_lock;
+zx_handle_t g_pm_service_broker = ZX_HANDLE_INVALID;
+
+uint32_t NextFatalRebootPowerWatcherSeq() {
+  uint32_t seq =
+      g_fatal_reboot_power_watcher_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (seq == 0) {
+    seq = g_fatal_reboot_power_watcher_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+  }
+  return seq;
+}
+#endif
 
 enum class LaunchType {
   kProcess,
@@ -78,6 +136,887 @@ void PublishServicesForFirstNestedEnvironment(ServiceProviderBridge* services) {
   services->ServeDirectory(zx::channel(request));
   request = ZX_HANDLE_INVALID;
 }
+
+#ifdef __Nebula__
+zx_status_t RegisterPowerWatcherAt(const char* path, zx_handle_t* out) {
+  zx_handle_t local = ZX_HANDLE_INVALID;
+  zx_handle_t remote = ZX_HANDLE_INVALID;
+  zx_status_t status = zx_channel_create(0, &local, &remote);
+  if (status != ZX_OK)
+    return status;
+
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) {
+    zx_handle_close(local);
+    zx_handle_close(remote);
+    return ZX_ERR_NOT_FOUND;
+  }
+
+  status = ioctl_dmctl_add_power_watcher(fd, &remote);
+  close(fd);
+  // SET_HANDLE ioctls consume the handle argument even on failure.
+  if (status != ZX_OK) {
+    zx_handle_close(local);
+    return status;
+  }
+
+  *out = local;
+  return ZX_OK;
+}
+
+zx_status_t RegisterPmServiceAt(const char* path, zx_handle_t* out) {
+  zx_handle_t local = ZX_HANDLE_INVALID;
+  zx_handle_t remote = ZX_HANDLE_INVALID;
+  zx_status_t status = zx_channel_create(0, &local, &remote);
+  if (status != ZX_OK)
+    return status;
+
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) {
+    FXL_LOG(ERROR) << "PM service bootstrap: open " << path << " failed errno="
+                   << errno << " (" << strerror(errno) << ")";
+    zx_handle_close(local);
+    zx_handle_close(remote);
+    return ZX_ERR_NOT_FOUND;
+  }
+
+  status = ioctl_dmctl_add_pm_service(fd, &remote);
+  close(fd);
+  // SET_HANDLE ioctls consume the handle argument even on failure.
+  if (status != ZX_OK) {
+    FXL_LOG(ERROR) << "PM service bootstrap: ioctl add service failed status="
+                   << status << " (" << zx_status_get_string(status) << ")";
+    zx_handle_close(local);
+    return status;
+  }
+
+  *out = local;
+  return ZX_OK;
+}
+
+int PmServiceBootstrapThread(void* arg) {
+  struct BootstrapEndpoint {
+    zx_handle_t handle;
+    uint64_t key;
+  };
+
+  zx_handle_t broker = (zx_handle_t)(uintptr_t)arg;
+  zx_handle_t port = ZX_HANDLE_INVALID;
+  zx_status_t status = zx_port_create(0, &port);
+  if (status != ZX_OK) {
+    zx_handle_close(broker);
+    return 0;
+  }
+
+  constexpr uint64_t kBrokerKey = 1;
+  status = zx_object_wait_async(broker, port, kBrokerKey,
+                                ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED,
+                                ZX_WAIT_ASYNC_REPEATING);
+  if (status != ZX_OK) {
+    zx_handle_close(port);
+    zx_handle_close(broker);
+    return 0;
+  }
+
+  std::vector<BootstrapEndpoint> endpoints;
+  uint64_t next_key = kBrokerKey + 1;
+  for (;;) {
+    zx_port_packet_t packet = {};
+    status = zx_port_wait(port, ZX_TIME_INFINITE, &packet, 0);
+    if (status != ZX_OK)
+      break;
+
+    if (packet.key == kBrokerKey) {
+      if (packet.signal.observed & ZX_CHANNEL_PEER_CLOSED)
+        break;
+
+      for (;;) {
+        dmctl_pm_service_bootstrap_msg_t request = {};
+        zx_handle_t server = ZX_HANDLE_INVALID;
+        uint32_t actual = 0;
+        uint32_t hcount = 0;
+        status = zx_channel_read(broker, 0, &request, &server,
+                                 sizeof(request), 1, &actual, &hcount);
+        if (status == ZX_ERR_SHOULD_WAIT)
+          break;
+        if (status != ZX_OK)
+          break;
+        if (actual != sizeof(request) || hcount != 1 ||
+            request.op != DMCTL_PM_SERVICE_BROKER_ENDPOINT) {
+          if (hcount == 1)
+            zx_handle_close(server);
+          continue;
+        }
+
+        uint64_t key = next_key++;
+        if (key == kBrokerKey)
+          key = next_key++;
+        status = zx_object_wait_async(
+            server, port, key, ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED,
+            ZX_WAIT_ASYNC_REPEATING);
+        if (status != ZX_OK) {
+          zx_handle_close(server);
+          continue;
+        }
+        endpoints.push_back({server, key});
+      }
+      continue;
+    }
+
+    auto endpoint = std::find_if(
+        endpoints.begin(), endpoints.end(),
+        [&packet](const BootstrapEndpoint& candidate) { return candidate.key == packet.key; });
+    if (endpoint == endpoints.end())
+      continue;
+
+    dmctl_pm_service_bootstrap_msg_t request = {};
+    zx_handle_t reply_channel = ZX_HANDLE_INVALID;
+    uint32_t actual = 0;
+    uint32_t hcount = 0;
+    status = zx_channel_read(endpoint->handle, 0, &request, &reply_channel,
+                             sizeof(request), 1, &actual, &hcount);
+    if (status == ZX_ERR_SHOULD_WAIT) {
+      if (packet.signal.observed & ZX_CHANNEL_PEER_CLOSED) {
+        zx_handle_close(endpoint->handle);
+        endpoints.erase(endpoint);
+      }
+      continue;
+    }
+    if (status != ZX_OK || actual != sizeof(request) || hcount != 1 ||
+        request.op != DMCTL_PM_SERVICE_BOOTSTRAP_REQUEST) {
+      if (status != ZX_ERR_PEER_CLOSED) {
+        FXL_LOG(ERROR) << "PM service bootstrap request read failed status=" << status
+                       << " actual=" << actual << " handles=" << hcount;
+      }
+      if (status == ZX_OK && hcount == 1)
+        zx_handle_close(reply_channel);
+      zx_handle_close(endpoint->handle);
+      endpoints.erase(endpoint);
+      continue;
+    }
+
+    zx_handle_t service_endpoint = ZX_HANDLE_INVALID;
+    status = RegisterPmServiceAt(kPmServiceDev, &service_endpoint);
+    if (status != ZX_OK) {
+      FXL_LOG(ERROR) << "PM service bootstrap request failed status=" << status
+                     << " (" << zx_status_get_string(status) << ")";
+    }
+    dmctl_pm_service_bootstrap_msg_t reply = {
+        .op = DMCTL_PM_SERVICE_BOOTSTRAP_RESPONSE,
+        .status = status,
+    };
+    if (status == ZX_OK) {
+      status = zx_channel_write(reply_channel, 0, &reply, sizeof(reply),
+                                &service_endpoint, 1);
+      if (status != ZX_OK) {
+        FXL_LOG(ERROR) << "PM service bootstrap response write failed status=" << status
+                       << " (" << zx_status_get_string(status) << ")";
+        zx_handle_close(service_endpoint);
+      }
+    } else {
+      zx_status_t reply_status =
+          zx_channel_write(reply_channel, 0, &reply, sizeof(reply), nullptr, 0);
+      if (reply_status != ZX_OK) {
+        FXL_LOG(ERROR) << "PM service bootstrap error response write failed status="
+                       << reply_status << " (" << zx_status_get_string(reply_status)
+                       << ")";
+      }
+    }
+    zx_handle_close(reply_channel);
+    zx_handle_close(endpoint->handle);
+    endpoints.erase(endpoint);
+  }
+  for (const auto& endpoint : endpoints)
+    zx_handle_close(endpoint.handle);
+  zx_handle_close(port);
+  zx_handle_close(broker);
+  return 0;
+}
+
+bool GraphSchedulerEnabled() {
+  uint32_t profile = 0;
+  return zx_system_get_pm_profile(&profile) == ZX_OK &&
+         (profile & ZX_PM_PROFILE_GRAPH) != 0;
+}
+
+bool PowerWatcherEnabled() {
+  uint32_t profile = 0;
+  return zx_system_get_pm_profile(&profile) == ZX_OK &&
+         (profile & ZX_PM_PROFILE_PW_WATCHER) != 0;
+}
+
+bool EnsurePmServiceBroker() {
+  std::lock_guard<std::mutex> guard(g_pm_service_broker_lock);
+  if (g_pm_service_broker != ZX_HANDLE_INVALID) {
+    return true;
+  }
+
+  zx_handle_t thread_endpoint = ZX_HANDLE_INVALID;
+  zx_handle_t broker = ZX_HANDLE_INVALID;
+  zx_status_t status = zx_channel_create(0, &thread_endpoint, &broker);
+  if (status != ZX_OK) {
+    FXL_LOG(ERROR) << "PM service broker channel creation failed status=" << status
+                   << " (" << zx_status_get_string(status) << ")";
+    return false;
+  }
+
+  thrd_t thread;
+  if (thrd_create(&thread, PmServiceBootstrapThread,
+                  (void*)(uintptr_t)thread_endpoint) != thrd_success) {
+    FXL_LOG(ERROR) << "PM service broker thread creation failed";
+    zx_handle_close(thread_endpoint);
+    zx_handle_close(broker);
+    return false;
+  }
+  // The bootstrap thread owns |thread_endpoint|.  |broker| is retained by
+  // appmgr to queue one server endpoint for each application.
+  thrd_detach(thread);
+  g_pm_service_broker = broker;
+  return true;
+}
+
+void PushPmServiceHandle(const std::string& name,
+                         std::vector<uint32_t>* ids,
+                         std::vector<zx_handle_t>* handles) {
+  if (!GraphSchedulerEnabled()) {
+    return;
+  }
+  if (!EnsurePmServiceBroker()) {
+    FXL_LOG(ERROR) << "PM service handle injection skipped for " << name;
+    return;
+  }
+
+  // Channel endpoints intentionally do not carry ZX_RIGHT_DUPLICATE in this
+  // Zircon version.  Create one bootstrap endpoint per application instead of
+  // duplicating a shared endpoint, then hand the server endpoint to the broker
+  // thread for registration with devmgr.
+  zx_handle_t app = ZX_HANDLE_INVALID;
+  zx_handle_t server = ZX_HANDLE_INVALID;
+  zx_status_t status = zx_channel_create(0, &app, &server);
+  if (status != ZX_OK) {
+    FXL_LOG(ERROR) << "PM service bootstrap channel creation failed for " << name
+                   << " status=" << status << " ("
+                   << zx_status_get_string(status) << ")";
+    return;
+  }
+
+  dmctl_pm_service_bootstrap_msg_t request = {
+      .op = DMCTL_PM_SERVICE_BROKER_ENDPOINT,
+  };
+  {
+    std::lock_guard<std::mutex> guard(g_pm_service_broker_lock);
+    if (g_pm_service_broker == ZX_HANDLE_INVALID) {
+      zx_handle_close(server);
+      zx_handle_close(app);
+      FXL_LOG(ERROR) << "PM service broker became unavailable for " << name;
+      return;
+    }
+    status = zx_channel_write(g_pm_service_broker, 0, &request, sizeof(request), &server, 1);
+  }
+  if (status != ZX_OK) {
+    zx_handle_close(server);
+    zx_handle_close(app);
+    FXL_LOG(ERROR) << "PM service bootstrap request failed for " << name
+                   << " status=" << status << " ("
+                   << zx_status_get_string(status) << ")";
+    return;
+  }
+  ids->push_back(DMCTL_PM_SERVICE_STARTUP_HANDLE);
+  handles->push_back(app);
+  FXL_VLOG(1) << "PM service handle injected for " << name;
+}
+
+long PowerWatcherElapsedMs(zx_time_t start) {
+  return static_cast<long>((zx_clock_get(ZX_CLOCK_MONOTONIC) - start) /
+                           ZX_MSEC(1));
+}
+
+void RemoveInvalidPowerWatcherClientsLocked() {
+  for (auto it = g_power_watcher_clients.begin();
+       it != g_power_watcher_clients.end();) {
+    if (!it->channel.is_valid())
+      it = g_power_watcher_clients.erase(it);
+    else
+      ++it;
+  }
+}
+
+bool PowerWatcherPeerClosed(const zx::channel& channel) {
+  if (!channel.is_valid())
+    return true;
+  zx_signals_t observed = 0;
+  zx_status_t status = zx_object_wait_one(
+      channel.get(), ZX_CHANNEL_PEER_CLOSED, 0, &observed);
+  return status == ZX_OK && (observed & ZX_CHANNEL_PEER_CLOSED);
+}
+
+void PruneClosedPowerWatcherClientsLocked() {
+  for (auto& client : g_power_watcher_clients) {
+    if (PowerWatcherPeerClosed(client.channel))
+      client.channel.reset();
+  }
+  RemoveInvalidPowerWatcherClientsLocked();
+}
+
+void ResetPowerWatcherClientByIdLocked(uint32_t id) {
+  for (auto& client : g_power_watcher_clients) {
+    if (client.id == id) {
+      client.channel.reset();
+      return;
+    }
+  }
+}
+
+void DrainPowerWatcherClientMessagesLocked() {
+  for (auto& client : g_power_watcher_clients) {
+    if (!client.channel.is_valid())
+      continue;
+
+    for (;;) {
+      dmctl_power_msg_t msg = {};
+      uint32_t actual = 0;
+      zx_status_t status = zx_channel_read(client.channel.get(), 0, &msg,
+                                           nullptr, sizeof(msg), 0, &actual,
+                                           nullptr);
+      if (status == ZX_ERR_SHOULD_WAIT)
+        break;
+      if (status == ZX_ERR_PEER_CLOSED) {
+        FXL_LOG(INFO) << "power-watcher: client id=" << client.id
+                      << " name='" << client.name << "'"
+                      << " peer closed before subscribe";
+        client.channel.reset();
+        break;
+      }
+      if (status != ZX_OK) {
+        FXL_LOG(INFO) << "power-watcher: client id=" << client.id
+                      << " name='" << client.name << "'"
+                      << " pre-read failed status=" << status;
+        break;
+      }
+      if (actual != sizeof(msg)) {
+        FXL_LOG(INFO) << "power-watcher: client id=" << client.id
+                      << " name='" << client.name << "'"
+                      << " bad pre-message size=" << actual;
+        continue;
+      }
+      if (msg.reason == DMCTL_POWER_REASON_SUBSCRIBE) {
+        if (!client.subscribed) {
+          FXL_LOG(INFO) << "power-watcher: client id=" << client.id
+                        << " name='" << client.name << "'"
+                        << " subscribed";
+        }
+        client.subscribed = true;
+        continue;
+      }
+      if (msg.reason == DMCTL_POWER_REASON_SUBSCRIBE_FATAL_REBOOT) {
+        if (!client.fatal_reboot_subscribed) {
+          FXL_LOG(INFO) << "power-watcher: client id=" << client.id
+                        << " name='" << client.name << "'"
+                        << " subscribed to fatal reboot";
+        }
+        client.fatal_reboot_subscribed = true;
+        continue;
+      }
+
+      FXL_LOG(INFO) << "power-watcher: client id=" << client.id
+                    << " name='" << client.name << "'"
+                    << " unexpected pre-message reason=" << msg.reason
+                    << " seq=" << msg.seq;
+    }
+  }
+  RemoveInvalidPowerWatcherClientsLocked();
+}
+
+zx_status_t BroadcastPowerMessageAndWait(const dmctl_power_msg_t& msg) {
+  const bool fatal_reboot = msg.reason == DMCTL_POWER_REASON_FATAL_REBOOT;
+  std::unique_lock<std::mutex> fanout_guard(g_power_watcher_fanout_lock,
+                                            std::defer_lock);
+  if (fatal_reboot) {
+    // Do not wait the full normal-notify grace on this lock: the kernel
+    // fatal budget is ~1s. try_lock until the caller-supplied deadline.
+    zx_time_t lock_deadline = msg.deadline;
+    for (;;) {
+      if (fanout_guard.try_lock()) {
+        break;
+      }
+      zx_time_t now = zx_clock_get(ZX_CLOCK_MONOTONIC);
+      if (lock_deadline != 0 && now >= lock_deadline) {
+        return ZX_ERR_TIMED_OUT;
+      }
+      zx_nanosleep(zx_deadline_after(ZX_MSEC(1)));
+    }
+  } else {
+    fanout_guard.lock();
+  }
+  g_power_watcher_fanout_in_progress.store(true, std::memory_order_release);
+  auto clear_in_progress = fxl::MakeAutoCall([] {
+    g_power_watcher_fanout_in_progress.store(false, std::memory_order_release);
+  });
+
+  struct FanoutTarget {
+    uint32_t id = 0;
+    std::string name;
+    zx_handle_t wait_handle = ZX_HANDLE_INVALID;
+    bool done = false;
+    bool peer_closed = false;
+  };
+
+  std::vector<FanoutTarget> targets;
+  size_t pending = 0;
+  zx_status_t completion_status = ZX_OK;
+  bool yielded_to_fatal = false;
+  zx_time_t start = 0;
+  zx_time_t deadline = 0;
+
+  {
+    std::lock_guard<std::mutex> guard(g_power_watcher_lock);
+    DrainPowerWatcherClientMessagesLocked();
+    PruneClosedPowerWatcherClientsLocked();
+
+    start = zx_clock_get(ZX_CLOCK_MONOTONIC);
+    deadline = msg.deadline;
+    if (deadline == 0) {
+      deadline = start + ZX_MSEC(fatal_reboot ? kFatalPowerWatcherFanoutGraceMs
+                                               : kPowerWatcherFanoutGraceMs);
+    }
+
+    for (auto& client : g_power_watcher_clients) {
+      if (fatal_reboot ? !client.fatal_reboot_subscribed : !client.subscribed)
+        continue;
+      if (!client.channel.is_valid())
+        continue;
+
+      zx_status_t status =
+          client.channel.write(0, &msg, sizeof(msg), nullptr, 0);
+      if (status != ZX_OK) {
+        FXL_LOG(INFO) << "power-watcher: drop client id=" << client.id
+                      << " name='" << client.name << "'"
+                      << " write failed status=" << status;
+        client.channel.reset();
+        continue;
+      }
+
+      FanoutTarget target;
+      target.id = client.id;
+      target.name = client.name;
+      // Channels are not duplicatable. Keep the original handle open until
+      // this fanout finishes so wait_many does not see a recycled id.
+      target.wait_handle = client.channel.get();
+      targets.push_back(std::move(target));
+      pending++;
+    }
+    RemoveInvalidPowerWatcherClientsLocked();
+  }
+
+  auto mark_peer_closed = [&](FanoutTarget& target) {
+    target.peer_closed = true;
+    if (!target.done) {
+      target.done = true;
+      pending--;
+    }
+  };
+
+  bool block_next = false;
+  while (pending > 0) {
+    if (!fatal_reboot &&
+        g_fatal_reboot_pending.load(std::memory_order_acquire)) {
+      FXL_LOG(INFO) << "power-watcher: normal fanout yielding to fatal reboot";
+      yielded_to_fatal = true;
+      completion_status = ZX_ERR_CANCELED;
+      break;
+    }
+    zx_time_t now = zx_clock_get(ZX_CLOCK_MONOTONIC);
+    if (now >= deadline)
+      break;
+
+    // Poll first so every batch is scanned. If nothing is ready, the next
+    // pass blocks up to 10ms (capped by the fanout deadline) so an ack in
+    // the last slice is observed instead of being lost in nanosleep.
+    zx_time_t wait_until = 0;
+    if (block_next) {
+      wait_until = now + ZX_MSEC(10);
+      if (wait_until > deadline)
+        wait_until = deadline;
+      block_next = false;
+    }
+
+    bool progressed = false;
+    for (size_t scan = 0; scan < targets.size();) {
+      zx_wait_item_t items[ZX_WAIT_MANY_MAX_ITEMS];
+      size_t item_to_target[ZX_WAIT_MANY_MAX_ITEMS];
+      uint32_t wait_count = 0;
+
+      for (; scan < targets.size() && wait_count < ZX_WAIT_MANY_MAX_ITEMS;
+           scan++) {
+        if (targets[scan].done ||
+            targets[scan].wait_handle == ZX_HANDLE_INVALID)
+          continue;
+        items[wait_count].handle = targets[scan].wait_handle;
+        items[wait_count].waitfor =
+            ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED;
+        items[wait_count].pending = 0;
+        item_to_target[wait_count] = scan;
+        wait_count++;
+      }
+      if (wait_count == 0)
+        continue;
+
+      zx_status_t status = zx_object_wait_many(items, wait_count, wait_until);
+      wait_until = 0;
+      if (status == ZX_ERR_TIMED_OUT)
+        continue;
+      if (status != ZX_OK) {
+        FXL_LOG(WARNING) << "power-watcher: wait clients failed status="
+                         << status;
+        break;
+      }
+
+      for (uint32_t item = 0; item < wait_count; item++) {
+        if (items[item].pending == 0)
+          continue;
+        FanoutTarget& target = targets[item_to_target[item]];
+        if (target.done)
+          continue;
+
+        const bool readable = items[item].pending & ZX_CHANNEL_READABLE;
+        const bool peer_closed = items[item].pending & ZX_CHANNEL_PEER_CLOSED;
+
+        if (readable) {
+          for (;;) {
+            dmctl_power_msg_t ack = {};
+            uint32_t actual = 0;
+            status = zx_channel_read(target.wait_handle, 0, &ack, nullptr,
+                                     sizeof(ack), 0, &actual, nullptr);
+            if (status == ZX_ERR_SHOULD_WAIT)
+              break;
+            if (status == ZX_ERR_PEER_CLOSED) {
+              FXL_LOG(INFO) << "power-watcher: client id=" << target.id
+                            << " name='" << target.name << "'"
+                            << " closed while reading ack elapsed="
+                            << PowerWatcherElapsedMs(start) << " ms";
+              mark_peer_closed(target);
+              progressed = true;
+              break;
+            }
+            if (status != ZX_OK) {
+              FXL_LOG(INFO) << "power-watcher: client id=" << target.id
+                            << " name='" << target.name << "'"
+                            << " ack read failed status=" << status;
+              break;
+            }
+            if (actual != sizeof(ack)) {
+              FXL_LOG(INFO) << "power-watcher: client id=" << target.id
+                            << " name='" << target.name << "'"
+                            << " bad ack size=" << actual;
+              continue;
+            }
+            if (ack.reason == DMCTL_POWER_REASON_SUBSCRIBE ||
+                ack.reason == DMCTL_POWER_REASON_SUBSCRIBE_FATAL_REBOOT) {
+              std::lock_guard<std::mutex> guard(g_power_watcher_lock);
+              for (auto& client : g_power_watcher_clients) {
+                if (client.id != target.id)
+                  continue;
+                if (ack.reason == DMCTL_POWER_REASON_SUBSCRIBE)
+                  client.subscribed = true;
+                else
+                  client.fatal_reboot_subscribed = true;
+                break;
+              }
+              continue;
+            }
+            if (ack.reason != msg.reason || ack.seq != msg.seq) {
+              FXL_LOG(INFO) << "power-watcher: client id=" << target.id
+                            << " name='" << target.name << "'"
+                            << " stale ack reason=" << ack.reason
+                            << " seq=" << ack.seq
+                            << " expected reason=" << msg.reason
+                            << " seq=" << msg.seq;
+              continue;
+            }
+
+            FXL_LOG(INFO) << "power-watcher: client id=" << target.id
+                          << " name='" << target.name << "'"
+                          << " ack elapsed=" << PowerWatcherElapsedMs(start)
+                          << " ms";
+            if (ack.status != ZX_OK && completion_status == ZX_OK)
+              completion_status = ack.status;
+            target.done = true;
+            pending--;
+            progressed = true;
+            break;
+          }
+        }
+
+        if (target.done) {
+          if (peer_closed)
+            mark_peer_closed(target);
+          continue;
+        }
+        if (peer_closed) {
+          FXL_LOG(INFO) << "power-watcher: client id=" << target.id
+                        << " name='" << target.name << "'"
+                        << " closed before ack elapsed="
+                        << PowerWatcherElapsedMs(start) << " ms";
+          mark_peer_closed(target);
+          progressed = true;
+        }
+      }
+    }
+
+    if (!progressed)
+      block_next = true;
+  }
+
+  if (!yielded_to_fatal) {
+    for (auto& target : targets) {
+      if (target.done)
+        continue;
+      FXL_LOG(WARNING) << "power-watcher: client id=" << target.id
+                       << " name='" << target.name << "'"
+                       << " timeout reason=" << msg.reason
+                       << " seq=" << msg.seq
+                       << " elapsed=" << PowerWatcherElapsedMs(start)
+                       << " ms";
+      if (completion_status == ZX_OK)
+        completion_status = ZX_ERR_TIMED_OUT;
+    }
+  }
+
+  {
+    std::lock_guard<std::mutex> guard(g_power_watcher_lock);
+    for (auto& target : targets) {
+      if (target.peer_closed)
+        ResetPowerWatcherClientByIdLocked(target.id);
+    }
+    RemoveInvalidPowerWatcherClientsLocked();
+  }
+  return completion_status;
+}
+
+int PowerWatcherThread(void* arg) {
+  zx_handle_t chan = (zx_handle_t)(uintptr_t)arg;
+  for (;;) {
+    zx_signals_t observed = 0;
+    zx_status_t status = zx_object_wait_one(
+        chan, ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED, ZX_TIME_INFINITE,
+        &observed);
+    if (status != ZX_OK)
+      break;
+
+    bool drained_closed = false;
+    for (;;) {
+      dmctl_power_msg_t msg = {};
+      uint32_t actual = 0;
+      status = zx_channel_read(chan, 0, &msg, nullptr, sizeof(msg), 0, &actual,
+                               nullptr);
+      if (status == ZX_ERR_SHOULD_WAIT)
+        break;
+      if (status == ZX_ERR_PEER_CLOSED) {
+        drained_closed = true;
+        break;
+      }
+      if (status != ZX_OK) {
+        FXL_LOG(WARNING) << "power-watcher: dmctl read failed status="
+                         << status;
+        break;
+      }
+      if (actual != sizeof(msg)) {
+        FXL_LOG(WARNING) << "power-watcher: dmctl bad message size=" << actual;
+        continue;
+      }
+      msg.status = BroadcastPowerMessageAndWait(msg);
+      zx_status_t write_status =
+          zx_channel_write(chan, 0, &msg, sizeof(msg), nullptr, 0);
+      if (write_status != ZX_OK) {
+        FXL_LOG(WARNING) << "power-watcher: failed to ack dmctl status="
+                         << write_status;
+        if (write_status == ZX_ERR_PEER_CLOSED) {
+          drained_closed = true;
+          break;
+        }
+      }
+    }
+
+    if (drained_closed || (observed & ZX_CHANNEL_PEER_CLOSED))
+      break;
+  }
+  zx_handle_close(chan);
+  return 0;
+}
+
+int AppmgrDispatcherThread(void* arg) {
+  zx_handle_t handle = (zx_handle_t)(uintptr_t)arg;
+  for (;;) {
+    zx_signals_t observed = 0;
+    zx_status_t status = zx_object_wait_one(handle, ZX_APPMGR_EVENT_SIGNAL,
+                                             ZX_TIME_INFINITE, &observed);
+    if (status != ZX_OK)
+      break;
+
+    zx_appmgr_event_t event = 0;
+    uint64_t seq = 0;
+    zx_time_t deadline = 0;
+    status = zx_appmgr_dispatcher_get_event(handle, &event, &seq, &deadline);
+    if (status == ZX_ERR_BAD_STATE) {
+      // Kernel already retired this generation (timeout path).
+      continue;
+    }
+    if (status != ZX_OK) {
+      FXL_LOG(WARNING) << "appmgr dispatcher: get event failed: " << status;
+      zx_nanosleep(zx_deadline_after(ZX_MSEC(10)));
+      continue;
+    }
+
+    zx_status_t completion_status = ZX_ERR_NOT_SUPPORTED;
+    if (event == ZX_APPMGR_EVENT_FATAL_REBOOT) {
+      static constexpr char kFatalEventMarker[] = "appmgr: fatal reboot event\n";
+      zx_debug_write(kFatalEventMarker, sizeof(kFatalEventMarker) - 1);
+      g_fatal_reboot_pending.store(true, std::memory_order_release);
+      dmctl_power_msg_t msg = {};
+      msg.reason = DMCTL_POWER_REASON_FATAL_REBOOT;
+      msg.seq = NextFatalRebootPowerWatcherSeq();
+      zx_time_t now = zx_clock_get(ZX_CLOCK_MONOTONIC);
+      if (deadline <= now || deadline - now <= kFatalRebootCompletionReserve) {
+        completion_status = ZX_ERR_TIMED_OUT;
+      } else {
+        // Leave time for the appmgr-to-kernel completion syscall after all
+        // watcher callbacks have returned.
+        msg.deadline = deadline - kFatalRebootCompletionReserve;
+        completion_status = BroadcastPowerMessageAndWait(msg);
+      }
+      g_fatal_reboot_pending.store(false, std::memory_order_release);
+      static constexpr char kFatalCompleteMarker[] = "appmgr: fatal reboot complete\n";
+      zx_debug_write(kFatalCompleteMarker, sizeof(kFatalCompleteMarker) - 1);
+    }
+
+    status = zx_appmgr_dispatcher_complete(handle, seq, completion_status);
+    if (status != ZX_OK) {
+      FXL_LOG(WARNING) << "appmgr dispatcher: complete failed: " << status;
+    }
+  }
+  zx_handle_close(handle);
+  return 0;
+}
+
+void InitAppmgrDispatcherInternal() {
+  zx_handle_t handle = zx_get_startup_handle(ZX_APPMGR_DISPATCHER_STARTUP_HANDLE);
+  if (handle == ZX_HANDLE_INVALID)
+    return;
+
+  thrd_t thread;
+  if (thrd_create(&thread, AppmgrDispatcherThread, (void*)(uintptr_t)handle) != thrd_success) {
+    FXL_LOG(WARNING) << "appmgr dispatcher: failed to start event thread";
+    zx_handle_close(handle);
+    return;
+  }
+  thrd_detach(thread);
+
+  zx_status_t status = zx_appmgr_dispatcher_set_ready(handle);
+  if (status != ZX_OK) {
+    FXL_LOG(WARNING) << "appmgr dispatcher: failed to set ready: " << status;
+  }
+}
+
+void InitPowerWatcherFanout() {
+  zx_handle_t chan = ZX_HANDLE_INVALID;
+  zx_status_t status = RegisterPowerWatcherAt(kPowerWatcherDev, &chan);
+  if (status != ZX_OK) {
+    FXL_LOG(WARNING) << "power-watcher: appmgr registration failed: "
+                     << status;
+    return;
+  }
+
+  dmctl_power_msg_t subscribe = {};
+  subscribe.reason = DMCTL_POWER_REASON_SUBSCRIBE;
+  status = zx_channel_write(chan, 0, &subscribe, sizeof(subscribe), nullptr, 0);
+  if (status != ZX_OK) {
+    zx_handle_close(chan);
+    FXL_LOG(WARNING) << "power-watcher: appmgr normal-power subscription failed: "
+                     << status;
+    return;
+  }
+
+  thrd_t thread;
+  if (thrd_create(&thread, PowerWatcherThread,
+                  (void*)(uintptr_t)chan) != thrd_success) {
+    zx_handle_close(chan);
+    FXL_LOG(WARNING) << "power-watcher: failed to start appmgr fanout";
+    return;
+  }
+  thrd_detach(thread);
+  g_power_watcher_registered = true;
+}
+
+bool EnsurePowerWatcherFanout() {
+  std::lock_guard<std::mutex> guard(g_power_watcher_init_lock);
+  if (!g_power_watcher_registered)
+    InitPowerWatcherFanout();
+  return g_power_watcher_registered;
+}
+
+int PowerWatcherFanoutRetryThread(void*) {
+  constexpr zx_duration_t kDelay = ZX_MSEC(200);
+  int attempts = 0;
+  while (!EnsurePowerWatcherFanout()) {
+    attempts++;
+    if (attempts == 1 || (attempts % 25) == 0) {
+      FXL_LOG(WARNING) << "power-watcher: waiting for " << kPowerWatcherDev
+                       << " (attempt " << attempts << ")";
+    }
+    zx_nanosleep(zx_deadline_after(kDelay));
+  }
+  FXL_LOG(INFO) << "power-watcher: appmgr fanout registered after "
+                << attempts + 1 << " attempt(s)";
+  return 0;
+}
+
+void StartPowerWatcherFanoutRetry() {
+  if (!PowerWatcherEnabled())
+    return;
+  if (EnsurePowerWatcherFanout())
+    return;
+  thrd_t thread;
+  if (thrd_create(&thread, PowerWatcherFanoutRetryThread, nullptr) !=
+      thrd_success) {
+    FXL_LOG(WARNING) << "power-watcher: failed to start registration retry";
+    return;
+  }
+  thrd_detach(thread);
+}
+
+// Injected only for CreateProcess(). Runner StartApplication() does not call
+// this; those components must open /dev/misc/power-watcher from the sandbox.
+void PushPowerWatcherHandle(const std::string& name,
+                            std::vector<uint32_t>* ids,
+                            std::vector<zx_handle_t>* handles) {
+  if (!PowerWatcherEnabled())
+    return;
+
+  zx::channel appmgr_end;
+  zx::channel app_end;
+  if (zx::channel::create(0, &appmgr_end, &app_end) != ZX_OK) {
+    EnsurePowerWatcherFanout();
+    return;
+  }
+
+  {
+    std::lock_guard<std::mutex> guard(g_power_watcher_lock);
+    if (!g_power_watcher_fanout_in_progress.load(std::memory_order_acquire))
+      PruneClosedPowerWatcherClientsLocked();
+    PowerWatcherClient client;
+    client.id = g_power_watcher_next_client_id++;
+    if (g_power_watcher_next_client_id == 0)
+      g_power_watcher_next_client_id = 1;
+    client.name = name;
+    client.channel = std::move(appmgr_end);
+    g_power_watcher_clients.push_back(std::move(client));
+  }
+
+  ids->push_back(DMCTL_POWER_WATCHER_STARTUP_HANDLE);
+  handles->push_back(app_end.release());
+  EnsurePowerWatcherFanout();
+}
+#endif
 
 std::string GetLabelFromURL(const std::string& url) {
   size_t last_slash = url.rfind('/');
@@ -255,6 +1194,10 @@ zx::process CreateProcess(const zx::job& job,
     launchpad_use_loader_service(lp, loader_service.release());
   launchpad_set_args(lp, argv.size(), argv.data());
   launchpad_set_nametable(lp, flat->count, flat->path);
+#ifdef __Nebula__
+  PushPowerWatcherHandle(label, &ids, &handles);
+  PushPmServiceHandle(label, &ids, &handles);
+#endif
   launchpad_add_handles(lp, handles.size(), handles.data(), ids.data());
   launchpad_load_from_vmo(lp, data.vmo().release());
 
@@ -374,6 +1317,13 @@ ExportedDirChannels BindDirectory(ApplicationLaunchInfo* launch_info) {
 }
 
 }  // namespace
+
+#ifdef __Nebula__
+void InitAppmgrDispatcher() {
+  InitAppmgrDispatcherInternal();
+  StartPowerWatcherFanoutRetry();
+}
+#endif
 
 uint32_t JobHolder::next_numbered_label_ = 1u;
 
@@ -576,6 +1526,9 @@ void JobHolder::CreateApplication(
              }
 
              whitelist_services.push_back(std::string("nbl_services.rpc"));
+             whitelist_services.push_back(
+              ::std::string("utrace_link.TraceService"));
+
 
 #ifdef ENABLE_TRACER
           whitelist_services.push_back(
@@ -884,6 +1837,9 @@ void JobHolder::CreateApplicationFromPackage(
                      << launch_info.url;
       return;
     }
+    // No PushPowerWatcherHandle here: StartApplication has no PA_USER1
+    // handle table. Watcher clients on this path need
+    // /dev/misc/power-watcher in the sandbox.
     runner->StartApplication(
         std::move(inner_package), std::move(startup_info), std::move(pkg_fs),
         std::move(application_namespace), std::move(controller));

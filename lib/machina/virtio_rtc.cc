@@ -8,6 +8,7 @@
 #include <zircon/syscalls.h>
 #include <zircon/device/rtc.h>
 #include <zircon/types.h>
+#include <zircon/vmid.h>
 #include <zircon/device/sysinfo.h>
 
 static constexpr char kResourcePath[] = "/dev/misc/sysinfo";
@@ -32,10 +33,11 @@ namespace machina {
 #define RTC_DEVICE_PATH "/dev/sys/platform/rtc/mt8668-rtc"
 #define YOCTO_VMID      ZX_GUEST_VMID_SOS
 #define ANDROID_VMID    ZX_GUEST_VMID_ALPS
+#define VRTC_VM_LOCAL   0   /* FE tag carried in virtio_rtc_req.vm_index: local/yocto */
+#define VRTC_VM_ANDROID 1   /* FE tag carried in virtio_rtc_req.vm_index: android */
 
 VirtioRTC::VirtioRTC(const PhysMem& phys_mem)
-    : VirtioDeviceBase(phys_mem, Transport::PCI, false),
-      alarm_wait_(){
+    : VirtioDeviceBase(phys_mem, Transport::PCI, false) {
 
     zx_status_t status = m_rtc_loop.StartThread("virtio-rtc");
     if (status != ZX_OK) {
@@ -52,6 +54,8 @@ VirtioRTC::VirtioRTC(const PhysMem& phys_mem)
     m_alarm_async = m_alarm_loop.async();
 
     vmid_ = 0;  // Default value, will be set by Init()
+    for (uint32_t i = 0; i < VRTC_VM_COUNT; i++)
+        event_handles_[i] = ZX_HANDLE_INVALID;
 
     status = get_root_resource(&root_resource);
     if (status != ZX_OK) {
@@ -87,9 +91,11 @@ VirtioRTC::~VirtioRTC() {
     m_alarm_loop.Shutdown();
     m_rtc_loop.Shutdown();
 
-    if (event_handle_ != ZX_HANDLE_INVALID) {
-        zx_handle_close(event_handle_);
-        event_handle_ = ZX_HANDLE_INVALID;
+    for (uint32_t i = 0; i < VRTC_VM_COUNT; i++) {
+        if (event_handles_[i] != ZX_HANDLE_INVALID) {
+            zx_handle_close(event_handles_[i]);
+            event_handles_[i] = ZX_HANDLE_INVALID;
+        }
     }
     if (rtc_fd_ >= 0) {
         close(rtc_fd_);
@@ -102,9 +108,9 @@ zx_status_t VirtioRTC::Init(int32_t vmid) {
 
     vmid_ = UserVmidtoGuestVmid(vmid);
 
-    zx_status_t status = GetEventHandle();
+    zx_status_t status = GetEventHandles();
     if (status != ZX_OK) {
-        FXL_LOG(ERROR) << "Failed to get event handle: " << status;
+        FXL_LOG(ERROR) << "Failed to get event handles: " << status;
         return status;
     } else {
         status = StartWaitingForAlarm();
@@ -126,8 +132,7 @@ zx_status_t VirtioRTC::Init(int32_t vmid) {
         return ZX_ERR_NO_RESOURCES;
     }
 #endif
-    FXL_LOG(INFO) << "VirtioRTC::Init called with vmid: " << vmid
-                  << ", vmid_=" << vmid_;
+    FXL_LOG(INFO) << "VirtioRTC::Init called with vmid: " << vmid << ", vmid_=" << vmid_;
     return ZX_OK;
 }
 
@@ -143,13 +148,29 @@ zx_status_t VirtioRTC::OpenRTCDevice() {
 bool VirtioRTC::vm_is_in_suspended(int vmid) {
     int32_t pm_state = 0;
 
-    zx_get_pmstate_form_vmid(root_resource.get(), vmid - GUEST_VMID_OFFSET, &pm_state);
-    FXL_LOG(ERROR) << "get pm state: " << pm_state << " from vmid: " << vmid;
+    /* sys_get_pmstate_form_vmid() takes a user vmid and converts to guest
+     * internally. FeVmIndexToVmid() already returns guest vmid (1/2/3). */
+    int32_t user_vmid = vmid - GUEST_VMID_OFFSET;
+    zx_get_pmstate_form_vmid(root_resource.get(), user_vmid, &pm_state);
+    FXL_LOG(ERROR) << "get pm state: " << pm_state << " from guest vmid: "
+                   << vmid << " user vmid: " << user_vmid;
     if (pm_state == GUEST_PM_SUSPEND_TO_RAM ||
         pm_state == GUEST_PM_SUSPEND_TO_IDLE) {
         return true;
     }
     return false;
+}
+
+int32_t VirtioRTC::FeVmIndexToVmid(uint32_t vm_index) {
+    /* local(0) -> this backend's own vmid_ (each VMM passes a different vmid to
+     * Init(): yocto, tbox, ...). */
+#ifdef VRTC_DUAL_VM_COMPAT
+    /* android(1) -> ANDROID_VMID. Only the android-authority backend ever
+     * receives an android alarm (proxied through its local FE). */
+    if (vm_index == VRTC_VM_ANDROID)
+        return ANDROID_VMID;
+#endif
+    return vmid_;
 }
 
 void VirtioRTC::RtcToRtcTime(const rtc_t* src, struct rtc_time* dst) {
@@ -218,7 +239,7 @@ zx_status_t VirtioRTC::SetTime(const struct rtc_time* time) {
     return ZX_OK;
 }
 
-zx_status_t VirtioRTC::ReadAlarm(struct rtc_wkalrm* alm) {
+zx_status_t VirtioRTC::ReadAlarm(struct rtc_wkalrm* alm, uint32_t vm_index) {
     if (!alm) {
         return ZX_ERR_INVALID_ARGS;
     }
@@ -229,8 +250,8 @@ zx_status_t VirtioRTC::ReadAlarm(struct rtc_wkalrm* alm) {
     }
 
     rtc_alarm_t alarm;
-    int32_t vmid = vmid_;
-    FXL_LOG(INFO) << "Read alarm time vmid: " << vmid;
+    int32_t vmid = FeVmIndexToVmid(vm_index);
+    FXL_LOG(INFO) << "Read alarm time vm_index: " << vm_index << " -> vmid: " << vmid;
 
     ssize_t ret = ioctl_rtc_get_alarm(rtc_fd_, &vmid, &alarm);
     if (ret < 0) {
@@ -245,7 +266,7 @@ zx_status_t VirtioRTC::ReadAlarm(struct rtc_wkalrm* alm) {
     return ZX_OK;
 }
 
-zx_status_t VirtioRTC::SetAlarm(struct rtc_wkalrm* alm) {
+zx_status_t VirtioRTC::SetAlarm(struct rtc_wkalrm* alm, uint32_t vm_index) {
     if (!alm) {
         return ZX_ERR_INVALID_ARGS;
     }
@@ -255,8 +276,19 @@ zx_status_t VirtioRTC::SetAlarm(struct rtc_wkalrm* alm) {
         return ZX_ERR_NOT_FOUND;
     }
 
+    /* Only the yocto backend proxies the android guest, so only it may touch
+     * the shared ANDROID_VMID slot. Any other backend ignores an android
+     * request rather than racing the yocto backend on that slot. */
+    if (vm_index == VRTC_VM_ANDROID && vmid_ != YOCTO_VMID) {
+        FXL_LOG(WARNING) << "Ignoring android alarm on non-yocto backend (vmid "
+                         << vmid_ << ")";
+        return ZX_OK;
+    }
+
     rtc_alarm_t alarm;
-    alarm.vm_index = vmid_;
+    /* The driver indexes its per-VM alarm slots by guest vmid, so translate the
+     * FE owner tag (0=local, 1=android) to the matching vmid. */
+    alarm.vm_index = FeVmIndexToVmid(vm_index);
 
     rtc_t rtc_time;
     RtcTimeToRtc(&alm->time, &rtc_time);
@@ -354,7 +386,7 @@ zx_status_t VirtioRTC::HandleRTCCommand(VirtioQueue* queue,
 
     case VIRTIO_RTC_CMD_READ_ALARM: {
         struct rtc_wkalrm alm;
-        status = ReadAlarm(&alm);
+        status = ReadAlarm(&alm, req->vm_index);
         memcpy(&resp->alm, &alm, sizeof(alm));
         if (status != ZX_OK) {
             resp->rc = status;
@@ -375,7 +407,7 @@ zx_status_t VirtioRTC::HandleRTCCommand(VirtioQueue* queue,
     case VIRTIO_RTC_CMD_SET_ALARM: {
         struct rtc_wkalrm alm;
         memcpy(&alm, &req->alm, sizeof(struct rtc_wkalrm));
-        status = SetAlarm(&alm);
+        status = SetAlarm(&alm, req->vm_index);
         if (status != ZX_OK) {
             resp->rc = status;
             FXL_LOG(ERROR) << "[BE] RTC set alarm failed: " << status;
@@ -402,103 +434,129 @@ zx_status_t VirtioRTC::HandleRTCCommand(VirtioQueue* queue,
     return ZX_OK;
 }
 
-zx_status_t VirtioRTC::GetEventHandle() {
+zx_status_t VirtioRTC::GetEventHandles() {
     if (rtc_fd_ < 0) {
         FXL_LOG(ERROR) << "RTC device not open";
         return ZX_ERR_NOT_FOUND;
     }
 
-    zx_handle_t event_handle;
-    int vmid = vmid_;
-    ssize_t ret = ioctl_rtc_get_event_handle(rtc_fd_, &vmid, &event_handle);
-    if (ret < 0) {
-        FXL_LOG(ERROR) << "Failed to get event handle for VM["
-                       << vmid_ << "]: " << ret;
+    /* Get one event handle per FE vm_index; the driver keeps a per-vmid handle
+     * and signals only the VM whose alarm fired. A missing VM (e.g. a
+     * single-VM build without android) just leaves that handle INVALID -- it is
+     * skipped when arming the wait, so the other VM's RTC still works. */
+    bool got_any = false;
+    for (uint32_t i = 0; i < VRTC_VM_COUNT; i++) {
+        /* Only the yocto backend proxies android alarms, so only it takes the
+         * android (vm_index=1) handle. The RTC driver is a single shared
+         * instance: get_event_handle(ANDROID_VMID) hands every caller a
+         * duplicate of one shared event object. If tbox registered it too, an
+         * android alarm set by yocto would fire that shared event and
+         * spuriously wake tbox's wait. Non-yocto backends skip the android
+         * slot entirely (left INVALID, then skipped when arming the wait). */
+        if (i == VRTC_VM_ANDROID && vmid_ != YOCTO_VMID) {
+            event_handles_[i] = ZX_HANDLE_INVALID;
+            FXL_LOG(INFO) << "Skipping android RTC event handle: this backend "
+                          << "(vmid " << vmid_ << ") does not handle android";
+            continue;
+        }
+        int32_t vmid = FeVmIndexToVmid(i);
+        zx_handle_t handle;
+        ssize_t ret = ioctl_rtc_get_event_handle(rtc_fd_, &vmid, &handle);
+        if (ret < 0) {
+            FXL_LOG(WARNING) << "No RTC event handle for vm_index " << i
+                             << " (vmid " << vmid << "): " << ret
+                             << " -- alarms for this VM disabled";
+            event_handles_[i] = ZX_HANDLE_INVALID;
+            continue;
+        }
+        event_handles_[i] = handle;
+        got_any = true;
+        FXL_LOG(INFO) << "Got RTC event handle for vm_index " << i
+                      << " (vmid " << vmid << "): " << event_handles_[i];
+    }
+    if (!got_any) {
+        FXL_LOG(ERROR) << "Failed to get any RTC event handle";
         return ZX_ERR_IO;
     }
-
-    event_handle_ = event_handle;
-    FXL_LOG(INFO) << "Got RTC event handle for VM[" << vmid_
-                  << "]: " << event_handle_;
     return ZX_OK;
 }
 
 zx_status_t VirtioRTC::StartWaitingForAlarm() {
-    if (event_handle_ == ZX_HANDLE_INVALID) {
-        FXL_LOG(ERROR) << "Event handle not initialized";
-        return ZX_ERR_BAD_STATE;
+    uint32_t armed = 0;
+    for (uint32_t i = 0; i < VRTC_VM_COUNT; i++) {
+        if (event_handles_[i] == ZX_HANDLE_INVALID) {
+            FXL_LOG(WARNING) << "Skipping alarm wait for vm_index " << i
+                             << " (no event handle)";
+            continue;
+        }
+
+        zx_status_t cancel_status = alarm_waits_[i].Cancel(m_alarm_async);
+        if (cancel_status != ZX_OK && cancel_status != ZX_ERR_NOT_FOUND) {
+            FXL_LOG(WARNING) << "Cancel wait for vm_index " << i
+                             << " failed: " << cancel_status;
+        }
+
+        zx_object_signal(event_handles_[i], ZX_USER_SIGNAL_0, 0);
+
+        uint32_t vm_index = i;
+        alarm_waits_[i].set_object(event_handles_[i]);
+        alarm_waits_[i].set_trigger(ZX_USER_SIGNAL_0);
+        alarm_waits_[i].set_handler([this, vm_index](async_t* async, zx_status_t status,
+                                                      const zx_packet_signal_t* signal) {
+            OnAlarmSignal(async, status, signal, vm_index);
+            return ASYNC_WAIT_AGAIN;
+        });
+
+        zx_status_t status = alarm_waits_[i].Begin(m_alarm_async);
+        if (status != ZX_OK) {
+            FXL_LOG(ERROR) << "Failed to begin alarm wait for vm_index "
+                           << i << ": " << status;
+            return status;
+        }
+        armed++;
     }
 
-    zx_status_t cancel_status = alarm_wait_.Cancel(m_alarm_async);
-    if (cancel_status != ZX_OK && cancel_status != ZX_ERR_NOT_FOUND) {
-        FXL_LOG(WARNING) << "Cancel wait failed: " << cancel_status;
-    }
-
-    zx_object_signal(event_handle_, ZX_USER_SIGNAL_0, 0);
-
-    alarm_wait_.set_object(event_handle_);
-    alarm_wait_.set_trigger(ZX_USER_SIGNAL_0);
-    alarm_wait_.set_handler([this](async_t* async, zx_status_t status,
-                                    const zx_packet_signal_t* signal) {
-        OnAlarmSignal(async, status, signal);
-        return ASYNC_WAIT_AGAIN;
-    });
-
-    zx_status_t status = alarm_wait_.Begin(m_alarm_async);
-    if (status != ZX_OK) {
-        FXL_LOG(ERROR) << "Failed to begin alarm wait: " << status;
-        return status;
-    }
-
-    FXL_LOG(INFO) << "Started waiting for RTC alarm events";
+    FXL_LOG(INFO) << "Started waiting for RTC alarm events for " << armed
+                  << " VM(s) (vmid " << vmid_ << ")";
     return ZX_OK;
 }
 
 void VirtioRTC::OnAlarmSignal(async_t* async, zx_status_t status,
-                               const zx_packet_signal_t* signal) {
+                               const zx_packet_signal_t* signal,
+                               uint32_t vm_index) {
     if (status != ZX_OK) {
-        FXL_LOG(ERROR) << "Alarm wait error: " << status;
+        FXL_LOG(ERROR) << "Alarm wait error for vm_index " << vm_index << ": " << status;
         return;
     }
 
     if (signal->observed & ZX_USER_SIGNAL_0) {
-        zx_object_signal(event_handle_, ZX_USER_SIGNAL_0, 0);
+        zx_object_signal(event_handles_[vm_index], ZX_USER_SIGNAL_0, 0);
 
-        zx_status_t status = SendAlarmEventToGuest();
+        zx_status_t status = SendAlarmEventToGuest(vm_index);
         if (status != ZX_OK) {
-            FXL_LOG(ERROR) << "Failed to send alarm event to guest: " << status;
+            FXL_LOG(ERROR) << "Failed to send alarm event to guest for vm_index "
+                           << vm_index << ": " << status;
         }
     }
 }
 
-zx_status_t VirtioRTC::SendAlarmEventToGuest() {
+zx_status_t VirtioRTC::SendAlarmEventToGuest(uint32_t vm_index) {
     VirtioQueue* q = queue(VIRTIO_RTC_Q_EVENT);
     if (!q) {
         FXL_LOG(ERROR) << "Event queue not available";
         return ZX_ERR_BAD_STATE;
     }
-    bool pm_state = vm_is_in_suspended(vmid_);  // 0 = running, 1 = suspend
-
-    // When waking up Android, wake up Yocto at the same time
-    if ((vmid_ == ANDROID_VMID) && pm_state && (rtc_fd_ >= 0)) {
-        int vmid = YOCTO_VMID;
-        if (vm_is_in_suspended(vmid)) {
-            ssize_t ret = ioctl_rtc_alarm_vm(rtc_fd_, &vmid);
-            if (ret < 0) {
-                FXL_LOG(ERROR) << "Failed to send rtc alarm to yocto" << ret;
-                return ZX_ERR_IO;
-            }
-            FXL_LOG(INFO) << "Send rtc alarm to yocto";
-        }
-    }
+    int32_t vmid = FeVmIndexToVmid(vm_index);
+    bool pm_state = vm_is_in_suspended(vmid);  // 0 = running, 1 = suspend
 
     struct virtio_rtc_event event = {};
     event.pm_state = pm_state;
     event.timestamp = zx_clock_get(ZX_CLOCK_MONOTONIC);
-    event.vm_index = vmid_;
+    /* Echo the FE owner tag back so the guest wakes the right VM. */
+    event.vm_index = static_cast<int32_t>(vm_index);
 
-    FXL_LOG(INFO) << "=== RTC Alarm Triggered! === VM[" << vmid_
-                  << "], timespame: " << event.timestamp
+    FXL_LOG(INFO) << "=== RTC Alarm Triggered! === vm_index:" << vm_index
+                  << " (vmid " << vmid << "), timestamp: " << event.timestamp
                   << ", pm state:" << pm_state;
     uint16_t head;
     zx_status_t status = q->NextAvail(&head);

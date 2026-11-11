@@ -27,6 +27,8 @@ driver_module("mt8668_board_drv") {
 
   defines = [ "_ALL_SOURCE=1" ]
 
+  include_dirs = [ "//third_party/fdt/include" ]
+
   deps = [
     "//zircon/public/lib/ddk",
     "//zircon/public/lib/devicetree",

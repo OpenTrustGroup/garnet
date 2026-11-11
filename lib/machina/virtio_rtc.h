@@ -34,6 +34,20 @@ enum virtio_rtc_cmd {
 
 #define GUEST_VMID_OFFSET       ZX_VMID_USER_TO_GUEST_OFFSET
 
+/* === Dual-VM alarm support switch =========================================
+ * Define VRTC_DUAL_VM_COMPAT to let this backend also handle android alarms
+ * (android is proxied through the local FE as vm_index=1). Undefine it for a
+ * single-VM build: only the local VM's alarms are handled and the android
+ * event handle is never requested -- avoiding cross-talk between backends that
+ * share the one RTC driver. Toggling this macro is the only change needed. */
+#define VRTC_DUAL_VM_COMPAT
+
+#ifdef VRTC_DUAL_VM_COMPAT
+#define VRTC_VM_COUNT           2   /* FE vm_index space: 0=local, 1=android */
+#else
+#define VRTC_VM_COUNT           1   /* single VM: local only */
+#endif
+
 struct rtc_time {
     int tm_sec;
     int tm_min;
@@ -56,6 +70,8 @@ struct rtc_wkalrm {
 struct virtio_rtc_req {
     uint32_t id;
     uint32_t cmd;
+    uint32_t vm_index;	/* alarm owner: 0=local, 1=android. Echoed back in the
+                         * fire event so the guest wakes the right VM. */
     struct rtc_wkalrm alm;
 } __PACKED;
 
@@ -102,10 +118,13 @@ private:
     async_t* m_alarm_async;
     zx::resource root_resource;
     async::Wait command_wait_;
-    async::Wait alarm_wait_;
     int rtc_fd_;
     int vmid_;
-    zx_handle_t event_handle_;
+    /* One event handle + wait per FE vm_index (0=local/yocto, 1=android). The
+     * driver signals each VM's handle independently when that VM's alarm fires,
+     * so we wait on both and echo the matching vm_index back to the guest. */
+    zx_handle_t event_handles_[VRTC_VM_COUNT];
+    async::Wait alarm_waits_[VRTC_VM_COUNT];
 #ifdef RTC_DEBUG
     thrd_t pm_monitor_thread_;
     bool pm_monitor_running_;
@@ -118,22 +137,27 @@ private:
         return (user_vmid + GUEST_VMID_OFFSET);
     }
 
-    zx_status_t GetEventHandle();
+    /* Map a guest-supplied FE vm_index (0=local/this-VM, 1=android) to the
+     * guest vmid the RTC driver uses to index its per-VM alarm slots. */
+    int32_t FeVmIndexToVmid(uint32_t vm_index);
+
+    zx_status_t GetEventHandles();
 
     zx_status_t StartWaitingForAlarm();
 
-    zx_status_t SendAlarmEventToGuest();
+    zx_status_t SendAlarmEventToGuest(uint32_t vm_index);
 
     void OnAlarmSignal(async_t* async, zx_status_t status,
-                        const zx_packet_signal_t* signal);
+                        const zx_packet_signal_t* signal,
+                        uint32_t vm_index);
 
     zx_status_t ReadTime(struct rtc_time* time);
 
     zx_status_t SetTime(const struct rtc_time* time);
 
-    zx_status_t ReadAlarm(struct rtc_wkalrm* alm);
+    zx_status_t ReadAlarm(struct rtc_wkalrm* alm, uint32_t vm_index);
 
-    zx_status_t SetAlarm(struct rtc_wkalrm* alm);
+    zx_status_t SetAlarm(struct rtc_wkalrm* alm, uint32_t vm_index);
 
     void RtcToRtcTime(const rtc_t* src, struct rtc_time* dst);
 

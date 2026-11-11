@@ -23,5 +23,5 @@ zx_status_t mt8668_board_rtc_register_from_dts(const mt8668_dts_pbus_t* dts) {
         .bti = MT8668_DTS_BTI_NONE,
     };
 
-    return mt8668_dts_pbus_add_device(dts, &rtc);
+    return mt8668_dts_pbus_add_device_with_extra_mmio(dts, &rtc, "mediatek,pmic_hyp");
 }

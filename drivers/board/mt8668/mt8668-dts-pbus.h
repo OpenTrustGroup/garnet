@@ -17,6 +17,7 @@ typedef struct mt8668_dts_pbus {
     struct mt8668_board* board;
     void* dtb;
     size_t size;
+    const void* fdt;
 } mt8668_dts_pbus_t;
 
 typedef enum {
@@ -50,6 +51,9 @@ zx_status_t mt8668_dts_pbus_open(struct mt8668_board* board, mt8668_dts_pbus_t* 
 void mt8668_dts_pbus_close(mt8668_dts_pbus_t* dts);
 zx_status_t mt8668_dts_pbus_add_device(const mt8668_dts_pbus_t* dts,
                                        const mt8668_dts_pbus_device_t* desc);
+zx_status_t mt8668_dts_pbus_add_device_with_extra_mmio(const mt8668_dts_pbus_t* dts,
+                                                       const mt8668_dts_pbus_device_t* desc,
+                                                       const char* extra_compatible);
 zx_status_t mt8668_dts_pbus_add_alias_prefix(const mt8668_dts_pbus_t* dts,
                                              const mt8668_dts_pbus_device_t* desc,
                                              const char* prefix);

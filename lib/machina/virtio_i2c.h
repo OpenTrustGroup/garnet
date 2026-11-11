@@ -80,7 +80,7 @@ class VirtioI2C;
  * Must be >= GRT_I2C_BATCH_MAX_TOTAL_LEN.
  */
 #define MAX_I2C_BUF_SIZE 4096
-#define VIRTIO_ID_I2C_ADAPTER 34
+#define VIRTIO_ID_I2C 44
 
 typedef struct virtio_i2c_config {
   uint8_t i2c_num;
@@ -89,7 +89,7 @@ typedef struct virtio_i2c_config {
 } __PACKED virtio_i2c_config_t;
 
 // Virtio I2C device.
-class VirtioI2C : public VirtioDeviceBase<VIRTIO_ID_I2C_ADAPTER, VIRTIO_I2C_Q_COUNT,
+class VirtioI2C : public VirtioDeviceBase<VIRTIO_ID_I2C, VIRTIO_I2C_Q_COUNT,
     virtio_i2c_config_t> {
  public:
   VirtioI2C(const PhysMem& phys_mem);

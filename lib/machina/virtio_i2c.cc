@@ -296,9 +296,11 @@ uint8_t VirtioI2C::native_i2c_proc(struct virtio_i2c *vi2c,
      *
      * No retry loop: the BE driver's batch path takes the per-bus mutex
      * with a blocking mtx_lock(), so it will NEVER return ZX_ERR_SHOULD_WAIT.
-     * Any non-OK return is therefore a real error and is surfaced to the
-     * FE immediately. This avoids the old busy-wait cost (up to 50s of
-     * vCPU spin) and the WARNING log storm under contention.
+     * Completed transfers, including ACK errors and hardware timeouts,
+     * return a response header with status and completed_msgs. Negative
+     * ioctl returns indicate failures before a response could be produced.
+     * This avoids the old busy-wait cost (up to 50s of vCPU spin) and the
+     * WARNING log storm under contention.
      */
     ssize_t rc = ioctl_grt_i2c_batch_transfer(native_i2c->fd,
                                               (const grt_i2c_batch_head_t *)payload,
@@ -337,7 +339,7 @@ uint8_t VirtioI2C::native_i2c_proc(struct virtio_i2c *vi2c,
 }
 
 VirtioI2C::VirtioI2C(const PhysMem& phys_mem)
-    : VirtioDeviceBase(phys_mem) {
+    : VirtioDeviceBase(phys_mem, Transport::PCI, false) {
 
     int i = 0, i2c_cnt = 0;
 
@@ -571,30 +573,65 @@ zx_status_t VirtioI2C::QueueHandler(VirtioQueue* queue,
 zx_status_t VirtioI2C::HandleI2CCommand(VirtioQueue* queue,
                                         uint16_t head,
                                         uint32_t* used) {
-	virtio_desc_t d_head, d_descs, d_out, d_in_data, d_in_hdr;
+	virtio_desc_t d_head = {}, d_descs = {}, d_out = {};
+	virtio_desc_t d_in_data = {}, d_in_hdr = {};
 	struct virtio_i2c_req req;
+	zx_status_t status;
 
-	queue->ReadDesc(head, &d_head);
-	if (!d_head.has_next) {
-		FXL_LOG(ERROR) << "virtio_i2c: chain missing desc[1]";
+	/* A malformed chain must be returned with used length 0.  Both Linux
+	 * frontends treat that as a failed request instead of trusting their
+	 * zero-initialised response header. */
+	*used = 0;
+	status = queue->ReadDesc(head, &d_head);
+	if (status != ZX_OK) {
+		FXL_LOG(ERROR) << "virtio_i2c: failed to read head=" << head
+		               << " status=" << status;
 		return ZX_OK;
 	}
-	queue->ReadDesc(d_head.next, &d_descs);
+	if (!d_head.has_next) {
+		FXL_LOG(ERROR) << "virtio_i2c: chain missing desc[1]"
+		               << " head=" << head
+		               << " len=" << d_head.len
+		               << " writable=" << d_head.writable
+		               << " indirect=" << d_head.indirect;
+		return ZX_OK;
+	}
+	status = queue->ReadDesc(d_head.next, &d_descs);
+	if (status != ZX_OK) {
+		FXL_LOG(ERROR) << "virtio_i2c: failed to read desc[1] status="
+		               << status;
+		return ZX_OK;
+	}
 	if (!d_descs.has_next) {
 		FXL_LOG(ERROR) << "virtio_i2c: chain missing desc[2]";
 		return ZX_OK;
 	}
-	queue->ReadDesc(d_descs.next, &d_out);
+	status = queue->ReadDesc(d_descs.next, &d_out);
+	if (status != ZX_OK) {
+		FXL_LOG(ERROR) << "virtio_i2c: failed to read desc[2] status="
+		               << status;
+		return ZX_OK;
+	}
 	if (!d_out.has_next) {
 		FXL_LOG(ERROR) << "virtio_i2c: chain missing desc[3]";
 		return ZX_OK;
 	}
-	queue->ReadDesc(d_out.next, &d_in_data);
+	status = queue->ReadDesc(d_out.next, &d_in_data);
+	if (status != ZX_OK) {
+		FXL_LOG(ERROR) << "virtio_i2c: failed to read desc[3] status="
+		               << status;
+		return ZX_OK;
+	}
 	if (!d_in_data.has_next) {
 		FXL_LOG(ERROR) << "virtio_i2c: chain missing desc[4]";
 		return ZX_OK;
 	}
-	queue->ReadDesc(d_in_data.next, &d_in_hdr);
+	status = queue->ReadDesc(d_in_data.next, &d_in_hdr);
+	if (status != ZX_OK) {
+		FXL_LOG(ERROR) << "virtio_i2c: failed to read desc[4] status="
+		               << status;
+		return ZX_OK;
+	}
 
 	if (d_head.len < sizeof(struct virtio_i2c_batch_head)) {
 		FXL_LOG(ERROR) << "virtio_i2c: head desc too small " << d_head.len;
@@ -661,9 +698,8 @@ zx_status_t VirtioI2C::HandleI2CCommand(VirtioQueue* queue,
 	/* Hot path: no INFO log here. Strict desc-direction check
 	 * already guarantees memcpy targets are valid before we run. */
 
+	req.in_hdr->completed_msgs = 0;
 	req.in_hdr->status         = native_i2c_proc(vi2c, &req, queue, head);
-	if (req.in_hdr->status != VIRTIO_I2C_MSG_OK)
-		req.in_hdr->completed_msgs = 0;
 
 	/*
 	 * Report only IN-direction bytes to the FE (in_data + in_hdr).

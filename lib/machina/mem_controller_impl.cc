@@ -704,13 +704,13 @@ void MemControllerImpl::SendPlugMemoryRequest() {
 
   if (!uos_gpa_region_ready_) {
     FXL_LOG(ERROR) << "UOS GPA region is not ready";
-    cmd->status = PLUG_STATUS_ERROR;
+    PlugCmdStoreStatus(cmd, PLUG_STATUS_ERROR);
     return;
   }
 
   if (block_size_ == 0) {
     FXL_LOG(ERROR) << "block_size not set";
-    cmd->status = PLUG_STATUS_ERROR;
+    PlugCmdStoreStatus(cmd, PLUG_STATUS_ERROR);
     return;
   }
 
@@ -718,7 +718,7 @@ void MemControllerImpl::SendPlugMemoryRequest() {
       (cmd_buf_size_ - sizeof(*cmd)) / sizeof(cmd->phys_addrs[0]);
   if (cmd->count == 0 || cmd->count > max_block_count) {
     FXL_LOG(ERROR) << "Invalid plug block count: " << cmd->count;
-    cmd->status = PLUG_STATUS_ERROR_INVALID_COUNT;
+    PlugCmdStoreStatus(cmd, PLUG_STATUS_ERROR_INVALID_COUNT);
     return;
   }
 
@@ -728,7 +728,7 @@ void MemControllerImpl::SendPlugMemoryRequest() {
   }
   if (!listener_.is_bound()) {
     FXL_LOG(ERROR) << "listener_ is not bound";
-    cmd->status = PLUG_STATUS_ERROR_LISTENER;
+    PlugCmdStoreStatus(cmd, PLUG_STATUS_ERROR_LISTENER);
     return;
   }
 
@@ -739,11 +739,11 @@ void MemControllerImpl::SendPlugMemoryRequest() {
   }
   if (!success || res != ZX_OK) {
     FXL_LOG(ERROR) << "Failed to plug memory blocks: " << res;
-    cmd->status = PLUG_STATUS_ERROR_OPERATION;
+    PlugCmdStoreStatus(cmd, PLUG_STATUS_ERROR_OPERATION);
     return;
   }
 
-  cmd->status = PLUG_STATUS_SUCCESS;
+  PlugCmdStoreStatus(cmd, PLUG_STATUS_SUCCESS);
 }
 
 void MemControllerImpl::SendUnPlugMemoryRequest() {
@@ -756,13 +756,13 @@ void MemControllerImpl::SendUnPlugMemoryRequest() {
 
   if (!uos_gpa_region_ready_) {
     FXL_LOG(ERROR) << "UOS GPA region is not ready";
-    cmd->status = PLUG_STATUS_ERROR;
+    PlugCmdStoreStatus(cmd, PLUG_STATUS_ERROR);
     return;
   }
 
   if (block_size_ == 0) {
     FXL_LOG(ERROR) << "block_size not set";
-    cmd->status = PLUG_STATUS_ERROR;
+    PlugCmdStoreStatus(cmd, PLUG_STATUS_ERROR);
     return;
   }
 
@@ -771,25 +771,25 @@ void MemControllerImpl::SendUnPlugMemoryRequest() {
   // address capacity.
   if (cmd->count == 0) {
     FXL_LOG(ERROR) << "Invalid unplug block count: " << cmd->count;
-    cmd->status = PLUG_STATUS_ERROR_INVALID_COUNT;
+    PlugCmdStoreStatus(cmd, PLUG_STATUS_ERROR_INVALID_COUNT);
     return;
   }
 
   zx_status_t res = ZX_ERR_INTERNAL;
   if (!listener_.is_bound()) {
     FXL_LOG(ERROR) << "listener_ is not bound";
-    cmd->status = PLUG_STATUS_ERROR_LISTENER;
+    PlugCmdStoreStatus(cmd, PLUG_STATUS_ERROR_LISTENER);
     return;
   }
   bool success =
       listener_->OnUnPlug(cmd->gpa_base, cmd->count * block_size_, &res);
   if (!success || res != ZX_OK) {
     FXL_LOG(ERROR) << "Failed to unplug memory blocks: " << res;
-    cmd->status = PLUG_STATUS_ERROR_OPERATION;
+    PlugCmdStoreStatus(cmd, PLUG_STATUS_ERROR_OPERATION);
     return;
   }
 
-  cmd->status = PLUG_STATUS_SUCCESS;
+  PlugCmdStoreStatus(cmd, PLUG_STATUS_SUCCESS);
 }
 
 zx_status_t MemControllerImpl::PatchDeviceTree(const DeviceTreeSpec& dtb_spec,

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <fuchsia/cpp/machina.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
 #include <atomic>
@@ -38,6 +39,22 @@ typedef struct {
   uint64_t gpa_base;
   uint64_t phys_addrs[0];
 } __attribute__((packed)) plug_cmd_t;
+
+/*
+ * cmd_buf is CPU-mapped guest RAM shared with SOS vhost_mem, not DMA.
+ *
+ * SOS → here: payload is published by writeq()'s dmb oshst before the
+ * MMIO doorbell; the trap is the observe point.
+ *
+ * Here → SOS: store-release(status) before InjectMsi(). SOS pairs this
+ * with smp_load_acquire(status). Do not treat zx_vcpu_interrupt as the
+ * only publish of status.
+ */
+inline void PlugCmdStoreStatus(plug_cmd_t* cmd, int32_t status) {
+  auto* p = reinterpret_cast<int32_t*>(
+      reinterpret_cast<char*>(cmd) + offsetof(plug_cmd_t, status));
+  __atomic_store_n(p, status, __ATOMIC_RELEASE);
+}
 
 class MemControllerImpl : public MemController, public IoHandler {
  public:

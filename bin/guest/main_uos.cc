@@ -90,7 +90,6 @@
 #include "garnet/lib/machina/virtio_spi.h"
 #include "garnet/lib/machina/virtio_i2c.h"
 #include "garnet/lib/machina/virtio_eint.h"
-#include "garnet/lib/machina/virtio_rtc.h"
 #include "garnet/lib/machina/virtio_rpmb.h"
 #include "garnet/lib/machina/pv_block.h"
 #include "garnet/lib/machina/vm_id.h"
@@ -105,9 +104,9 @@ static constexpr char kGuestMemoryAllocator[] =
 static constexpr uint32_t kESpiBase = 4096;
 
 namespace {
-static bool should_use_pvblk_for_uos_guest(
-    const GuestFeatures& features, const nbl_vmm::VmConfig& cfg, int32_t vmid) {
-  return features.pvblk_enabled() && cfg.pvblk_enabled() &&
+static bool should_use_pvblk_for_uos_guest(const GuestFeatures& features,
+                                          int32_t vmid) {
+  return features.pvblk_enabled() &&
          (machina::IsAlpsVmid(vmid) || machina::IsTboxVmid(vmid));
 }
 
@@ -321,7 +320,7 @@ zx_status_t update_cmdline(nbl_vmm::VmConfig& cfg, int32_t vmid, void* dtb,
 
   cmdline.append(static_cast<const char*>(bootargs));
   if (machina::IsAlpsVmid(vmid) &&
-      should_use_pvblk_for_uos_guest(features, cfg, vmid)) {
+      should_use_pvblk_for_uos_guest(features, vmid)) {
     cmdline = add_android_boot_device(cmdline, "a10002000.pvblk");
   }
   ret = fdt_setprop(dtb, offset, "bootargs", cmdline.data(),
@@ -835,7 +834,7 @@ static zx_status_t create_pvblk_nodes_for_guest(
     const nbl_vmm::VmConfig& cfg, int32_t vmid, void* dtb, size_t dtb_size,
     const GuestFeatures& features) {
   if (is_qemu_platform() ||
-      !should_use_pvblk_for_uos_guest(features, cfg, vmid)) {
+      !should_use_pvblk_for_uos_guest(features, vmid)) {
     return ZX_OK;
   }
 
@@ -1816,7 +1815,6 @@ int main(int argc, char** argv) {
         << "cpu num mismtach:" << bind_cpu_size << "," << cfg.num_cpus();
 
     for (int i = 0; i < bind_cpu_size; i++) {
-      zx_poweron_phy_cpu(cfg.bind_pcpus(i));
       bind_pcpus.push_back(cfg.bind_pcpus(i));
     }
     status = guest.SetCpuAffinity(bind_pcpus.data(), bind_cpu_size);
@@ -1922,7 +1920,7 @@ int main(int argc, char** argv) {
   std::vector<fbl::unique_ptr<machina::VirtioBlock>> virtio_blocks;
   std::vector<fbl::unique_ptr<machina::PvBlockDevice>> pv_blocks;
   const bool use_pvblk_for_guest =
-      should_use_pvblk_for_uos_guest(features, cfg, guest.vmid());
+      should_use_pvblk_for_uos_guest(features, guest.vmid());
   if (use_pvblk_for_guest) {
     status = init_pvblk_block(pv_blocks, guest, interrupt_controller);
     if (status != ZX_OK) {
@@ -2023,28 +2021,6 @@ int main(int argc, char** argv) {
     }
   }
 
-  std::unique_ptr<machina::VirtioRTC> rtc;
-  if (features.virtio_rtc_enabled() && !is_qemu_platform()) {
-    if (!pci_bus) {
-      FXL_LOG(ERROR) << "virtio-rtc requires PCI bus";
-      return ZX_ERR_BAD_STATE;
-    }
-    FXL_LOG(INFO) << "rtc be create.";
-    rtc = std::make_unique<machina::VirtioRTC>(guest.phys_mem());
-    status = rtc->Init(guest.vmid());
-    if (status != ZX_OK) {
-      FXL_LOG(ERROR) << "Failed to init RTC: " << status;
-      return status;
-    }
-    status = pci_bus->Connect(rtc->pci_device());
-    if (status != ZX_OK) {
-      FXL_LOG(ERROR) << "rtc device connect bus failed " << status;
-      return status;
-    }
-    FXL_LOG(INFO) << "rtc device connect pci bus successed. device id: "
-                  << rtc->device_id();
-  }
-
   machina::IpcClient ipc_mbox_client(&guest);
   component::ConnectToEnvironmentService(ipc_mbox_client.NewRequest());
   ipc_mbox_client.Init(vmid);
@@ -2053,6 +2029,9 @@ int main(int argc, char** argv) {
   std::unique_ptr<machina::MemControllerClient> mem_controller_client;
   if (cfg.virtio_mem_enable()) {
       mem_controller_client = std::make_unique<machina::MemControllerClient>(&guest);
+      for (auto& pvblk : pv_blocks) {
+        pvblk->BindExtraGpaRange();
+      }
   }
 
   guest.InitDump();
@@ -2393,7 +2372,7 @@ int main(int argc, char** argv) {
       bool priority =
           machina::IsGpuSchedVcpuSelected(cfg.gpu_sched_vcpus(), id);
 
-      if (cfg.gpu_sched_vcpus().size() == 0 && id == 4) {
+      if (cfg.gpu_sched_vcpus().size() == 0 && id == 0) {
         priority = true;
       }
 
@@ -2425,7 +2404,6 @@ int main(int argc, char** argv) {
   interrupt_controller.Shutdown();
   int ret = guest.Join();
   shutdown_vhm_device.call();
-  rtc.reset();
   eint.reset();
   i2c.reset();
   spi.reset();

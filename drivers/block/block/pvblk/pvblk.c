@@ -521,16 +521,63 @@ static pvblk_guest_ctx_t* pvblk_dev_get_guest(pvblk_dev_t* dev, uint16_t vmid) {
   return &dev->guests[vmid];
 }
 
-static void* pvblk_guest_gpa_to_vaddr(pvblk_guest_ctx_t* ctx,
-                                      uint64_t gpa,
-                                      uint64_t len) {
-  if (!ctx || !ctx->mapped_vaddr || len == 0 ||
-      ctx->vm_phys_mem.end < ctx->vm_phys_mem.start) {
-    return NULL;
+static bool pvblk_gpa_in_map(const pvblk_guest_ctx_t* ctx,
+                             uint32_t idx,
+                             uint64_t gpa,
+                             uint64_t len,
+                             uint64_t* out_off) {
+  if (!ctx || idx >= ctx->gpa_map_count || len == 0) {
+    return false;
+  }
+  const struct pvblk_gpa_map* map = &ctx->gpa_maps[idx];
+  if (!map->mapped_vaddr || map->end < map->start || gpa < map->start) {
+    return false;
+  }
+  uint64_t offset = gpa - map->start;
+  uint64_t region_size = map->end - map->start + 1U;
+  if (offset >= region_size || len > region_size - offset ||
+      offset >= map->mapped_size || len > map->mapped_size - offset) {
+    return false;
+  }
+  if (out_off) {
+    *out_off = offset;
+  }
+  return true;
+}
+
+static bool pvblk_gpa_host(pvblk_guest_ctx_t* ctx,
+                           uint64_t gpa,
+                           uint64_t len,
+                           zx_handle_t* vmo,
+                           void** pages,
+                           uint64_t* off) {
+  uint64_t offset = 0;
+  /* Extra maps exist only when virtio_mem called BEGIN_GPA_RANGE.
+   * count<=1 keeps the original single-window translation. */
+  if (ctx && ctx->gpa_map_count > 1) {
+    for (uint32_t i = 0; i < ctx->gpa_map_count; ++i) {
+      if (!pvblk_gpa_in_map(ctx, i, gpa, len, &offset)) {
+        continue;
+      }
+      if (vmo) {
+        *vmo = ctx->gpa_maps[i].vmo;
+      }
+      if (pages) {
+        *pages = ctx->gpa_maps[i].mapped_vaddr;
+      }
+      if (off) {
+        *off = offset;
+      }
+      return true;
+    }
+    return false;
   }
 
+  if (!ctx || !ctx->mapped_vaddr || len == 0 ||
+      ctx->vm_phys_mem.end < ctx->vm_phys_mem.start) {
+    return false;
+  }
   uint64_t region_size = pvblk_mem_region_size(&ctx->vm_phys_mem);
-  uint64_t offset;
   if (gpa >= ctx->vm_phys_mem.start) {
     offset = gpa - ctx->vm_phys_mem.start;
   } else {
@@ -538,9 +585,29 @@ static void* pvblk_guest_gpa_to_vaddr(pvblk_guest_ctx_t* ctx,
   }
   if (offset >= region_size || len > region_size - offset ||
       offset >= ctx->mapped_size || len > ctx->mapped_size - offset) {
+    return false;
+  }
+  if (vmo) {
+    *vmo = ctx->gpa_vmo;
+  }
+  if (pages) {
+    *pages = ctx->mapped_vaddr;
+  }
+  if (off) {
+    *off = offset;
+  }
+  return true;
+}
+
+static void* pvblk_guest_gpa_to_vaddr(pvblk_guest_ctx_t* ctx,
+                                      uint64_t gpa,
+                                      uint64_t len) {
+  void* pages = NULL;
+  uint64_t offset = 0;
+  if (!pvblk_gpa_host(ctx, gpa, len, NULL, &pages, &offset)) {
     return NULL;
   }
-  return (uint8_t*)ctx->mapped_vaddr + offset;
+  return (uint8_t*)pages + offset;
 }
 
 static void pvblk_guest_ctx_reset(pvblk_guest_ctx_t* ctx) {
@@ -603,6 +670,20 @@ static void pvblk_guest_ctx_release(pvblk_guest_ctx_t* ctx) {
     zx_handle_close(ctx->gpa_vmo);
     ctx->gpa_vmo = ZX_HANDLE_INVALID;
   }
+  for (uint32_t i = 1; i < ctx->gpa_map_count && i < PVBLK_MAX_GPA_MAPS; ++i) {
+    if (ctx->gpa_maps[i].mapped_vaddr && ctx->gpa_maps[i].mapped_size > 0) {
+      zx_vmar_unmap(zx_vmar_root_self(),
+                    (uintptr_t)ctx->gpa_maps[i].mapped_vaddr,
+                    ctx->gpa_maps[i].mapped_size);
+    }
+    if (ctx->gpa_maps[i].vmo != ZX_HANDLE_INVALID) {
+      zx_handle_close(ctx->gpa_maps[i].vmo);
+    }
+    ctx->gpa_maps[i].mapped_vaddr = NULL;
+    ctx->gpa_maps[i].mapped_size = 0;
+    ctx->gpa_maps[i].vmo = ZX_HANDLE_INVALID;
+  }
+  ctx->gpa_map_count = 0;
   if (ctx->completion_event != ZX_HANDLE_INVALID) {
     zx_handle_close(ctx->completion_event);
     ctx->completion_event = ZX_HANDLE_INVALID;
@@ -1577,9 +1658,10 @@ static zx_status_t pvblk_validate_rw_sqe(pvblk_dev_t* dev,
     if (seg->len == 0 || !pvblk_guest_gpa_to_vaddr(ctx, seg->gpa, seg->len)) {
       return ZX_ERR_OUT_OF_RANGE;
     }
-    uint64_t seg_vmo_off = seg->gpa >= ctx->vm_phys_mem.start
-                               ? seg->gpa - ctx->vm_phys_mem.start
-                               : seg->gpa;
+    uint64_t seg_vmo_off = 0;
+    if (!pvblk_gpa_host(ctx, seg->gpa, seg->len, NULL, NULL, &seg_vmo_off)) {
+      return ZX_ERR_OUT_OF_RANGE;
+    }
     if (seg->len % dev->block_info->block_size ||
         seg_vmo_off % dev->block_info->block_size ||
         (dev->block_info->max_transfer_size &&
@@ -1591,9 +1673,11 @@ static zx_status_t pvblk_validate_rw_sqe(pvblk_dev_t* dev,
     }
     total += seg->len;
   }
-  uint64_t vmo_off = sqe->segs[0].gpa >= ctx->vm_phys_mem.start
-                         ? sqe->segs[0].gpa - ctx->vm_phys_mem.start
-                         : sqe->segs[0].gpa;
+  uint64_t vmo_off = 0;
+  if (!pvblk_gpa_host(ctx, sqe->segs[0].gpa, sqe->segs[0].len, NULL, NULL,
+                      &vmo_off)) {
+    return ZX_ERR_OUT_OF_RANGE;
+  }
   if (total != sqe->bytes || sqe->bytes % dev->block_info->block_size ||
       vmo_off % dev->block_info->block_size) {
     return ZX_ERR_INVALID_ARGS;
@@ -1632,9 +1716,12 @@ static zx_status_t pvblk_prepare_rw_one_block_op(pvblk_dev_t* dev,
                                                  block_op_t* block_op) {
   struct pvblk_sqe* sqe = &slot->sqe;
   struct pvblk_segment* seg = &sqe->segs[segment_index];
-  uint64_t vmo_off = seg->gpa >= ctx->vm_phys_mem.start
-                         ? seg->gpa - ctx->vm_phys_mem.start
-                         : seg->gpa;
+  zx_handle_t vmo = ZX_HANDLE_INVALID;
+  void* pages = NULL;
+  uint64_t vmo_off = 0;
+  if (!pvblk_gpa_host(ctx, seg->gpa, seg->len, &vmo, &pages, &vmo_off)) {
+    return ZX_ERR_OUT_OF_RANGE;
+  }
 
   if (!block_op || bytes == 0 || bytes % dev->block_info->block_size ||
       vmo_off % dev->block_info->block_size) {
@@ -1643,8 +1730,8 @@ static zx_status_t pvblk_prepare_rw_one_block_op(pvblk_dev_t* dev,
 
   memset(block_op, 0, dev->block_op_size);
   block_op->command = sqe->op == PVBLK_OP_READ ? BLOCK_OP_READ : BLOCK_OP_WRITE;
-  block_op->rw.vmo = ctx->gpa_vmo;
-  block_op->rw.pages = ctx->mapped_vaddr;
+  block_op->rw.vmo = vmo;
+  block_op->rw.pages = pages;
   block_op->rw.length = bytes / dev->block_info->block_size;
   block_op->rw.sector = sector;
   block_op->rw.sectors = bytes / PVBLK_SECTOR_SIZE;
@@ -1697,15 +1784,19 @@ static zx_status_t pvblk_prepare_native_sg_rw_block_op(pvblk_dev_t* dev,
   struct pvblk_sqe* sqe = &slot->sqe;
   block_info_t* info = dev->block_info;
   block_op_t* block_op = slot->block_ops[0];
-  uint64_t first_vmo_off = sqe->segs[0].gpa >= ctx->vm_phys_mem.start
-                               ? sqe->segs[0].gpa - ctx->vm_phys_mem.start
-                               : sqe->segs[0].gpa;
+  zx_handle_t first_vmo = ZX_HANDLE_INVALID;
+  void* first_pages = NULL;
+  uint64_t first_vmo_off = 0;
   uint64_t total_blocks = 0;
+  if (!pvblk_gpa_host(ctx, sqe->segs[0].gpa, sqe->segs[0].len, &first_vmo,
+                      &first_pages, &first_vmo_off)) {
+    return ZX_ERR_OUT_OF_RANGE;
+  }
 
   memset(block_op, 0, dev->block_op_size);
   block_op->command = sqe->op == PVBLK_OP_READ ? BLOCK_OP_READ : BLOCK_OP_WRITE;
-  block_op->rw.vmo = ctx->gpa_vmo;
-  block_op->rw.pages = ctx->mapped_vaddr;
+  block_op->rw.vmo = first_vmo;
+  block_op->rw.pages = first_pages;
   block_op->rw.length = (uint32_t)plan->block_length;
   block_op->rw.sector = sqe->sector;
   block_op->rw.sectors = sqe->bytes / PVBLK_SECTOR_SIZE;
@@ -1718,9 +1809,12 @@ static zx_status_t pvblk_prepare_native_sg_rw_block_op(pvblk_dev_t* dev,
 
   for (uint32_t i = 0; i < sqe->nr_segments; ++i) {
     struct pvblk_segment* seg = &sqe->segs[i];
-    uint64_t vmo_off = seg->gpa >= ctx->vm_phys_mem.start
-                           ? seg->gpa - ctx->vm_phys_mem.start
-                           : seg->gpa;
+    zx_handle_t seg_vmo = ZX_HANDLE_INVALID;
+    uint64_t vmo_off = 0;
+    if (!pvblk_gpa_host(ctx, seg->gpa, seg->len, &seg_vmo, NULL, &vmo_off) ||
+        seg_vmo != first_vmo) {
+      return ZX_ERR_INVALID_ARGS;
+    }
     uint64_t seg_blocks = seg->len / info->block_size;
     if (seg_blocks == 0 || seg_blocks > UINT32_MAX ||
         total_blocks > UINT64_MAX - seg_blocks) {
@@ -1767,9 +1861,12 @@ static zx_status_t pvblk_prepare_single_rw_fastpath(pvblk_dev_t* dev,
     return ZX_ERR_INVALID_ARGS;
   }
 
-  uint64_t vmo_off = seg->gpa >= ctx->vm_phys_mem.start
-                         ? seg->gpa - ctx->vm_phys_mem.start
-                         : seg->gpa;
+  zx_handle_t vmo = ZX_HANDLE_INVALID;
+  void* pages = NULL;
+  uint64_t vmo_off = 0;
+  if (!pvblk_gpa_host(ctx, seg->gpa, seg->len, &vmo, &pages, &vmo_off)) {
+    return ZX_ERR_OUT_OF_RANGE;
+  }
   if (vmo_off % block_size || seg->len % block_size ||
       (info->max_transfer_size && seg->len > info->max_transfer_size)) {
     return ZX_ERR_INVALID_ARGS;
@@ -1792,8 +1889,8 @@ static zx_status_t pvblk_prepare_single_rw_fastpath(pvblk_dev_t* dev,
   block_op_t* block_op = slot->block_ops[0];
   memset(block_op, 0, dev->block_op_size);
   block_op->command = sqe->op == PVBLK_OP_READ ? BLOCK_OP_READ : BLOCK_OP_WRITE;
-  block_op->rw.vmo = ctx->gpa_vmo;
-  block_op->rw.pages = ctx->mapped_vaddr;
+  block_op->rw.vmo = vmo;
+  block_op->rw.pages = pages;
   block_op->rw.length = 1U;
   block_op->rw.sector = sqe->sector;
   block_op->rw.sectors = sqe->bytes / PVBLK_SECTOR_SIZE;
@@ -1827,7 +1924,13 @@ static zx_status_t pvblk_prepare_rw_block_op(pvblk_dev_t* dev,
     return status;
   }
   if (pvblk_native_sg_rw_candidate(dev, slot, &plan)) {
-    return pvblk_prepare_native_sg_rw_block_op(dev, ctx, slot, &plan);
+    status = pvblk_prepare_native_sg_rw_block_op(dev, ctx, slot, &plan);
+    if (status == ZX_OK) {
+      return ZX_OK;
+    }
+    /* segs can span map[0] (fixed RAM) and map[1] (virtio_mem). One UFS
+     * native-SG bop needs a single VMO; fall back to per-seg ops. */
+    pvblk_release_prepared_block_ops(slot);
   }
 
   uint64_t next_block = plan.block_offset;
@@ -2153,6 +2256,87 @@ static zx_status_t pvblk_dev_start(pvblk_dev_t* dev,
   return ZX_OK;
 }
 
+static zx_status_t pvblk_ctx_map_gpa_vmo(pvblk_guest_ctx_t* ctx,
+                                         const struct pvblk_mem_region* mem,
+                                         zx_handle_t in_gpa_vmo,
+                                         bool extra) {
+  int vmid = (int)ctx->guest.vmid;
+  uint32_t idx = extra ? ctx->gpa_map_count : 0;
+  if (idx >= PVBLK_MAX_GPA_MAPS || mem->end < mem->start) {
+    zx_handle_close(in_gpa_vmo);
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  zx_handle_t vmo = ZX_HANDLE_INVALID;
+  zx_status_t status =
+      zx_handle_duplicate(in_gpa_vmo, ZX_RIGHT_SAME_RIGHTS, &vmo);
+  zx_handle_close(in_gpa_vmo);
+  if (status != ZX_OK) {
+    zxlogf(ERROR, "[pvblk][%d]: duplicate GPA VMO failed: %d\n", vmid, status);
+    return status;
+  }
+
+  uint64_t vmo_size = pvblk_vmo_get_size(vmo);
+  uint64_t mem_size = pvblk_mem_region_size(mem);
+  if (vmo_size == UINT64_MAX || vmo_size < mem_size) {
+    zxlogf(ERROR,
+           "[pvblk][%d]: GPA VMO too small, vmo: 0x%lx, mem: 0x%lx extra=%d\n",
+           vmid, vmo_size, mem_size, extra);
+    zx_handle_close(vmo);
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  uintptr_t vaddr = 0;
+  status = zx_vmar_map(zx_vmar_root_self(),
+                       ZX_VM_FLAG_PERM_WRITE | ZX_VM_FLAG_PERM_READ, 0, vmo, 0,
+                       vmo_size, &vaddr);
+  if (status != ZX_OK) {
+    zxlogf(ERROR, "[pvblk][%d]: map GPA VMO failed: %d extra=%d\n", vmid,
+           status, extra);
+    zx_handle_close(vmo);
+    return status;
+  }
+
+  ctx->gpa_maps[idx].start = mem->start;
+  ctx->gpa_maps[idx].end = mem->end;
+  ctx->gpa_maps[idx].mapped_vaddr = (void*)vaddr;
+  ctx->gpa_maps[idx].mapped_size = vmo_size;
+  ctx->gpa_maps[idx].vmo = vmo;
+  if (!extra) {
+    ctx->gpa_vmo = vmo;
+    ctx->mapped_vaddr = (void*)vaddr;
+    ctx->mapped_size = vmo_size;
+    ctx->gpa_map_count = 1;
+  } else {
+    ctx->gpa_map_count = idx + 1;
+  }
+  zxlogf(INFO, "[pvblk][%d]: GPA map[%u] 0x%lx-0x%lx size=0x%lx extra=%d\n",
+         vmid, idx, (unsigned long)mem->start, (unsigned long)mem->end,
+         (unsigned long)vmo_size, extra);
+  return ZX_OK;
+}
+
+/* virtio_mem hotplug window only. Unused unless userspace calls BEGIN. */
+static zx_status_t pvblk_dev_begin_gpa_range(pvblk_dev_t* dev,
+                                             const void* in_buf,
+                                             size_t in_len) {
+  if (!dev || !in_buf || in_len != sizeof(struct pvblk_add_gpa_range_param)) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  const struct pvblk_add_gpa_range_param* param = in_buf;
+  if (param->mem.end < param->mem.start) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  pvblk_guest_ctx_t* ctx = pvblk_dev_get_guest(dev, param->vmid);
+  if (!ctx || !pvblk_ctx_started(ctx)) {
+    return ZX_ERR_BAD_STATE;
+  }
+  dev->selected_gpa_vmid = param->vmid;
+  dev->pending_gpa_add = true;
+  dev->pending_gpa_mem = param->mem;
+  return ZX_OK;
+}
+
 static zx_status_t pvblk_dev_set_gpa_vmo(pvblk_dev_t* dev,
                                          const void* in_buf,
                                          size_t in_len) {
@@ -2162,6 +2346,9 @@ static zx_status_t pvblk_dev_set_gpa_vmo(pvblk_dev_t* dev,
 
   zx_handle_t in_gpa_vmo = *(const zx_handle_t*)in_buf;
   int vmid = dev->selected_gpa_vmid;
+  bool extra = dev->pending_gpa_add;
+  struct pvblk_mem_region mem = extra ? dev->pending_gpa_mem : (struct pvblk_mem_region){0};
+  dev->pending_gpa_add = false;
 
   pvblk_guest_ctx_t* ctx = pvblk_dev_get_guest(dev, (uint16_t)vmid);
   if (!ctx || !pvblk_ctx_started(ctx)) {
@@ -2169,6 +2356,14 @@ static zx_status_t pvblk_dev_set_gpa_vmo(pvblk_dev_t* dev,
       zx_handle_close(in_gpa_vmo);
     }
     return ZX_ERR_BAD_STATE;
+  }
+
+  if (extra) {
+    if (ctx->gpa_map_count < 1) {
+      zx_handle_close(in_gpa_vmo);
+      return ZX_ERR_BAD_STATE;
+    }
+    return pvblk_ctx_map_gpa_vmo(ctx, &mem, in_gpa_vmo, true);
   }
 
   if (ctx->mapped_vaddr && ctx->mapped_size > 0) {
@@ -2181,45 +2376,13 @@ static zx_status_t pvblk_dev_set_gpa_vmo(pvblk_dev_t* dev,
     zx_handle_close(ctx->gpa_vmo);
     ctx->gpa_vmo = ZX_HANDLE_INVALID;
   }
+  ctx->gpa_map_count = 0;
 
   zx_status_t status =
-      zx_handle_duplicate(in_gpa_vmo, ZX_RIGHT_SAME_RIGHTS, &ctx->gpa_vmo);
-  zx_handle_close(in_gpa_vmo);
+      pvblk_ctx_map_gpa_vmo(ctx, &ctx->vm_phys_mem, in_gpa_vmo, false);
   if (status != ZX_OK) {
-    zxlogf(ERROR, "[pvblk][%d]: duplicate guest GPA VMO failed: %d\n", vmid,
-           status);
     return status;
   }
-
-  uint64_t vmo_size = pvblk_vmo_get_size(ctx->gpa_vmo);
-  uint64_t mem_size = pvblk_mem_region_size(&ctx->vm_phys_mem);
-  if (vmo_size == UINT64_MAX || vmo_size < mem_size) {
-    zxlogf(ERROR,
-           "[pvblk][%d]: guest GPA VMO too small, vmo: 0x%lx, mem: 0x%lx\n",
-           vmid, vmo_size, mem_size);
-    zx_handle_close(ctx->gpa_vmo);
-    ctx->gpa_vmo = ZX_HANDLE_INVALID;
-    return ZX_ERR_INVALID_ARGS;
-  }
-  if (vmo_size != mem_size) {
-    zxlogf(WARN,
-           "[pvblk][%d]: guest GPA VMO size differs, vmo: 0x%lx, mem: 0x%lx\n",
-           vmid, vmo_size, mem_size);
-  }
-
-  uintptr_t vaddr = 0;
-  status = zx_vmar_map(zx_vmar_root_self(),
-                       ZX_VM_FLAG_PERM_WRITE | ZX_VM_FLAG_PERM_READ, 0,
-                       ctx->gpa_vmo, 0, vmo_size, &vaddr);
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "[pvblk][%d]: map guest GPA VMO failed: %d\n", vmid, status);
-    zx_handle_close(ctx->gpa_vmo);
-    ctx->gpa_vmo = ZX_HANDLE_INVALID;
-    return status;
-  }
-
-  ctx->mapped_vaddr = (void*)vaddr;
-  ctx->mapped_size = vmo_size;
   pvblk_ctx_state_store(ctx, PVBLK_GUEST_MEMORY_READY);
   return ZX_OK;
 }
@@ -2431,9 +2594,10 @@ zx_status_t pvblk_dev_get_config(pvblk_dev_t* dev,
                              &out_config->crypto_cap);
     feature_bits |= PVBLK_FEATURE_INLINE_CRYPTO;
   }
-  if (dev->backend_name[0]) {
-    snprintf((char*)out_config->serial, sizeof(out_config->serial), "%s",
-             dev->backend_name);
+  if ((dev->block_info->flags & BLOCK_FLAG_SERIAL_VALID) &&
+      dev->block_info->serial[0]) {
+    memcpy(out_config->serial, dev->block_info->serial,
+           sizeof(out_config->serial));
     feature_bits |= PVBLK_FEATURE_SERIAL;
   }
   out_config->feature_bits = feature_bits;
@@ -2517,6 +2681,8 @@ zx_status_t pvblk_dev_ioctl(pvblk_dev_t* dev,
   switch (op) {
     case IOCTL_PVBLK_START:
       return pvblk_dev_start(dev, in_buf, in_len);
+    case IOCTL_PVBLK_BEGIN_GPA_RANGE:
+      return pvblk_dev_begin_gpa_range(dev, in_buf, in_len);
     case IOCTL_PVBLK_SET_GPA_RANGE:
       return pvblk_dev_set_gpa_vmo(dev, in_buf, in_len);
     case IOCTL_PVBLK_SET_EVENT:

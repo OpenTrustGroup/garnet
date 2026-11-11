@@ -1204,6 +1204,14 @@ static void ufs_init_lu_block_info(mtk_ufs_t* ufs, ufs_lu_dev_t* lu_dev) {
     lu_dev->block_info.block_count = ufs->hba.blk_cnt[lu_dev->lun];
     lu_dev->block_info.block_id = lu_dev->lun;
     lu_dev->block_info.flags |= BLOCK_FLAG_BLOCK_ID_VALID;
+
+    const char* serial = ufs->hba.dev_info.serial_number;
+    size_t serial_len = strnlen(serial, BLOCK_SERIAL_BYTES);
+    if (serial_len > 0) {
+        memcpy(lu_dev->block_info.serial, serial, serial_len);
+        lu_dev->block_info.flags |= BLOCK_FLAG_SERIAL_VALID;
+    }
+
     lu_dev->block_info.max_transfer_size = UFS_MAX_DATA_SIZE_PER_CMD_MB * 1024 * 1024;
     lu_dev->block_info.max_seg_nums = UFS_BLOCK_MAX_SEG_NUMS;
 

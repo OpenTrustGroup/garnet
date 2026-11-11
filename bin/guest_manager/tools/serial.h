@@ -52,7 +52,7 @@ class InputReader {
       return;
     }
 
-    if (res == kKeyCtrlD) {
+    if (res == kKeyCtrlRightBracket) {
       FXL_CHECK(stop_callback_);
       stop_callback_();
       return;
@@ -99,7 +99,8 @@ class InputReader {
   async_t* async_;
   async::Wait wait_;
   std::function<void()> stop_callback_;
-  const char kKeyCtrlD = 4;
+  // Ctrl-] exit vmm shell; Ctrl-D (0x04) is forwarded to the guest.
+  const char kKeyCtrlRightBracket = 0x1d;
 };
 
 // Reads output from a socket provided by the guest and writes the data to

@@ -66,14 +66,14 @@ void print_usage() {
                "  info                   Show all VMs status\n"
                "  start [--vmid=vmid]    Start a VM\n"
                "  stop [--vmid=vmid]     Stop a running VM\n"
-               "  shell [--vmid=vmid]    Attaching to VM's console\n"
+               "  shell [--vmid=vmid]    Attaching to VM's console (Ctrl-] detaches)\n"
                "  socat-listen [--vmid=vmid] [--host_port=port]\n"
-               "                         Listen on host vsock port and forward to VM's console\n"
+               "                         Listen on host vsock port and forward to VM's console (Ctrl-] detaches)\n"
                "  set-param [--vmid=vmid] [--log_level=value]\n"
                "                         Set VM params in runtime\n"
                "\n"
                "default parameters:\n"
-               "  vmid: " << machina::kSosVmid << " (SOS)\n"
+               "  vmid: -1 (SOS)\n"
                "  host_port: " << kDefaultHostVsockPort << "\n";
 }
 // clang-format on

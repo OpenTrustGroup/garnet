@@ -85,6 +85,14 @@ enum pvblk_guest_state {
   PVBLK_GUEST_STOPPING,
 };
 
+struct pvblk_gpa_map {
+  uint64_t start;
+  uint64_t end;
+  void* mapped_vaddr;
+  uint64_t mapped_size;
+  zx_handle_t vmo;
+};
+
 typedef struct pvblk_guest_ctx {
   // Serializes the doorbell admission and STOP lifecycle boundary.
   mtx_t lifecycle_lock;
@@ -99,6 +107,10 @@ typedef struct pvblk_guest_ctx {
   struct pvblk_mem_region vm_phys_mem;
   void* mapped_vaddr;
   uint64_t mapped_size;
+/* map[0]=fixed RAM, map[1]=single virtio_mem window (OnSetGpaRegion allows one). */
+#define PVBLK_MAX_GPA_MAPS 2
+  struct pvblk_gpa_map gpa_maps[PVBLK_MAX_GPA_MAPS];
+  uint32_t gpa_map_count;
   void* requests_buffer;
   size_t request_stride;
   zx_handle_t completion_event;
@@ -139,6 +151,8 @@ typedef struct pvblk_dev {
   size_t block_op_size;
   char backend_name[PVBLK_BACKEND_NAME_LEN];
   int selected_gpa_vmid;
+  bool pending_gpa_add;
+  struct pvblk_mem_region pending_gpa_mem;
 } pvblk_dev_t;
 
 zx_status_t pvblk_guest_init(pvblk_guest_t* guest,

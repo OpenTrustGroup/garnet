@@ -318,6 +318,7 @@ static zx_status_t blkdev_ioctl(void *ctx, uint32_t op, const void *cmd,
     }
     return ret;
   case IOCTL_PVBLK_START:
+  case IOCTL_PVBLK_BEGIN_GPA_RANGE:
   case IOCTL_PVBLK_SET_GPA_RANGE:
   case IOCTL_PVBLK_SET_EVENT:
   case IOCTL_PVBLK_SET_RING:

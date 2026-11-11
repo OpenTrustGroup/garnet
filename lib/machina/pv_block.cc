@@ -10,11 +10,16 @@
 #include <utility>
 
 #include <fbl/alloc_checker.h>
+#include <fbl/auto_lock.h>
 #include <fdio/io.h>
 #include <trusty_std.h>
 #include <zircon/device/block.h>
+#include <zircon/device/pvblk.h>
+#include <zircon/device/sysinfo.h>
 #include <zircon/process.h>
 #include <zircon/syscalls.h>
+#include <lib/zx/resource.h>
+#include <lib/zx/vmo.h>
 
 #include "garnet/lib/machina/block_dispatcher.h"
 #include "garnet/lib/machina/vm_id.h"
@@ -23,6 +28,20 @@
 namespace machina {
 
 namespace {
+
+static constexpr char kResourcePath[] = "/dev/misc/sysinfo";
+
+static zx_status_t get_root_resource(zx::resource* resource) {
+  int fd = open(kResourcePath, O_RDWR);
+  if (fd < 0) {
+    return ZX_ERR_IO;
+  }
+  zx_handle_t rsc_handle;
+  ssize_t n = ioctl_sysinfo_get_root_resource(fd, &rsc_handle);
+  resource->reset(rsc_handle);
+  close(fd);
+  return n < 0 ? ZX_ERR_IO : ZX_OK;
+}
 
 constexpr uint32_t kPvBlockDrainBudget = 0;
 constexpr uint32_t kPvBlockIrqGraceUsec = 40;
@@ -247,6 +266,74 @@ zx_status_t PvBlockDevice::StartBackend() {
     return status;
   }
   zx_handle_close(vmo);
+  return ZX_OK;
+}
+
+void PvBlockDevice::BindExtraGpaRange() {
+  if (!guest_) {
+    return;
+  }
+  guest_->RegisterExtraGpaRangeListener(
+      [this](uint64_t gpa_base, uint64_t size) {
+        return AddExtraGpaRange(gpa_base, size);
+      });
+}
+
+zx_status_t PvBlockDevice::AddExtraGpaRange(uint64_t gpa_base, uint64_t size) {
+  if (size == 0 || gpa_base + size < gpa_base) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  fbl::AutoLock lock(&mutex_);
+  struct pvblk_add_gpa_range_param begin = {};
+  begin.vmid = backend_vmid_;
+  begin.mem.start = gpa_base;
+  begin.mem.end = gpa_base + size - 1;
+  zx_status_t status =
+      fdio_ioctl(fd_.get(), IOCTL_PVBLK_BEGIN_GPA_RANGE, &begin, sizeof(begin),
+                 nullptr, 0);
+  if (status < 0) {
+    FXL_LOG(ERROR) << "pvblk BEGIN_GPA_RANGE failed " << status
+                   << " base=0x" << std::hex << gpa_base << " size=0x" << size;
+    return status;
+  }
+
+  zx::resource rsc;
+  status = get_root_resource(&rsc);
+  if (status != ZX_OK) {
+    FXL_LOG(ERROR) << "pvblk extra GPA root resource failed " << status;
+    return status;
+  }
+
+  zx::vmo vmo;
+  status = zx_vmo_create_physical(rsc.get(), gpa_base, size,
+                                  vmo.reset_and_get_address());
+  if (status != ZX_OK) {
+    FXL_LOG(ERROR) << "pvblk extra GPA physical VMO failed " << status
+                   << " base=0x" << std::hex << gpa_base << " size=0x" << size;
+    return status;
+  }
+  status = vmo.set_cache_policy(ZX_CACHE_POLICY_CACHED);
+  if (status != ZX_OK) {
+    FXL_LOG(ERROR) << "pvblk extra GPA cache policy failed " << status;
+    return status;
+  }
+
+  zx_handle_t raw = ZX_HANDLE_INVALID;
+  status = zx_handle_duplicate(vmo.get(), ZX_RIGHT_SAME_RIGHTS, &raw);
+  if (status != ZX_OK) {
+    return status;
+  }
+  status = fdio_ioctl(fd_.get(), IOCTL_PVBLK_SET_GPA_RANGE, &raw, sizeof(raw),
+                      nullptr, 0);
+  if (status < 0) {
+    zx_handle_close(raw);
+    FXL_LOG(ERROR) << "pvblk extra SET_GPA_RANGE failed " << status;
+    return status;
+  }
+  zx_handle_close(raw);
+  FXL_LOG(INFO) << "pvblk extra GPA mapped base=0x" << std::hex << gpa_base
+                << " size=0x" << size << " backend_vmid=" << backend_vmid_;
   return ZX_OK;
 }
 

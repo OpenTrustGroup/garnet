@@ -78,6 +78,13 @@ void MemControllerClient::OnSetGpaRegion(
   FXL_LOG(INFO) << "Reserve GPA region : base=0x" << std::hex
                 << gpa_range_base_ << ", size=0x" << gpa_range_size_
                 << ", block_size=0x" << block_size_;
+  if (status == ZX_OK) {
+    zx_status_t pv_status = guest_->NotifyExtraGpaRange(gpa_base, size);
+    if (pv_status != ZX_OK) {
+      FXL_LOG(ERROR) << "pvblk extra GPA range failed: " << pv_status;
+      status = pv_status;
+    }
+  }
   callback(status);
 }
 

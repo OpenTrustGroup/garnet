@@ -42,6 +42,8 @@ class PvBlockDevice : public IoHandler {
 
   zx_status_t Init();
   zx_status_t Stop();
+  /* virtio_mem only: map extra identity GPA after OnSetGpaRegion. */
+  void BindExtraGpaRange();
 
   uint64_t mmio_base() const { return mmio_base_; }
   uint32_t irq() const { return irq_; }
@@ -56,6 +58,7 @@ class PvBlockDevice : public IoHandler {
                 uint64_t mmio_base, uint32_t irq);
 
   zx_status_t StartBackend();
+  zx_status_t AddExtraGpaRange(uint64_t gpa_base, uint64_t size);
   zx_status_t AttachEvent();
   zx_status_t AttachRingLocked();
   zx_status_t DoorbellLocked(uint16_t qid);

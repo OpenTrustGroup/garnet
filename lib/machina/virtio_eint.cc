@@ -12,6 +12,7 @@
 #include <zircon/process.h>
 #include <zircon/syscalls.h>
 #include <zircon/types.h>
+#include <zircon/vmid.h>
 
 #include "lib/fxl/logging.h"
 
@@ -19,12 +20,18 @@ namespace machina {
 
 namespace {
 constexpr uint32_t kFallbackMaxEintPins = 256;
+constexpr char kEINTDevicePath[] = "/dev/sys/platform/mtk_eint/mtk_eint";
 
 struct InterruptThreadArgs {
   VirtioEINT *self;
   uint32_t eint_num;
   zx_handle_t irq_handle;
 };
+
+zx_status_t DestroyEintVmStateOnFd(int fd, uint16_t guest_vmid) {
+  ssize_t result = ioctl_grt_eint_vm_destroy(fd, &guest_vmid);
+  return result < 0 ? static_cast<zx_status_t>(result) : ZX_OK;
+}
 } // namespace
 
 #define VIRTIO_EINT_OK 0
@@ -32,11 +39,13 @@ struct InterruptThreadArgs {
 
 VirtioEINT::VirtioEINT(const PhysMem &phys_mem)
     : VirtioDeviceBase(phys_mem, Transport::PCI, false),
-      eint_fd_(-1), max_eint_pins_(kFallbackMaxEintPins) {
+      async_(nullptr), eint_fd_(-1), vmid_(0),
+      max_eint_pins_(kFallbackMaxEintPins) {
+  add_device_features(kVirtioEintFGuestDualEdge);
   FXL_LOG(INFO) << "VirtioEINT: Initializing virtio-eint backend";
 
   eint_fd_ = OpenEINTDevice();
-  if (eint_fd_ > 0) {
+  if (eint_fd_ >= 0) {
     uint32_t host_max = 0;
     if (ioctl_grt_eint_get_max_eint_num(eint_fd_, &host_max) >= 0 && host_max > 0) {
       max_eint_pins_ = host_max;
@@ -55,11 +64,9 @@ VirtioEINT::VirtioEINT(const PhysMem &phys_mem)
 
   zx_status_t loop_status = eint_loop_.StartThread("virtio-eint");
   if (loop_status != ZX_OK) {
-    FXL_LOG(ERROR) << "VirtioEINT: Failed to start async loop: "
-                   << loop_status;
+    FXL_LOG(ERROR) << "VirtioEINT: Failed to start async loop: " << loop_status;
     return;
   }
-  loop_started_ = true;
   async_ = eint_loop_.async();
 
   // Start polling the control queue (queue 0)
@@ -75,36 +82,80 @@ VirtioEINT::VirtioEINT(const PhysMem &phys_mem)
 }
 
 VirtioEINT::~VirtioEINT() {
-  if (loop_started_) {
-    control_queue_wait_.Cancel(async_);
-    eint_loop_.Quit();
-    eint_loop_.JoinThreads();
-    loop_started_ = false;
+  Shutdown();
+}
+
+void VirtioEINT::Shutdown() {
+  std::call_once(shutdown_once_, [this]() {
+    shutdown_started_.store(true);
+
+    if (control_queue_wait_.is_pending()) {
+      control_queue_wait_.Cancel(async_);
+    }
+    eint_loop_.Shutdown();
+
+    if (eint_fd_ < 0) {
+      return;
+    }
+
+    for (uint32_t i = 0; i < max_eint_pins_; i++) {
+      if (eint_enabled_[i] && irq_handles_[i] != ZX_HANDLE_INVALID) {
+        zx_object_signal(irq_handles_[i], 0, ZX_USER_SIGNAL_0);
+
+        if (irq_threads_[i] != 0) {
+          thrd_join(irq_threads_[i], NULL);
+        }
+
+        eint_enabled_[i] = false;
+        zx_handle_close(irq_handles_[i]);
+        irq_handles_[i] = ZX_HANDLE_INVALID;
+      }
+    }
+    if (vmid_ != 0) {
+      zx_status_t status = DestroyEintVmStateOnFd(eint_fd_, vmid_);
+      if (status != ZX_OK) {
+        FXL_LOG(WARNING) << "VirtioEINT: Failed to destroy VM " << vmid_
+                         << " EINT state: " << status;
+      }
+    }
+
+    close(eint_fd_);
+    eint_fd_ = -1;
+  });
+}
+
+zx_status_t DestroyEintVmState(int32_t user_vmid) {
+  if (user_vmid != ZX_USER_VMID_SOS && user_vmid != ZX_USER_VMID_ALPS &&
+      user_vmid != ZX_USER_VMID_TBOX) {
+    FXL_LOG(ERROR) << "VirtioEINT: invalid user vmid " << user_vmid;
+    return ZX_ERR_OUT_OF_RANGE;
+  }
+  uint16_t guest_vmid = ZX_VMID_USER_TO_GUEST(user_vmid);
+  zx_status_t status;
+
+  int fd = open(kEINTDevicePath, O_RDWR);
+  if (fd < 0) {
+    FXL_LOG(ERROR) << "VirtioEINT: Failed to open EINT device for VM cleanup, "
+                   << "errno: " << errno;
+    return ZX_ERR_IO;
   }
 
-  if (eint_fd_ < 0) {
+  status = DestroyEintVmStateOnFd(fd, guest_vmid);
+  close(fd);
+  return status;
+}
+
+void VirtioEINT::SetVmid(int32_t user_vmid) {
+  if (user_vmid != ZX_USER_VMID_SOS && user_vmid != ZX_USER_VMID_ALPS &&
+      user_vmid != ZX_USER_VMID_TBOX) {
+    FXL_LOG(ERROR) << "VirtioEINT: invalid user vmid " << user_vmid;
+    vmid_ = 0;
     return;
   }
 
-  for (uint32_t i = 0; i < max_eint_pins_; i++) {
-    if (eint_enabled_[i] && irq_handles_[i] != ZX_HANDLE_INVALID) {
-      eint_enabled_[i] = false;
-      zx_object_signal(irq_handles_[i], 0, ZX_USER_SIGNAL_0);
-
-      if (irq_threads_[i] != 0) {
-        thrd_join(irq_threads_[i], NULL);
-      }
-
-      zx_handle_close(irq_handles_[i]);
-      irq_handles_[i] = ZX_HANDLE_INVALID;
-    }
-  }
-  ioctl_grt_eint_vm_destroy(eint_fd_, &vmid_);
-
-  if (eint_fd_ >= 0) {
-    close(eint_fd_);
-    eint_fd_ = -1;
-  }
+  vmid_ = ZX_VMID_USER_TO_GUEST(user_vmid);
+  FXL_LOG(INFO) << "VirtioEINT: user vmid " << user_vmid
+                << " -> guest vmid " << vmid_;
 }
 
 int VirtioEINT::OpenEINTDevice() {
@@ -169,6 +220,12 @@ zx_status_t VirtioEINT::ProcessEINTRequest(struct virtio_eint_req_head *req,
     return ZX_ERR_OUT_OF_RANGE;
   }
 
+  if (vmid_ == 0) {
+    FXL_LOG(ERROR) << "VirtioEINT: VMID not set";
+    resp->result = VIRTIO_EINT_ERR;
+    return ZX_ERR_BAD_STATE;
+  }
+
   FXL_LOG(INFO) << "VirtioEINT: Processing operation " << req->operation
                 << " for EINT " << req->eint_num;
 
@@ -189,9 +246,12 @@ zx_status_t VirtioEINT::ProcessEINTRequest(struct virtio_eint_req_head *req,
     }
 
     // Save the host IRQ handle
-    irq_handles_[req->eint_num] = host_irq_handle;
-    eint_enabled_[req->eint_num] = true;
-    irq_counts_[req->eint_num] = 0;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      irq_handles_[req->eint_num] = host_irq_handle;
+      eint_enabled_[req->eint_num] = true;
+      irq_counts_[req->eint_num] = 0;
+    }
 
     // Setup interrupt handler thread
     zx_status_t status = SetupInterruptHandler(req->eint_num, host_irq_handle);
@@ -200,8 +260,11 @@ zx_status_t VirtioEINT::ProcessEINTRequest(struct virtio_eint_req_head *req,
           << "VirtioEINT: Failed to setup interrupt handler for EINT "
           << req->eint_num << ": " << status;
       zx_handle_close(host_irq_handle);
-      irq_handles_[req->eint_num] = ZX_HANDLE_INVALID;
-      eint_enabled_[req->eint_num] = false;
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        irq_handles_[req->eint_num] = ZX_HANDLE_INVALID;
+        eint_enabled_[req->eint_num] = false;
+      }
       resp->result = VIRTIO_EINT_ERR;
       return status;
     }
@@ -219,6 +282,7 @@ zx_status_t VirtioEINT::ProcessEINTRequest(struct virtio_eint_req_head *req,
   case VIRTIO_EINT_OP_SET_TYPE: {
     pdev_eint_set_type_t set_type_req = {
         .eint_num = req->eint_num,
+        .vmid = vmid_,
         .type = req->type,
     };
     zx_status_t status = ioctl_grt_eint_set_type(eint_fd_, &set_type_req);
@@ -238,6 +302,7 @@ zx_status_t VirtioEINT::ProcessEINTRequest(struct virtio_eint_req_head *req,
   case VIRTIO_EINT_OP_MASK: {
     pdev_eint_op_t mask_req = {
         .eint_num = req->eint_num,
+        .vmid = vmid_,
     };
     zx_status_t status = ioctl_grt_eint_mask(eint_fd_, &mask_req);
     if (status != ZX_OK) {
@@ -256,6 +321,9 @@ zx_status_t VirtioEINT::ProcessEINTRequest(struct virtio_eint_req_head *req,
   case VIRTIO_EINT_OP_UNMASK: {
     pdev_eint_op_t unmask_req = {
         .eint_num = req->eint_num,
+        .vmid = vmid_,
+        .pol_valid = static_cast<uint8_t>((req->flags >> 31) & 1),
+        .pol_high = static_cast<uint8_t>(req->flags & 1),
     };
     zx_status_t status = ioctl_grt_eint_unmask(eint_fd_, &unmask_req);
     if (status != ZX_OK) {
@@ -271,9 +339,70 @@ zx_status_t VirtioEINT::ProcessEINTRequest(struct virtio_eint_req_head *req,
     break;
   }
 
+  case VIRTIO_EINT_OP_SET_WAKE: {
+    pdev_eint_wake_t wake_req = {
+        .eint_num = req->eint_num,
+        .vmid = vmid_,
+        .enable = static_cast<uint8_t>(req->type != 0),
+    };
+    zx_status_t status = ioctl_grt_eint_set_wake(eint_fd_, &wake_req);
+    if (status != ZX_OK) {
+      FXL_LOG(ERROR) << "VirtioEINT: Failed to set wake for EINT "
+                     << req->eint_num << ": " << status;
+      resp->result = VIRTIO_EINT_ERR;
+      return status;
+    }
+
+    resp->result = VIRTIO_EINT_OK;
+    resp->eint_num = req->eint_num;
+    resp->irq_count = irq_counts_[req->eint_num];
+    FXL_LOG(INFO) << "VirtioEINT: Wake " << (req->type ? "enabled" : "disabled")
+                  << " for EINT " << req->eint_num;
+    break;
+  }
+
+  case VIRTIO_EINT_OP_VM_SUSPEND: {
+    pdev_eint_vm_pm_t pm_req = {
+        .vmid = vmid_,
+    };
+    zx_status_t status = ioctl_grt_eint_vm_suspend(eint_fd_, &pm_req);
+    if (status != ZX_OK) {
+      FXL_LOG(ERROR) << "VirtioEINT: Failed to suspend VM EINT state: "
+                     << status;
+      resp->result = VIRTIO_EINT_ERR;
+      return status;
+    }
+
+    resp->result = VIRTIO_EINT_OK;
+    resp->eint_num = 0;
+    resp->irq_count = 0;
+    FXL_LOG(INFO) << "VirtioEINT: VM " << vmid_ << " EINT suspended";
+    break;
+  }
+
+  case VIRTIO_EINT_OP_VM_RESUME: {
+    pdev_eint_vm_pm_t pm_req = {
+        .vmid = vmid_,
+    };
+    zx_status_t status = ioctl_grt_eint_vm_resume(eint_fd_, &pm_req);
+    if (status != ZX_OK) {
+      FXL_LOG(ERROR) << "VirtioEINT: Failed to resume VM EINT state: "
+                     << status;
+      resp->result = VIRTIO_EINT_ERR;
+      return status;
+    }
+
+    resp->result = VIRTIO_EINT_OK;
+    resp->eint_num = 0;
+    resp->irq_count = 0;
+    FXL_LOG(INFO) << "VirtioEINT: VM " << vmid_ << " EINT resumed";
+    break;
+  }
+
   case VIRTIO_EINT_OP_ACK: {
     pdev_eint_op_t ack_req = {
         .eint_num = req->eint_num,
+        .vmid = vmid_,
     };
     zx_status_t status = ioctl_grt_eint_ack(eint_fd_, &ack_req);
     if (status != ZX_OK) {
@@ -288,16 +417,6 @@ zx_status_t VirtioEINT::ProcessEINTRequest(struct virtio_eint_req_head *req,
     FXL_LOG(INFO) << "VirtioEINT: EINT " << req->eint_num << " acknowledged";
     break;
   }
-
-  case VIRTIO_EINT_OP_SET_WAKE:
-    // Temporary standalone bring-up: the host EINT ioctl has no wake
-    // operation yet. Treat the request as successful to avoid frontend retry.
-    resp->result = VIRTIO_EINT_OK;
-    resp->eint_num = req->eint_num;
-    resp->irq_count = irq_counts_[req->eint_num];
-    FXL_LOG(INFO) << "VirtioEINT: EINT " << req->eint_num
-                  << " wake request acknowledged (no-op)";
-    break;
 
   default:
     FXL_LOG(ERROR) << "VirtioEINT: Unknown operation " << req->operation;
@@ -329,7 +448,7 @@ zx_status_t VirtioEINT::SetupInterruptHandler(uint32_t eint_num,
     return ZX_ERR_NO_MEMORY;
   }
 
-  // We will join the thread in the destructor; do not detach it here.
+  // Shutdown() joins the thread; do not detach it here.
   return ZX_OK;
 }
 
@@ -337,7 +456,7 @@ void VirtioEINT::InterruptHandler(uint32_t eint_num, zx_handle_t irq_handle) {
   FXL_LOG(INFO) << "VirtioEINT: Interrupt handler started for EINT "
                 << eint_num;
 
-  while (eint_enabled_[eint_num]) {
+  while (!shutdown_started_.load() && eint_enabled_[eint_num]) {
     zx_signals_t observed = 0;
     zx_status_t status = zx_object_wait_one(irq_handle, ZX_USER_SIGNAL_0,
                                             ZX_TIME_INFINITE, &observed);
@@ -353,20 +472,22 @@ void VirtioEINT::InterruptHandler(uint32_t eint_num, zx_handle_t irq_handle) {
     }
 
     zx_object_signal(irq_handle, ZX_USER_SIGNAL_0, 0);
-    if (!eint_enabled_[eint_num]) {
+    if (shutdown_started_.load() || !eint_enabled_[eint_num]) {
       break;
     }
 
     zx_time_t hw_timestamp = zx_clock_get(ZX_CLOCK_MONOTONIC);
+    uint32_t irq_count;
 
-    // Increment interrupt count
-    irq_counts_[eint_num]++;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      irq_count = ++irq_counts_[eint_num];
+    }
 
     FXL_LOG(INFO) << "VirtioEINT: Hardware interrupt on EINT " << eint_num
-                  << ", count: " << irq_counts_[eint_num];
+                  << ", count: " << irq_count;
 
-    // Send interrupt event to guest via queue 1
-    status = SendInterruptEvent(eint_num, hw_timestamp);
+    status = SendInterruptEvent(eint_num, irq_count, hw_timestamp);
     if (status != ZX_OK) {
       FXL_LOG(ERROR) << "VirtioEINT: Failed to send interrupt event: "
                      << status;
@@ -376,10 +497,11 @@ void VirtioEINT::InterruptHandler(uint32_t eint_num, zx_handle_t irq_handle) {
 }
 
 zx_status_t VirtioEINT::SendInterruptEvent(uint32_t eint_num,
+                                           uint32_t irq_count,
                                            zx_time_t timestamp) {
   virtio_eint_irq_event event = {};
   event.eint_num = eint_num;
-  event.irq_count = irq_counts_[eint_num];
+  event.irq_count = irq_count;
   event.timestamp = timestamp;
   event.status = 0;
 

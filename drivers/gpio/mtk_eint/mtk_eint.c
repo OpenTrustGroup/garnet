@@ -8,23 +8,21 @@
 #include <ddk/debug.h>
 #include <ddk/device.h>
 #include <ddk/driver.h>
-#include <ddk/io-buffer.h>
-#include <ddk/protocol/gpio.h>
+#include <ddk/protocol/eint.h>
 #include <ddk/protocol/platform-bus.h>
-#include <ddk/protocol/platform-device.h>
 #include <ddk/protocol/platform-defs.h>
-#include <sys/types.h>
+#include <ddk/protocol/platform-device.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
 #include <threads.h>
+#include <zircon/device/grt-eint.h>
 #include <zircon/status.h>
 #include <zircon/syscalls.h>
 #include <zircon/types.h>
-#include <zircon/vmid.h>
-#include <zircon/device/grt-eint.h>
 #include "mt8668-eint-hw.h"
-#include <ddk/protocol/eint.h>
 
 #define MTK_EINT_EDGE_SENSITIVE 0
 #define MTK_EINT_LEVEL_SENSITIVE 1
@@ -34,10 +32,16 @@
 
 #define MTK_EINT_NO_OFFSET 0
 #define MAX_PIN 256
-#define MTK_GPIO_BASE 0x10005000
-#define MTK_GPIO_MMIO_SIZE 0x1000
-#define MTK_GPIO_DIN_OFFSET 0x200
-#define MTK_GPIO_REG_STRIDE 0x10
+#define MTK_EINT_INVALID_VMID UINT16_MAX
+
+/* Linux-compatible IRQ type values used by the EINT driver. */
+enum mtk_eint_irq_type {
+  MTK_EINT_IRQ_TYPE_EDGE_RISING = 1,
+  MTK_EINT_IRQ_TYPE_EDGE_FALLING = 2,
+  MTK_EINT_IRQ_TYPE_EDGE_BOTH = 3,
+  MTK_EINT_IRQ_TYPE_LEVEL_HIGH = 4,
+  MTK_EINT_IRQ_TYPE_LEVEL_LOW = 8,
+};
 
 struct mtk_eint_pin {
   uint8_t instance;
@@ -48,30 +52,30 @@ struct mtk_eint_pin {
 };
 
 struct mtk_eint_instance {
-  const char *name;
-  void *mmio;
+  const char* name;
+  void* mmio;
   size_t mmio_size;
   zx_handle_t mmio_vmo;
   uint32_t number;
   uint16_t pin_list[MAX_PIN];
-  uint32_t *wake_mask;
-  uint32_t *cur_mask;
+  uint32_t* wake_mask;
+  uint32_t* cur_mask;
 };
 
 struct mtk_eint_irq_entry {
   uint32_t eint_num;
-  uint8_t vmid;
+  uint16_t vmid;
   bool is_callback;
   zx_handle_t irq_handle;
   struct {
     eint_irq_handler_t handler;
-    void *ctx;
+    void* ctx;
   } callback;
 };
 
 typedef struct {
-  zx_device_t *zxdev;
-  zx_device_t *parent;
+  zx_device_t* zxdev;
+  zx_device_t* parent;
 
   platform_device_protocol_t pdev;
   platform_bus_protocol_t pbus;
@@ -81,16 +85,13 @@ typedef struct {
   thrd_t irq_thread;
   zx_handle_t irq_event;
   zx_handle_t irq_handle;
-  zx_handle_t gpio_bti;
-  io_buffer_t gpio_regs;
-  void *gpio_base;
 
-  const struct mtk_eint_regs *regs;
-  const struct mtk_eint_hw_desc *hw;
+  const struct mtk_eint_regs* regs;
+  const struct mtk_eint_hw_desc* hw;
 
-  struct mtk_eint_pin *pins;
-  struct mtk_eint_instance *instances;
-  struct mtk_eint_irq_entry *irq_entries;
+  struct mtk_eint_pin* pins;
+  struct mtk_eint_instance* instances;
+  struct mtk_eint_irq_entry* irq_entries;
   size_t irq_entry_count;
   size_t irq_entry_capacity;
   uint32_t total_pin_number;
@@ -98,19 +99,22 @@ typedef struct {
   uint32_t dump_target_eint;
 } mtk_eint_t;
 
-static inline uint32_t read_reg(volatile void *base, uint32_t offset) {
-  return *(volatile uint32_t *)((uint8_t *)base + offset);
+static inline uint32_t read_reg(volatile void* base, uint32_t offset) {
+  return *(volatile uint32_t*)((uint8_t*)base + offset);
 }
 
-static inline void write_reg(volatile void *base, uint32_t offset,
+static inline void write_reg(volatile void* base,
+                             uint32_t offset,
                              uint32_t value) {
-  *(volatile uint32_t *)((uint8_t *)base + offset) = value;
+  *(volatile uint32_t*)((uint8_t*)base + offset) = value;
 }
 
-static volatile void *mtk_eint_get_offset(mtk_eint_t *eint, uint32_t eint_num,
-                                          uint32_t offset, uint32_t *instance,
-                                          uint32_t *index) {
-  volatile void *reg;
+static volatile void* mtk_eint_get_offset(mtk_eint_t* eint,
+                                          uint32_t eint_num,
+                                          uint32_t offset,
+                                          uint32_t* instance,
+                                          uint32_t* index) {
+  volatile void* reg;
 
   if (eint_num >= eint->total_pin_number) {
     zxlogf(ERROR, "Invalid eint_num %d\n", eint_num);
@@ -119,16 +123,16 @@ static volatile void *mtk_eint_get_offset(mtk_eint_t *eint, uint32_t eint_num,
 
   *instance = eint->pins[eint_num].instance;
   *index = eint->pins[eint_num].index;
-  reg = (uint8_t *)eint->instances[*instance].mmio + offset + (*index / 32 * 4);
+  reg = (uint8_t*)eint->instances[*instance].mmio + offset + (*index / 32 * 4);
 
   return reg;
 }
 
-static bool mtk_eint_is_valid_pin(mtk_eint_t *eint, uint32_t eint_num) {
+static bool mtk_eint_is_valid_pin(mtk_eint_t* eint, uint32_t eint_num) {
   return eint_num < eint->total_pin_number;
 }
 
-static ssize_t mtk_eint_find_irq_entry(mtk_eint_t *eint, uint32_t eint_num) {
+static ssize_t mtk_eint_find_irq_entry(mtk_eint_t* eint, uint32_t eint_num) {
   size_t i;
 
   for (i = 0; i < eint->irq_entry_count; i++) {
@@ -143,8 +147,8 @@ static ssize_t mtk_eint_find_irq_entry(mtk_eint_t *eint, uint32_t eint_num) {
 /*
  * Dynamic alloc memory for IRQ entries.
  */
-static zx_status_t mtk_eint_ensure_irq_capacity(mtk_eint_t *eint) {
-  struct mtk_eint_irq_entry *new_entries;
+static zx_status_t mtk_eint_ensure_irq_capacity(mtk_eint_t* eint) {
+  struct mtk_eint_irq_entry* new_entries;
   size_t new_capacity;
 
   if (eint->irq_entry_count < eint->irq_entry_capacity) {
@@ -152,15 +156,16 @@ static zx_status_t mtk_eint_ensure_irq_capacity(mtk_eint_t *eint) {
   }
 
   new_capacity = eint->irq_entry_capacity ? eint->irq_entry_capacity * 2 : 8;
-  new_entries = realloc(eint->irq_entries,
-                        new_capacity * sizeof(*eint->irq_entries));
+  new_entries =
+      realloc(eint->irq_entries, new_capacity * sizeof(*eint->irq_entries));
   if (!new_entries) {
     return ZX_ERR_NO_MEMORY;
   }
 
   for (size_t i = eint->irq_entry_capacity; i < new_capacity; i++) {
+    memset(&new_entries[i], 0, sizeof(new_entries[i]));
+    new_entries[i].vmid = MTK_EINT_INVALID_VMID;
     new_entries[i].irq_handle = ZX_HANDLE_INVALID;
-    new_entries[i].is_callback = false;
   }
 
   eint->irq_entries = new_entries;
@@ -168,7 +173,7 @@ static zx_status_t mtk_eint_ensure_irq_capacity(mtk_eint_t *eint) {
   return ZX_OK;
 }
 
-static void mtk_eint_remove_irq_entry(mtk_eint_t *eint, size_t entry_idx) {
+static void mtk_eint_remove_irq_entry(mtk_eint_t* eint, size_t entry_idx) {
   size_t last_idx;
 
   if (entry_idx >= eint->irq_entry_count) {
@@ -185,98 +190,29 @@ static void mtk_eint_remove_irq_entry(mtk_eint_t *eint, size_t entry_idx) {
   }
 
   memset(&eint->irq_entries[last_idx], 0, sizeof(eint->irq_entries[last_idx]));
+  eint->irq_entries[last_idx].vmid = MTK_EINT_INVALID_VMID;
   eint->irq_entries[last_idx].irq_handle = ZX_HANDLE_INVALID;
   eint->irq_entry_count--;
 }
 
-static zx_status_t mtk_eint_init_gpio_regs(mtk_eint_t *eint) {
-  zx_status_t status = pdev_get_bti(&eint->pdev, 0, &eint->gpio_bti);
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "mtk-eint: failed to get BTI for GPIO map: %s\n",
-           zx_status_get_string(status));
-    return status;
-  }
+/* Program the opposite edge of a GPIO level supplied by the guest. */
+static void mtk_eint_set_pol_from_level(mtk_eint_t* eint, uint32_t eint_num,
+                                        uint32_t level_high) {
+  uint32_t instance, index, mask;
+  volatile void* reg;
 
-  status = io_buffer_init_physical(&eint->gpio_regs, eint->gpio_bti,
-                                   MTK_GPIO_BASE, MTK_GPIO_MMIO_SIZE,
-                                   get_root_resource(),
-                                   ZX_CACHE_POLICY_UNCACHED_DEVICE);
-  if (status != ZX_OK) {
-    zxlogf(ERROR, "mtk-eint: failed to map GPIO regs: %s\n",
-           zx_status_get_string(status));
-    zx_handle_close(eint->gpio_bti);
-    eint->gpio_bti = ZX_HANDLE_INVALID;
-    return status;
-  }
-
-  eint->gpio_base = io_buffer_virt(&eint->gpio_regs);
-  return ZX_OK;
-}
-
-static zx_status_t mtk_eint_get_gpio_level(mtk_eint_t *eint, uint32_t eint_num,
-                                           uint32_t *out_level) {
-  uint32_t pos;
-  uint32_t bit;
-  uint32_t reg;
-
-  if (!out_level) {
-    return ZX_ERR_INVALID_ARGS;
-  }
-  if (!eint->gpio_base) {
-    return ZX_ERR_BAD_STATE;
-  }
-  if (!mtk_eint_is_valid_pin(eint, eint_num)) {
-    return ZX_ERR_OUT_OF_RANGE;
-  }
-
-  /*
-   * On MT8668 the EINT number matches the GPIO pin number, so a local DIN read
-   * is enough for dual-edge emulation without depending on another driver.
-   */
-  pos = eint_num / 32;
-  bit = eint_num % 32;
-  reg = read_reg((uint8_t *)eint->gpio_base + MTK_GPIO_DIN_OFFSET,
-                 pos * MTK_GPIO_REG_STRIDE);
-  *out_level = !!(reg & (1u << bit));
-  return ZX_OK;
-}
-
-static uint32_t mtk_eint_flip_edge(mtk_eint_t *eint, uint32_t eint_num) {
-  uint32_t start_level = 0;
-  uint32_t curr_level = 0;
-  uint32_t reg_offset;
-  uint32_t instance;
-  uint32_t index;
-  uint32_t mask;
-  uint32_t port;
-  volatile void *reg;
-
-  reg = mtk_eint_get_offset(eint, eint_num, MTK_EINT_NO_OFFSET, &instance,
-                            &index);
-  if (!reg) {
-    return 0;
-  }
-
+  reg = mtk_eint_get_offset(
+      eint, eint_num, level_high ? eint->regs->pol_clr : eint->regs->pol_set,
+      &instance, &index);
+  if (!reg)
+    return;
   mask = 1u << (index & 0x1f);
-  port = index >> 5;
-
-  if (mtk_eint_get_gpio_level(eint, eint_num, &curr_level) != ZX_OK) {
-    return 0;
-  }
-
-  do {
-    start_level = curr_level;
-    reg_offset = start_level ? eint->regs->pol_clr : eint->regs->pol_set;
-    write_reg(eint->instances[instance].mmio, port * 4 + reg_offset, mask);
-  } while (mtk_eint_get_gpio_level(eint, eint_num, &curr_level) == ZX_OK &&
-           start_level != curr_level);
-
-  return start_level;
+  write_reg(reg, 0, mask);
 }
 
-static void mtk_eint_mask(mtk_eint_t *eint, uint32_t eint_num) {
+static void mtk_eint_mask(mtk_eint_t* eint, uint32_t eint_num) {
   uint32_t instance, index;
-  volatile void *reg = mtk_eint_get_offset(eint, eint_num, eint->regs->mask_set,
+  volatile void* reg = mtk_eint_get_offset(eint, eint_num, eint->regs->mask_set,
                                            &instance, &index);
   uint32_t mask = 1 << (index & 0x1f);
 
@@ -289,9 +225,9 @@ static void mtk_eint_mask(mtk_eint_t *eint, uint32_t eint_num) {
   write_reg(reg, 0, mask);
 }
 
-static void mtk_eint_unmask(mtk_eint_t *eint, uint32_t eint_num) {
+static void mtk_eint_unmask(mtk_eint_t* eint, uint32_t eint_num) {
   uint32_t instance, index;
-  volatile void *reg = mtk_eint_get_offset(eint, eint_num, eint->regs->mask_clr,
+  volatile void* reg = mtk_eint_get_offset(eint, eint_num, eint->regs->mask_clr,
                                            &instance, &index);
   uint32_t mask = 1 << (index & 0x1f);
 
@@ -302,15 +238,66 @@ static void mtk_eint_unmask(mtk_eint_t *eint, uint32_t eint_num) {
 
   eint->instances[instance].cur_mask[index >> 5] |= mask;
   write_reg(reg, 0, mask);
-
-  if (eint->pins[eint_num].dual_edge) {
-    mtk_eint_flip_edge(eint, eint_num);
-  }
 }
 
-static void mtk_eint_ack(mtk_eint_t *eint, uint32_t eint_num) {
+static zx_status_t mtk_eint_get_pin_bit(mtk_eint_t* eint,
+                                        uint32_t eint_num,
+                                        uint32_t* instance,
+                                        uint32_t* port,
+                                        uint32_t* mask) {
+  uint32_t index;
+
+  if (!mtk_eint_is_valid_pin(eint, eint_num)) {
+    return ZX_ERR_OUT_OF_RANGE;
+  }
+
+  *instance = eint->pins[eint_num].instance;
+  index = eint->pins[eint_num].index;
+  *port = index >> 5;
+  *mask = 1u << (index & 0x1f);
+
+  return ZX_OK;
+}
+
+static void mtk_eint_hw_mask_bit(mtk_eint_t* eint,
+                                 uint32_t instance,
+                                 uint32_t port,
+                                 uint32_t mask) {
+  write_reg(eint->instances[instance].mmio, port * 4 + eint->regs->mask_set,
+            mask);
+}
+
+static void mtk_eint_hw_unmask_bit(mtk_eint_t* eint,
+                                   uint32_t instance,
+                                   uint32_t port,
+                                   uint32_t mask) {
+  write_reg(eint->instances[instance].mmio, port * 4 + eint->regs->mask_clr,
+            mask);
+}
+
+static zx_status_t mtk_eint_set_wake_bit(mtk_eint_t* eint,
+                                         uint32_t eint_num,
+                                         bool enable) {
+  uint32_t instance, port, mask;
+  zx_status_t status;
+
+  status = mtk_eint_get_pin_bit(eint, eint_num, &instance, &port, &mask);
+  if (status != ZX_OK) {
+    return status;
+  }
+
+  if (enable) {
+    eint->instances[instance].wake_mask[port] |= mask;
+  } else {
+    eint->instances[instance].wake_mask[port] &= ~mask;
+  }
+
+  return ZX_OK;
+}
+
+static void mtk_eint_ack(mtk_eint_t* eint, uint32_t eint_num) {
   uint32_t instance, index;
-  volatile void *reg =
+  volatile void* reg =
       mtk_eint_get_offset(eint, eint_num, eint->regs->ack, &instance, &index);
   uint32_t bit = 1 << (index & 0x1f);
 
@@ -322,10 +309,11 @@ static void mtk_eint_ack(mtk_eint_t *eint, uint32_t eint_num) {
   write_reg(reg, 0, bit);
 }
 
-static zx_status_t mtk_eint_soft_write(mtk_eint_t *eint, uint32_t eint_num,
+static zx_status_t mtk_eint_soft_write(mtk_eint_t* eint,
+                                       uint32_t eint_num,
                                        uint32_t offset) {
   uint32_t instance, index;
-  volatile void *reg =
+  volatile void* reg =
       mtk_eint_get_offset(eint, eint_num, offset, &instance, &index);
   uint32_t bit = 1u << (index & 0x1f);
 
@@ -401,13 +389,13 @@ static int mtk_eint_set_debounce(mtk_eint_t *eint, uint32_t eint_num,
 }
 #endif
 
-static void eint_irq_handler(void *arg) {
-  mtk_eint_t *eint = arg;
+static void eint_irq_handler(void* arg) {
+  mtk_eint_t* eint = arg;
   uint32_t status, i, j;
   int shift, port, eint_num;
-  uint32_t dual_edge, start_level, curr_level;
   uint32_t instance, index;
-  volatile void *addr, *reg;
+  uint32_t bit;
+  volatile void* reg;
 
   for (i = 0; i < eint->instance_number; i++) {
     for (j = 0; j < eint->instances[i].number; j += 32) {
@@ -415,34 +403,24 @@ static void eint_irq_handler(void *arg) {
       status = read_reg(eint->instances[i].mmio, port * 4 + eint->regs->stat);
       while (status) {
         shift = __builtin_ctz(status);
-        status &= ~(1 << shift);
+        bit = 1u << shift;
+        status &= ~bit;
 
         eint_num = eint->instances[i].pin_list[shift + j];
-        dual_edge = eint->pins[eint_num].dual_edge;
 
-        if (eint->instances[i].wake_mask[port] & (1 << shift) &&
-            !(eint->instances[i].cur_mask[port] & (1 << shift))) {
-          addr = (uint8_t *)eint->instances[i].mmio + port * 4 +
-                 eint->regs->mask_set;
-          write_reg(addr, 0, 1 << shift);
-        }
-
-        if (dual_edge &&
-            mtk_eint_get_gpio_level(eint, eint_num, &start_level) != ZX_OK) {
-          start_level = 0;
-        }
-
-        mtk_eint_mask(eint, eint_num);
+        mtk_eint_hw_mask_bit(eint, i, port, bit);
         mtk_eint_ack(eint, eint_num);
         ssize_t irq_idx = mtk_eint_find_irq_entry(eint, eint_num);
         if (irq_idx >= 0) {
-          struct mtk_eint_irq_entry *entry = &eint->irq_entries[irq_idx];
+          struct mtk_eint_irq_entry* entry = &eint->irq_entries[irq_idx];
           uint32_t is_forward = 1;
           if (entry->is_callback) {
             if (entry->callback.handler != NULL) {
-              entry->callback.handler(entry->callback.ctx, eint_num, &is_forward);
+              entry->callback.handler(entry->callback.ctx, eint_num,
+                                      &is_forward);
             } else {
-              zxlogf(ERROR, "mtk-eint: callback handler is NULL for eint %u\n", eint_num);
+              zxlogf(ERROR, "mtk-eint: callback handler is NULL for eint %u\n",
+                     eint_num);
             }
           }
           if (is_forward && entry->irq_handle != ZX_HANDLE_INVALID) {
@@ -453,16 +431,10 @@ static void eint_irq_handler(void *arg) {
                      eint_num, status);
             }
           }
+          // Be careful, make sure there is a receive in guest before forward.
+          if (entry->is_callback && !is_forward)
+            mtk_eint_hw_unmask_bit(eint, i, port, bit);
         }
-        mtk_eint_unmask(eint, eint_num);
-        if (dual_edge) {
-          curr_level = mtk_eint_flip_edge(eint, eint_num);
-          if (start_level != curr_level) {
-            (void)mtk_eint_soft_write(eint, eint_num, eint->regs->soft_set);
-          }
-          (void)mtk_eint_soft_write(eint, eint_num, eint->regs->soft_clr);
-        }
-
         if (eint->pins[eint_num].debounce) {
           uint32_t rst, ctrl_offset, bit, dbnc;
           reg = mtk_eint_get_offset(eint, eint_num, MTK_EINT_NO_OFFSET,
@@ -485,13 +457,42 @@ static void eint_irq_handler(void *arg) {
   }
 }
 
-static zx_status_t mtk_eint_set_type(mtk_eint_t *eint, uint32_t eint_num,
+static zx_status_t mtk_eint_set_type(mtk_eint_t* eint,
+                                     uint32_t eint_num,
                                      uint32_t type) {
   uint32_t instance, index;
-  volatile void *reg;
+  volatile void* reg;
   uint32_t mask;
+  bool pol_high;
+  bool sens_level;
 
-  bool pol_high = ((type & (GPIO_TRIGGER_HIGH | GPIO_TRIGGER_RISING)) != 0);
+  switch (type) {
+    case MTK_EINT_IRQ_TYPE_EDGE_RISING:
+      pol_high = true;
+      sens_level = false;
+      break;
+    case MTK_EINT_IRQ_TYPE_EDGE_FALLING:
+      pol_high = false;
+      sens_level = false;
+      break;
+    case MTK_EINT_IRQ_TYPE_EDGE_BOTH:
+      pol_high = true;
+      sens_level = false;
+      break;
+    case MTK_EINT_IRQ_TYPE_LEVEL_HIGH:
+      pol_high = true;
+      sens_level = true;
+      break;
+    case MTK_EINT_IRQ_TYPE_LEVEL_LOW:
+      pol_high = false;
+      sens_level = true;
+      break;
+    default:
+      zxlogf(ERROR, "mtk-eint: unsupported IRQ type %#x for EINT %u\n", type,
+             eint_num);
+      return ZX_ERR_NOT_SUPPORTED;
+  }
+
   reg = mtk_eint_get_offset(
       eint, eint_num, pol_high ? eint->regs->pol_set : eint->regs->pol_clr,
       &instance, &index);
@@ -500,7 +501,6 @@ static zx_status_t mtk_eint_set_type(mtk_eint_t *eint, uint32_t eint_num,
   mask = (1u << (index & 0x1f));
   write_reg(reg, 0, mask);
 
-  bool sens_level = ((type & GPIO_TRIGGER_LEVEL) == GPIO_TRIGGER_LEVEL);
   eint->pins[eint_num].is_level = sens_level;
   reg = mtk_eint_get_offset(
       eint, eint_num, sens_level ? eint->regs->sens_set : eint->regs->sens_clr,
@@ -509,22 +509,18 @@ static zx_status_t mtk_eint_set_type(mtk_eint_t *eint, uint32_t eint_num,
     return ZX_ERR_INVALID_ARGS;
   write_reg(reg, 0, mask);
 
-  if (type & GPIO_TRIGGER_RISING && type & GPIO_TRIGGER_FALLING) {
-    eint->pins[eint_num].dual_edge = true;
-    mtk_eint_flip_edge(eint, eint_num);
-  } else {
-    eint->pins[eint_num].dual_edge = false;
-  }
+  eint->pins[eint_num].dual_edge = false;
 
   return ZX_OK;
 }
 
-static zx_status_t mtk_eint_request(void *ctx, uint32_t eint_num,
-                                uint8_t vmid, zx_handle_t *out_irq) {
-  mtk_eint_t *eint = ctx;
+static zx_status_t mtk_eint_request(void* ctx,
+                                    uint32_t eint_num,
+                                    uint16_t vmid,
+                                    zx_handle_t* out_irq) {
+  mtk_eint_t* eint = ctx;
   zx_status_t status;
   zx_handle_t irq_handle = ZX_HANDLE_INVALID;
-  uint32_t inst, idx;
   ssize_t entry_idx;
 
   if (!mtk_eint_is_valid_pin(eint, eint_num))
@@ -556,8 +552,8 @@ static zx_status_t mtk_eint_request(void *ctx, uint32_t eint_num,
   if (entry_idx >= 0) {
     eint->irq_entries[entry_idx].irq_handle = irq_handle;
     eint->irq_entries[entry_idx].vmid = vmid;
-    zxlogf(INFO, "mtk-eint: EINT %u shared eint pin, vmid: %d\n",
-           eint_num, (int)ZX_VMID_USER_TO_GUEST(vmid));
+    zxlogf(INFO, "mtk-eint: EINT %u shared eint pin, vmid: %d\n", eint_num,
+           vmid);
   } else {
     eint->irq_entries[eint->irq_entry_count].eint_num = eint_num;
     eint->irq_entries[eint->irq_entry_count].vmid = vmid;
@@ -566,39 +562,55 @@ static zx_status_t mtk_eint_request(void *ctx, uint32_t eint_num,
     eint->irq_entries[eint->irq_entry_count].callback.handler = NULL;
     eint->irq_entries[eint->irq_entry_count].callback.ctx = NULL;
     eint->irq_entry_count++;
-    zxlogf(INFO, "mtk-eint: EINT %u requested, vmid: %d\n",
-           eint_num, (int)ZX_VMID_USER_TO_GUEST(vmid));
+    zxlogf(INFO, "mtk-eint: EINT %u requested, vmid: %d\n", eint_num, vmid);
   }
 
-  if (entry_idx < 0 || !eint->irq_entries[entry_idx].is_callback) {
-    volatile void *reg =
-        mtk_eint_get_offset(eint, eint_num, eint->regs->mask_set, &inst, &idx);
-    write_reg(reg, 0, (1u << (idx & 0x1f)));
-  }
+  mtk_eint_mask(eint, eint_num);
+  mtk_eint_ack(eint, eint_num);
+  mtk_eint_set_wake_bit(eint, eint_num, false);
 
   return ZX_OK;
 }
 
-static zx_status_t mtk_eint_vm_destroy(mtk_eint_t *eint, uint8_t vmid) {
-
+static zx_status_t mtk_eint_vm_destroy(mtk_eint_t* eint, uint16_t vmid) {
   size_t i = 0;
-  size_t entry_max = eint->irq_entry_count;
 
-  while (i < entry_max) {
+  if (vmid == MTK_EINT_INVALID_VMID) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  while (i < eint->irq_entry_count) {
     if (eint->irq_entries[i].vmid == vmid) {
+      mtk_eint_set_wake_bit(eint, eint->irq_entries[i].eint_num, false);
+      if (eint->irq_entries[i].is_callback) {
+        if (eint->irq_entries[i].irq_handle != ZX_HANDLE_INVALID) {
+          zx_handle_close(eint->irq_entries[i].irq_handle);
+          eint->irq_entries[i].irq_handle = ZX_HANDLE_INVALID;
+        }
+        eint->irq_entries[i].vmid = MTK_EINT_INVALID_VMID;
+        mtk_eint_ack(eint, eint->irq_entries[i].eint_num);
+        mtk_eint_unmask(eint, eint->irq_entries[i].eint_num);
+        i++;
+        continue;
+      }
+      mtk_eint_mask(eint, eint->irq_entries[i].eint_num);
+      mtk_eint_ack(eint, eint->irq_entries[i].eint_num);
       mtk_eint_remove_irq_entry(eint, i);
       continue;
     }
     i++;
   }
-  zxlogf(INFO, "mtk-eint: VM %d destroyed, removed related IRQ entries\n", vmid);
+  zxlogf(INFO, "mtk-eint: VM %d destroyed, removed related IRQ entries\n",
+         vmid);
 
   return ZX_OK;
 }
 
-static zx_status_t mtk_eint_handle_simple_op(mtk_eint_t *eint,
-                                             const pdev_eint_op_t *req,
+static zx_status_t mtk_eint_handle_simple_op(mtk_eint_t* eint,
+                                             const pdev_eint_op_t* req,
                                              uint32_t op) {
+  ssize_t entry_idx;
+
   if (!req) {
     return ZX_ERR_INVALID_ARGS;
   }
@@ -606,86 +618,189 @@ static zx_status_t mtk_eint_handle_simple_op(mtk_eint_t *eint,
     return ZX_ERR_OUT_OF_RANGE;
   }
 
+  entry_idx = mtk_eint_find_irq_entry(eint, req->eint_num);
+  if (entry_idx < 0) {
+    return ZX_ERR_NOT_FOUND;
+  }
+
   switch (op) {
-  case IOCTL_GRT_EINT_MASK:
-    mtk_eint_mask(eint, req->eint_num);
-    return ZX_OK;
-  case IOCTL_GRT_EINT_UNMASK:
-    mtk_eint_unmask(eint, req->eint_num);
-    return ZX_OK;
-  case IOCTL_GRT_EINT_ACK:
-    mtk_eint_ack(eint, req->eint_num);
-    return ZX_OK;
-  default:
-    return ZX_ERR_NOT_SUPPORTED;
+    case IOCTL_GRT_EINT_MASK:
+      mtk_eint_mask(eint, req->eint_num);
+      return ZX_OK;
+    case IOCTL_GRT_EINT_UNMASK:
+      if (req->pol_valid)
+        mtk_eint_set_pol_from_level(eint, req->eint_num, req->pol_high);
+      mtk_eint_unmask(eint, req->eint_num);
+      return ZX_OK;
+    case IOCTL_GRT_EINT_ACK:
+      mtk_eint_ack(eint, req->eint_num);
+      return ZX_OK;
+    default:
+      return ZX_ERR_NOT_SUPPORTED;
   }
 }
 
-static zx_status_t mtk_eint_ioctl(void *ctx, uint32_t op, const void *in_buf,
-                                  size_t in_len, void *out_buf, size_t out_len,
-                                  size_t *out_actual) {
-  mtk_eint_t *eint = ctx;
+static zx_status_t mtk_eint_set_wake(mtk_eint_t* eint,
+                                     const pdev_eint_wake_t* req) {
+  ssize_t entry_idx;
+
+  if (!req) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  if (!mtk_eint_is_valid_pin(eint, req->eint_num)) {
+    return ZX_ERR_OUT_OF_RANGE;
+  }
+
+  entry_idx = mtk_eint_find_irq_entry(eint, req->eint_num);
+  if (entry_idx < 0) {
+    return ZX_ERR_NOT_FOUND;
+  }
+
+  return mtk_eint_set_wake_bit(eint, req->eint_num, req->enable != 0);
+}
+
+static zx_status_t mtk_eint_set_vm_type(mtk_eint_t* eint,
+                                        const pdev_eint_set_type_t* req) {
+  ssize_t entry_idx;
+
+  if (!req) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  if (!mtk_eint_is_valid_pin(eint, req->eint_num)) {
+    return ZX_ERR_OUT_OF_RANGE;
+  }
+
+  entry_idx = mtk_eint_find_irq_entry(eint, req->eint_num);
+  if (entry_idx < 0) {
+    return ZX_ERR_NOT_FOUND;
+  }
+
+  return mtk_eint_set_type(eint, req->eint_num, req->type);
+}
+
+static zx_status_t mtk_eint_vm_set_suspend(mtk_eint_t* eint,
+                                           uint16_t vmid,
+                                           bool suspended) {
+  size_t i;
+
+  for (i = 0; i < eint->irq_entry_count; i++) {
+    struct mtk_eint_irq_entry* entry = &eint->irq_entries[i];
+    uint32_t instance, port, mask;
+
+    if (entry->vmid != vmid || entry->irq_handle == ZX_HANDLE_INVALID) {
+      continue;
+    }
+
+    if (mtk_eint_get_pin_bit(eint, entry->eint_num, &instance, &port, &mask) !=
+        ZX_OK) {
+      continue;
+    }
+
+    if (suspended) {
+      if (eint->instances[instance].wake_mask[port] & mask)
+        mtk_eint_hw_unmask_bit(eint, instance, port, mask);
+      else
+        mtk_eint_hw_mask_bit(eint, instance, port, mask);
+    } else {
+      if (eint->instances[instance].cur_mask[port] & mask)
+        mtk_eint_hw_unmask_bit(eint, instance, port, mask);
+      else
+        mtk_eint_hw_mask_bit(eint, instance, port, mask);
+    }
+  }
+
+  return ZX_OK;
+}
+
+static zx_status_t mtk_eint_ioctl(void* ctx,
+                                  uint32_t op,
+                                  const void* in_buf,
+                                  size_t in_len,
+                                  void* out_buf,
+                                  size_t out_len,
+                                  size_t* out_actual) {
+  mtk_eint_t* eint = ctx;
 
   switch (op) {
-  case IOCTL_GRT_EINT_IRQ_REQUEST: {
-    if (in_len < sizeof(uint32_t) || out_len < sizeof(zx_handle_t)) {
-      return ZX_ERR_INVALID_ARGS;
+    case IOCTL_GRT_EINT_IRQ_REQUEST: {
+      if (in_len < sizeof(pdev_eint_req_t) || out_len < sizeof(zx_handle_t)) {
+        return ZX_ERR_INVALID_ARGS;
+      }
+      const pdev_eint_req_t* req = (const pdev_eint_req_t*)in_buf;
+      zx_status_t status = mtk_eint_request(eint, req->eint_num, req->vmid,
+                                            (zx_handle_t*)out_buf);
+      if (status != ZX_OK) {
+        zxlogf(ERROR, "mtk-eint: failed to request EINT %u: %s\n",
+               req->eint_num, zx_status_get_string(status));
+        return status;
+      }
+      *out_actual = sizeof(zx_handle_t);
+      return ZX_OK;
     }
-    const pdev_eint_req_t *req = (const pdev_eint_req_t *)in_buf;
-    zx_status_t status =
-        mtk_eint_request(eint, req->eint_num, req->vmid, (zx_handle_t *)out_buf);
-    if (status != ZX_OK) {
-      zxlogf(ERROR, "mtk-eint: failed to request EINT %u: %s\n", req->eint_num,
-             zx_status_get_string(status));
-      return status;
+    case IOCTL_GRT_EINT_SET_TYPE: {
+      if (in_len < sizeof(pdev_eint_set_type_t)) {
+        return ZX_ERR_INVALID_ARGS;
+      }
+      const pdev_eint_set_type_t* req = (const pdev_eint_set_type_t*)in_buf;
+      return mtk_eint_set_vm_type(eint, req);
     }
-    *out_actual = sizeof(zx_handle_t);
-    return ZX_OK;
-  }
-  case IOCTL_GRT_EINT_SET_TYPE: {
-    if (in_len < sizeof(pdev_eint_set_type_t)) {
-      return ZX_ERR_INVALID_ARGS;
+    case IOCTL_GRT_EINT_MASK:
+    case IOCTL_GRT_EINT_UNMASK:
+    case IOCTL_GRT_EINT_ACK: {
+      if (in_len < sizeof(pdev_eint_op_t)) {
+        return ZX_ERR_INVALID_ARGS;
+      }
+      return mtk_eint_handle_simple_op(eint, (const pdev_eint_op_t*)in_buf, op);
     }
-    const pdev_eint_set_type_t *req = (const pdev_eint_set_type_t *)in_buf;
-    return mtk_eint_set_type(eint, req->eint_num, req->type);
-  }
-  case IOCTL_GRT_EINT_MASK:
-  case IOCTL_GRT_EINT_UNMASK:
-  case IOCTL_GRT_EINT_ACK: {
-    if (in_len < sizeof(pdev_eint_op_t)) {
-      return ZX_ERR_INVALID_ARGS;
+    case IOCTL_GRT_EINT_GET_MAX_EINT_NUM: {
+      if (out_len < sizeof(uint32_t) || out_buf == NULL) {
+        return ZX_ERR_INVALID_ARGS;
+      }
+      uint32_t val = eint->total_pin_number;
+      memcpy(out_buf, &val, sizeof(uint32_t));
+      if (out_actual)
+        *out_actual = sizeof(uint32_t);
+      return ZX_OK;
     }
-    return mtk_eint_handle_simple_op(eint, (const pdev_eint_op_t *)in_buf, op);
-  }
-  case IOCTL_GRT_EINT_GET_MAX_EINT_NUM: {
-    if (out_len < sizeof(uint32_t) || out_buf == NULL) {
-      return ZX_ERR_INVALID_ARGS;
+    case IOCTL_GRT_EINT_VM_DESTROY: {
+      if (in_len < sizeof(uint16_t)) {
+        return ZX_ERR_INVALID_ARGS;
+      }
+      const uint16_t vmid = *(const uint16_t*)in_buf;
+      return mtk_eint_vm_destroy(eint, vmid);
     }
-    uint32_t val = eint->total_pin_number;
-    memcpy(out_buf, &val, sizeof(uint32_t));
-    if (out_actual)
-      *out_actual = sizeof(uint32_t);
-    return ZX_OK;
-  }
-  case IOCTL_GRT_EINT_VM_DESTROY: {
-    if (in_len < sizeof(uint8_t)) {
-      return ZX_ERR_INVALID_ARGS;
+    case IOCTL_GRT_EINT_SET_WAKE: {
+      if (in_len < sizeof(pdev_eint_wake_t)) {
+        return ZX_ERR_INVALID_ARGS;
+      }
+      return mtk_eint_set_wake(eint, (const pdev_eint_wake_t*)in_buf);
     }
-    const uint8_t vmid = *(const uint8_t *)in_buf;
-    return mtk_eint_vm_destroy(eint, vmid);
-  }
-  default:
-    return ZX_ERR_NOT_SUPPORTED;
+    case IOCTL_GRT_EINT_VM_SUSPEND: {
+      if (in_len < sizeof(pdev_eint_vm_pm_t)) {
+        return ZX_ERR_INVALID_ARGS;
+      }
+      const pdev_eint_vm_pm_t* req = (const pdev_eint_vm_pm_t*)in_buf;
+      return mtk_eint_vm_set_suspend(eint, req->vmid, true);
+    }
+    case IOCTL_GRT_EINT_VM_RESUME: {
+      if (in_len < sizeof(pdev_eint_vm_pm_t)) {
+        return ZX_ERR_INVALID_ARGS;
+      }
+      const pdev_eint_vm_pm_t* req = (const pdev_eint_vm_pm_t*)in_buf;
+      return mtk_eint_vm_set_suspend(eint, req->vmid, false);
+    }
+    default:
+      return ZX_ERR_NOT_SUPPORTED;
   }
 }
 
-static void mtk_eint_unbind(void *ctx) {
-  mtk_eint_t *eint = ctx;
+static void mtk_eint_unbind(void* ctx) {
+  mtk_eint_t* eint = ctx;
   device_remove(eint->zxdev);
 }
 
-static void mtk_eint_release(void *ctx) {
-  mtk_eint_t *eint = ctx;
+static void mtk_eint_release(void* ctx) {
+  mtk_eint_t* eint = ctx;
   uint32_t i;
   size_t irq_idx;
 
@@ -698,7 +813,7 @@ static void mtk_eint_release(void *ctx) {
   }
 
   for (i = 0; i < eint->instance_number; i++) {
-    struct mtk_eint_instance *inst = &eint->instances[i];
+    struct mtk_eint_instance* inst = &eint->instances[i];
 
 #if 0
         if (inst->mmio != NULL && inst->mmio_size > 0) {
@@ -714,25 +829,18 @@ static void mtk_eint_release(void *ctx) {
     free(inst->wake_mask);
     free(inst->cur_mask);
   }
-  if (eint->gpio_base) {
-    io_buffer_release(&eint->gpio_regs);
-    eint->gpio_base = NULL;
-  }
-  if (eint->gpio_bti != ZX_HANDLE_INVALID) {
-    zx_handle_close(eint->gpio_bti);
-    eint->gpio_bti = ZX_HANDLE_INVALID;
-  }
   free(eint->irq_entries);
   free(eint->instances);
   free(eint->pins);
   free(eint);
 }
 
-static zx_status_t mtk_eint_proto_register_irq(void *ctx, uint32_t eint_num,
+static zx_status_t mtk_eint_proto_register_irq(void* ctx,
+                                               uint32_t eint_num,
                                                uint32_t type,
                                                eint_irq_handler_t handler,
-                                               void *handler_ctx) {
-  mtk_eint_t *eint = ctx;
+                                               void* handler_ctx) {
+  mtk_eint_t* eint = ctx;
   zx_status_t status;
   ssize_t entry_idx;
 
@@ -765,6 +873,7 @@ static zx_status_t mtk_eint_proto_register_irq(void *ctx, uint32_t eint_num,
     zxlogf(INFO, "mtk-eint: register shared eint pin %u.\n", eint_num);
   } else {
     eint->irq_entries[eint->irq_entry_count].eint_num = eint_num;
+    eint->irq_entries[eint->irq_entry_count].vmid = MTK_EINT_INVALID_VMID;
     eint->irq_entries[eint->irq_entry_count].is_callback = true;
     eint->irq_entries[eint->irq_entry_count].irq_handle = ZX_HANDLE_INVALID;
     eint->irq_entries[eint->irq_entry_count].callback.handler = handler;
@@ -778,8 +887,8 @@ static zx_status_t mtk_eint_proto_register_irq(void *ctx, uint32_t eint_num,
   return ZX_OK;
 }
 
-static zx_status_t mtk_eint_proto_unregister_irq(void *ctx, uint32_t eint_num) {
-  mtk_eint_t *eint = ctx;
+static zx_status_t mtk_eint_proto_unregister_irq(void* ctx, uint32_t eint_num) {
+  mtk_eint_t* eint = ctx;
   ssize_t entry_idx;
 
   if (!mtk_eint_is_valid_pin(eint, eint_num)) {
@@ -794,9 +903,16 @@ static zx_status_t mtk_eint_proto_unregister_irq(void *ctx, uint32_t eint_num) {
     return ZX_ERR_BAD_STATE;
   }
 
-  mtk_eint_mask(eint, eint_num);
-  mtk_eint_ack(eint, eint_num);
-  mtk_eint_remove_irq_entry(eint, (size_t)entry_idx);
+  if (eint->irq_entries[entry_idx].irq_handle != ZX_HANDLE_INVALID) {
+    eint->irq_entries[entry_idx].is_callback = false;
+    eint->irq_entries[entry_idx].callback.handler = NULL;
+    eint->irq_entries[entry_idx].callback.ctx = NULL;
+  } else {
+    mtk_eint_mask(eint, eint_num);
+    mtk_eint_ack(eint, eint_num);
+    mtk_eint_remove_irq_entry(eint, (size_t)entry_idx);
+  }
+
   return ZX_OK;
 }
 
@@ -805,23 +921,24 @@ static eint_protocol_ops_t mtk_eint_protocol_ops = {
     .unregister_irq = mtk_eint_proto_unregister_irq,
 };
 
-static zx_status_t mtk_eint_get_protocol(void *ctx, uint32_t proto_id,
-                                         void *protocol) {
-  mtk_eint_t *eint = ctx;
+static zx_status_t mtk_eint_get_protocol(void* ctx,
+                                         uint32_t proto_id,
+                                         void* protocol) {
+  mtk_eint_t* eint = ctx;
 
   if (!protocol) {
     return ZX_ERR_INVALID_ARGS;
   }
 
   switch (proto_id) {
-  case ZX_PROTOCOL_EINT: {
-    eint_protocol_t *proto = protocol;
-    proto->ops = &mtk_eint_protocol_ops;
-    proto->ctx = eint;
-    return ZX_OK;
-  }
-  default:
-    return ZX_ERR_NOT_SUPPORTED;
+    case ZX_PROTOCOL_EINT: {
+      eint_protocol_t* proto = protocol;
+      proto->ops = &mtk_eint_protocol_ops;
+      proto->ctx = eint;
+      return ZX_OK;
+    }
+    default:
+      return ZX_ERR_NOT_SUPPORTED;
   }
 }
 
@@ -833,7 +950,7 @@ static zx_protocol_device_t mtk_eint_device_proto = {
     .release = mtk_eint_release,
 };
 
-static zx_status_t mtk_eint_init_hw(mtk_eint_t *eint) {
+static zx_status_t mtk_eint_init_hw(mtk_eint_t* eint) {
   uint32_t i;
   zx_status_t status;
 
@@ -857,7 +974,7 @@ static zx_status_t mtk_eint_init_hw(mtk_eint_t *eint) {
     return ZX_ERR_NO_MEMORY;
   }
 
-  // Map MMIO for all 4 instances
+  // Map MMIO for each EINT instance
   for (i = 0; i < eint->instance_number; i++) {
     status =
         pdev_map_mmio(&eint->pdev, i, ZX_CACHE_POLICY_UNCACHED_DEVICE,
@@ -903,7 +1020,7 @@ static zx_status_t mtk_eint_init_hw(mtk_eint_t *eint) {
   // Initialize domain enable for all instances
   for (i = 0; i < eint->instance_number; i++) {
     uint32_t j;
-    void *instance_mmio = eint->instances[i].mmio;
+    void* instance_mmio = eint->instances[i].mmio;
     for (j = 0; j < eint->instances[i].number; j += 32) {
       uint32_t offset = eint->regs->dom_en + (j / 32 * 4);
       write_reg(instance_mmio, offset, 0xffffffff);
@@ -913,8 +1030,8 @@ static zx_status_t mtk_eint_init_hw(mtk_eint_t *eint) {
   return ZX_OK;
 }
 
-static int eint_irq_thread(void *arg) {
-  mtk_eint_t *eint = arg;
+static int eint_irq_thread(void* arg) {
+  mtk_eint_t* eint = arg;
   zx_handle_t irq_handle = eint->irq_handle;
 
   while (1) {
@@ -930,7 +1047,7 @@ static int eint_irq_thread(void *arg) {
   return 0;
 }
 
-static zx_status_t eint_irq_init(mtk_eint_t *eint) {
+static zx_status_t eint_irq_init(mtk_eint_t* eint) {
   zx_status_t status;
 
   status = pdev_map_interrupt(&eint->pdev, 0, &eint->irq_handle);
@@ -956,19 +1073,15 @@ static zx_status_t eint_irq_init(mtk_eint_t *eint) {
   return ZX_OK;
 }
 
-static zx_status_t mtk_eint_bind(void *ctx, zx_device_t *device) {
+static zx_status_t mtk_eint_bind(void* ctx, zx_device_t* device) {
   zxlogf(INFO, "mtk_eint_bind: starting\n");
   bool device_added = false;
 
-  mtk_eint_t *eint = calloc(1, sizeof(mtk_eint_t));
+  mtk_eint_t* eint = calloc(1, sizeof(mtk_eint_t));
   if (!eint) {
     zxlogf(ERROR, "mtk_eint_bind: not enough memory\n");
     return ZX_ERR_NO_MEMORY;
   }
-
-  eint->parent = device;
-  eint->hw = &mt8668_eint_hw;
-  eint->regs = eint->hw->regs;
 
   zx_status_t status =
       device_get_protocol(device, ZX_PROTOCOL_PLATFORM_DEV, &eint->pdev);
@@ -977,6 +1090,23 @@ static zx_status_t mtk_eint_bind(void *ctx, zx_device_t *device) {
            zx_status_get_string(status));
     goto err_out;
   }
+
+  pdev_device_info_t dev_info;
+  status = pdev_get_device_info(&eint->pdev, &dev_info);
+  if (status != ZX_OK) {
+    zxlogf(ERROR, "mtk_eint_bind: pdev_get_device_info failed: %s\n",
+           zx_status_get_string(status));
+    goto err_out;
+  }
+
+  eint->parent = device;
+  if (dev_info.pid != PDEV_PID_MT8668) {
+    zxlogf(ERROR, "mtk_eint_bind: unsupported pid %u\n", dev_info.pid);
+    status = ZX_ERR_NOT_SUPPORTED;
+    goto err_out;
+  }
+  eint->hw = &mt8668_eint_hw;
+  eint->regs = eint->hw->regs;
 
   status = device_get_protocol(device, ZX_PROTOCOL_PLATFORM_BUS, &eint->pbus);
   if (status != ZX_OK) {
@@ -988,11 +1118,6 @@ static zx_status_t mtk_eint_bind(void *ctx, zx_device_t *device) {
   status = mtk_eint_init_hw(eint);
   if (status != ZX_OK) {
     zxlogf(INFO, "mtk-eint: Failed to init %s config\n", eint->hw->name);
-    goto err_out;
-  }
-
-  status = mtk_eint_init_gpio_regs(eint);
-  if (status != ZX_OK) {
     goto err_out;
   }
 

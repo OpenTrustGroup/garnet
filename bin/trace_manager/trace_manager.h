@@ -2,59 +2,42 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef GARNET_BIN_TRACE_MANAGER_TRACE_MANAGER_H_
-#define GARNET_BIN_TRACE_MANAGER_TRACE_MANAGER_H_
+#ifndef GARNET_BIN_GUEST_TRACE_MANAGER_APP_H_
+#define GARNET_BIN_GUEST_TRACE_MANAGER_APP_H_
 
-#include <list>
+#include <memory>
 
-#include <fuchsia/cpp/trace_link.h>
-#include <fuchsia/cpp/tracing.h>
+#include <fuchsia/cpp/utrace_link.h>
 
-#include "garnet/bin/trace_manager/config.h"
-#include "garnet/bin/trace_manager/trace_provider_bundle.h"
-#include "garnet/bin/trace_manager/trace_session.h"
+#include <mutex>
 #include "lib/app/cpp/application_context.h"
 #include "lib/fidl/cpp/binding_set.h"
-#include "lib/fidl/cpp/interface_ptr_set.h"
-#include "lib/fidl/cpp/interface_request.h"
 #include "lib/fxl/macros.h"
-#include "lib/fxl/tasks/one_shot_timer.h"
 
 namespace tracing {
 
-class TraceManager : public trace_link::Registry, public TraceController {
+#define KTRACE_DEVICE_PATH "/dev/misc/ktrace"
+
+class TraceManager : public utrace_link::TraceService {
  public:
-  TraceManager(component::ApplicationContext* context, const Config& config);
-  ~TraceManager() override;
+  TraceManager(component::ApplicationContext* application_context);
+  ~TraceManager();
+  void SetTraceVmo(zx::vmo vmo, size_t size);
 
  private:
-  // |TraceController| implementation.
-  void StartTracing(TraceOptions options,
-                    zx::socket output,
-                    StartTracingCallback cb) override;
-  void StopTracing() override;
-  void GetKnownCategories(GetKnownCategoriesCallback callback) override;
+  void GetMetaEventId(::fidl::StringPtr event_name,
+                      GetMetaEventIdCallback callback) override;
+  fidl::BindingSet<utrace_link::TraceService> trace_registry_bindings_;
+  std::mutex mutex_;
+  zx::vmo trace_vmo_;
+  size_t trace_size_;
+  zx_status_t last_duplicate_vmo_status_ = ZX_OK;
+  zx::vmo DuplicateVmo(const zx::vmo& vmo);
+  uint32_t KtraceAddMetaEvent(int fd, const char* event_name);
 
-  // |TraceRegistry| implementation.
-  void RegisterTraceProvider(
-      fidl::InterfaceHandle<trace_link::Provider> provider, uint64_t pid) override;
-
-  void FinalizeTracing();
-  void LaunchConfiguredProviders();
-  void KillConfiguredProviders();
-
-  component::ApplicationContext* const context_;
-  const Config& config_;
-
-  uint32_t next_provider_id_ = 1u;
-  fxl::RefPtr<TraceSession> session_;
-  fxl::OneShotTimer session_finalize_timeout_;
-  std::list<TraceProviderBundle> providers_;
-  std::list<component::ApplicationControllerPtr> provider_controllers_;
-
-  FXL_DISALLOW_COPY_AND_ASSIGN(TraceManager);
+  void GetPhysicalVmo(GetPhysicalVmoCallback callback) override;
 };
 
 }  // namespace tracing
 
-#endif  // GARNET_BIN_TRACE_MANAGER_TRACE_MANAGER_H_
+#endif  // GARNET_BIN_GUEST_TRACE_MANAGER_APP_H_

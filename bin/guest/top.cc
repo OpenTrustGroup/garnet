@@ -8,6 +8,7 @@
 
 #include <pretty/sizes.h>
 #include <task-utils/walker.h>
+#include <utrace/nbl_utrace.h>
 #include <zircon/listnode.h>
 #include <zircon/status.h>
 #include <zircon/syscalls.h>
@@ -24,13 +25,9 @@
 #include <unistd.h>
 #include <cstdlib>
 #include "top.h"
+#include "lib/fxl/logging.h"
 
 enum sort_order { UNSORTED, SORT_TIME_DELTA };
-
-static top_buf_t __global_top_info;
-static top_buf_t* get_nbl_top_trace(void) {
-  return &__global_top_info;
-}
 
 typedef struct {
   struct list_node node;
@@ -59,6 +56,17 @@ static enum sort_order sort_order = SORT_TIME_DELTA;
 static struct list_node thread_list = LIST_INITIAL_VALUE(thread_list);
 static char last_process_name[ZX_MAX_NAME_LEN];
 static zx_koid_t last_process_scanned;
+
+static bool wait_for_stop_until(zx_handle_t stop_event, zx_time_t deadline) {
+  zx_signals_t observed = 0;
+  zx_status_t status = zx_object_wait_one(
+      stop_event, ZX_USER_SIGNAL_0, deadline, &observed);
+  return status == ZX_OK && (observed & ZX_USER_SIGNAL_0);
+}
+
+static bool wait_for_stop(zx_handle_t stop_event, zx_duration_t duration) {
+  return wait_for_stop_until(stop_event, zx_deadline_after(duration));
+}
 
 // Return text representation of thread state.
 static const char* state_string(const zx_info_thread_t* info) {
@@ -180,12 +188,11 @@ static void sort_threads(enum sort_order order) {
   list_move(&new_list, &thread_list);
 }
 
-static void print_threads(void) {
+static void print_threads(top_buf_t* top_buffer) {
   thread_info_t* e;
-  top_buf_t* tt = get_nbl_top_trace();
 
   int i = 0;
-  tt->write_done = false;
+  top_buffer->write_done = false;
 
   list_for_every_entry(&thread_list, e, thread_info_t, node) {
     // only print threads that are active
@@ -195,18 +202,19 @@ static void print_threads(void) {
     uint32_t percent = 0;
     if (e->delta_time > 0)
       percent = e->delta_time / (double)delay * 100 * 100;
-    tt->status[i].PID = e->proc_koid;
-    tt->status[i].TID = e->koid;
-    tt->status[i].percent = percent;
-    strncpy(tt->status[i].state, state_string(&e->info), STATE_INFO_LEN);
-    strncpy(tt->status[i].proc_name, e->proc_name, PROC_NAME_LEN);
-    strncpy(tt->status[i].thread_name, e->name, THREAD_NAME_LEN);
+    top_buffer->status[i].PID = e->proc_koid;
+    top_buffer->status[i].TID = e->koid;
+    top_buffer->status[i].percent = percent;
+    strncpy(top_buffer->status[i].state, state_string(&e->info),
+            STATE_INFO_LEN);
+    strncpy(top_buffer->status[i].proc_name, e->proc_name, PROC_NAME_LEN);
+    strncpy(top_buffer->status[i].thread_name, e->name, THREAD_NAME_LEN);
 
     // only print the first count items (or all, if count < 0)
     if (++i == count)
       break;
   }
-  tt->write_done = true;
+  top_buffer->write_done = true;
 }
 
 int nbl_loading_show_task(void* ctx) {
@@ -215,12 +223,20 @@ int nbl_loading_show_task(void* ctx) {
   bool first_run = true;
   // 1000ms
   zx_time_t period = ZX_SEC(1);
+
+  FXL_LOG(INFO) << "nbl_trace: nbl_loading_show: task entered, ctx=" << ctx;
+  if (!ctx) {
+    FXL_LOG(ERROR) << "nbl_trace: nbl_loading_show: null task context";
+    return ZX_ERR_INVALID_ARGS;
+  }
+
   fbl::unique_ptr<top_task_args_t> args(static_cast<top_task_args_t*>(ctx));
   machina::Utrace* trace = args->trace;
-  top_buf_t* tt = get_nbl_top_trace();
+  zx_handle_t stop_event = args->stop_event;
 
-  if (!trace) {
-    return ZX_ERR_NO_MEMORY;
+  if (!trace || stop_event == ZX_HANDLE_INVALID) {
+    FXL_LOG(ERROR) << "nbl_trace: nbl_loading_show: invalid task arguments";
+    return ZX_ERR_INVALID_ARGS;
   }
 
   delay.store(ZX_SEC(1));
@@ -229,14 +245,40 @@ int nbl_loading_show_task(void* ctx) {
   count = TOP_THREAD_COUNT;
   sort_order = SORT_TIME_DELTA;
 
-  top_buf_t* pbuffer =
-      reinterpret_cast<top_buf_t*>(trace->GetInstance()->GetTraceBuf(GRP_TOP));
-  if (!pbuffer)
-    return ZX_ERR_NO_MEMORY;
+  bool waiting_for_trace_logged = false;
+  bool waiting_for_enable_logged = false;
 
   for (;;) {
-    if (pbuffer->enable == false) {
-      zx_nanosleep(zx_deadline_after(thread_delay));
+    size_t top_buffer_size = 0;
+    auto pbuffer = reinterpret_cast<top_buf_t*>(
+        trace->GetTraceBuf(GRP_TOP, &top_buffer_size));
+    if (!pbuffer || top_buffer_size < sizeof(*pbuffer)) {
+      if (!waiting_for_trace_logged) {
+        FXL_LOG(INFO) << "nbl_trace: nbl_loading_show: waiting for Yocto "
+                      << "trace header and valid top buffer, size="
+                      << top_buffer_size;
+        waiting_for_trace_logged = true;
+      }
+      if (wait_for_stop(stop_event, thread_delay))
+        break;
+      continue;
+    }
+
+    if (waiting_for_trace_logged) {
+      FXL_LOG(INFO) << "nbl_trace: nbl_loading_show: trace buffer ready, "
+                    << "trace=" << trace << " buffer=" << pbuffer
+                    << " size=" << top_buffer_size << " enable="
+                    << __atomic_load_n(&pbuffer->enable, __ATOMIC_ACQUIRE)
+                    << " period_ms=" << pbuffer->period.load();
+      waiting_for_trace_logged = false;
+    }
+
+    if (!__atomic_load_n(&pbuffer->enable, __ATOMIC_ACQUIRE)) {
+      if (!waiting_for_enable_logged) {
+        FXL_LOG(INFO) << "nbl_trace: nbl_loading_show: waiting for top "
+                      << "buffer enable";
+        waiting_for_enable_logged = true;
+      }
 
       // clear top info that invalid
       if (first_run == false) {
@@ -244,17 +286,26 @@ int nbl_loading_show_task(void* ctx) {
         memset(&(pbuffer->status), 0,
                sizeof(trace_thread_stat_t) * TOP_THREAD_COUNT);
       }
+      if (wait_for_stop(stop_event, thread_delay))
+        break;
 
       continue;
     }
 
-    period = ZX_MSEC((uint32_t)pbuffer->period.load());
-    if (period < ZX_MSEC(100) || period > ZX_SEC(30)) {
+    if (waiting_for_enable_logged) {
+      FXL_LOG(INFO) << "nbl_trace: nbl_loading_show: top buffer enabled";
+      waiting_for_enable_logged = false;
+    }
+
+    uint32_t period_ms = pbuffer->period.load();
+    period = ZX_MSEC(period_ms);
+    if (period < ZX_MSEC(100)) {
+      FXL_LOG(WARNING) << "nbl_trace: nbl_loading_show: invalid period_ms="
+                       << period_ms << ", using 1000ms";
       period = ZX_SEC(1);
-      pbuffer->period.store(1000);
     }
     delay.store(period);
-    zx_time_t next_deadline = zx_deadline_after(delay);
+    zx_time_t next_deadline = zx_deadline_after(period);
 
     // mark all active threads as not scanned
     thread_info_t* e;
@@ -262,13 +313,23 @@ int nbl_loading_show_task(void* ctx) {
       e->scanned = false;
     }
 
+    if (first_run)
+      FXL_LOG(INFO) << "nbl_trace: nbl_loading_show: starting first job "
+                    << "tree scan";
+
     // iterate the entire job tree
     zx_status_t status =
         walk_root_job_tree(NULL, process_callback, thread_callback, NULL);
     if (status != ZX_OK) {
-      fprintf(stderr, "WARNING: walk_root_job_tree failed: %s (%d)\n",
+      fprintf(stderr, "WARNING: nbl_trace: nbl_loading_show: "
+              "walk_root_job_tree failed: %s (%d)\n",
               zx_status_get_string(status), status);
+      FXL_LOG(ERROR) << "nbl_trace: nbl_loading_show: job tree scan failed: "
+                     << zx_status_get_string(status) << " (" << status << ")";
       ret = 1;
+    } else if (first_run) {
+      FXL_LOG(INFO) << "nbl_trace: nbl_loading_show: first job tree scan "
+                    << "completed";
     }
 
     // remove every entry that hasn't been scanned this pass
@@ -284,6 +345,8 @@ int nbl_loading_show_task(void* ctx) {
       // We don't have data until after we scan twice, since we're
       // computing deltas.
       first_run = false;
+      if (wait_for_stop_until(stop_event, next_deadline))
+        break;
       continue;
     }
 
@@ -291,10 +354,7 @@ int nbl_loading_show_task(void* ctx) {
     sort_threads(sort_order);
 
     // dump the list of threads
-    print_threads();
-
-    memcpy(&(pbuffer->status), &(tt->status),
-           sizeof(trace_thread_stat_t) * TOP_THREAD_COUNT);
+    print_threads(pbuffer);
 
     if (num_loops > 0) {
       if (--num_loops == 0) {
@@ -302,8 +362,10 @@ int nbl_loading_show_task(void* ctx) {
       }
     }
 
-    zx_nanosleep(next_deadline);
+    if (wait_for_stop_until(stop_event, next_deadline))
+      break;
   }
 
+  FXL_LOG(INFO) << "nbl_trace: nbl_loading_show: task exited";
   return ret;
 }

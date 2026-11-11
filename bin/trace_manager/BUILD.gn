@@ -9,49 +9,43 @@ executable("bin") {
   output_name = "trace_manager"
 
   sources = [
-    "app.cc",
-    "app.h",
-    "config.cc",
-    "config.h",
     "main.cc",
     "trace_manager.cc",
     "trace_manager.h",
-    "trace_provider_bundle.cc",
-    "trace_provider_bundle.h",
-    "trace_session.cc",
-    "trace_session.h",
-    "tracee.cc",
-    "tracee.h",
+    "trace_manager_app.cc",
+    "trace_manager_app.h",
   ]
   deps = [
-    ":trace_link_fidl",
+    ":utrace_link_fidl",
+    "//zircon/public/lib/zx",
     "//garnet/public/lib/app/cpp",
     "//garnet/public/lib/fsl",
     "//garnet/public/lib/fxl",
-    "//garnet/public/lib/tracing/fidl",
-    "//third_party/rapidjson",
-    "//zircon/public/lib/trace-provider",
+  ]
+  include_dirs = [ "//zircon/system/public/zircon" ]
+}
+
+fidl("utrace_link_fidl") {
+  name = "utrace_link"
+  sources = [
+    "//garnet/lib/utrace/fidl/utrace_link.fidl",
   ]
 }
 
-fidl("trace_link_fidl") {
-  name = "trace_link"
-  sources = [
-    "//zircon/system/ulib/trace-provider/fidl/trace_link.fidl",
-  ]
-}
 
 package("trace_manager") {
-  testonly = true
+  # Not testonly: build/package.gni tags testonly far packages with {test},
+  # which the release manifest assembly (--groups=) filters out. Keep the
+  # package ungrouped so it lands in both debug and release system images.
   deps = [
     ":bin",
-    ":trace_link_fidl",
+    ":utrace_link_fidl",
   ]
 
   binary = "trace_manager"
 
-  resources = [ {
-        path = rebase_path("tracing.config")
-        dest = "tracing.config"
+  meta = [ {
+        path = rebase_path("meta/sandbox")
+        dest = "sandbox"
       } ]
 }

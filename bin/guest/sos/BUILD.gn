@@ -24,9 +24,16 @@ package("sos") {
   deps = [
     "//garnet/bin/guest:bin_sos",
     ":gen_qemu_tbox_dtb",
+    "//garnet/lib/utrace:utrace",
   ]
 
   binary = "guest_sos"
+
+  libraries = [
+    {
+      name = "libutrace.so"
+    },
+  ]
 
   meta = [
     {

@@ -10,6 +10,7 @@
 
 typedef struct top_task_args {
   machina::Utrace* trace;
+  zx_handle_t stop_event;
 } top_task_args_t;
 
 #define STATE_INFO_LEN 10

@@ -423,9 +423,10 @@ static zx_status_t i2c_client_ioctl(void* ctx, uint32_t op, const void* in_buf, 
          *                      write slots.
          *
          * Return:
-         *   ZX_OK on full success, the caller still inspects out_buf for
-         *   per-msg accounting via grt_i2c_batch_in_hdr_t.
-         *   ZX_ERR_* for hard failures.
+         *   ZX_OK once the transfer has finished, including I2C errors.
+         *   The caller inspects grt_i2c_batch_in_hdr_t for transfer status
+         *   and per-msg accounting. ZX_ERR_* is reserved for ioctl failures
+         *   that cannot produce a response.
          */
         case IOCTL_GRT_I2C_BATCH_TRANSFER: {
             const grt_i2c_batch_head_t *bh = (const grt_i2c_batch_head_t *)in_buf;
@@ -684,8 +685,7 @@ static zx_status_t i2c_client_ioctl(void* ctx, uint32_t op, const void* in_buf, 
             if (out_actual)
                 *out_actual = sizeof(resp);
 
-            return (resp.status == 0) ? ZX_OK :
-                   (hw_status < 0 ? hw_status : ZX_ERR_IO);
+            return ZX_OK;
         }
 
         case IOCTL_GRT_I2C_CLOSE_TRANSFER_HANDLES: {

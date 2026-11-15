@@ -11,11 +11,18 @@ pub const ZX_OBJ_TYPE_SOCKET: zx_obj_type_t = 14;
 // zx-abi: kernel name ZX_OBJ_TYPE_EVENT_PAIR
 pub const ZX_OBJ_TYPE_EVENTPAIR: zx_obj_type_t = 16;
 // The object type numbers below are this tree's kernel's, which differ
-// from modern Fuchsia's for log, stream and pager objects.
+// from modern Fuchsia's for log, stream and pager objects, and in NORA's
+// zircon from Nebula's for stream and pager objects.
 pub const ZX_OBJ_TYPE_LOG: zx_obj_type_t = 12;
 pub const ZX_OBJ_TYPE_GUEST: zx_obj_type_t = 20;
+#[cfg(not(zircon_nora))]
 pub const ZX_OBJ_TYPE_STREAM: zx_obj_type_t = 34;
+#[cfg(not(zircon_nora))]
 pub const ZX_OBJ_TYPE_PAGER: zx_obj_type_t = 33;
+#[cfg(zircon_nora)]
+pub const ZX_OBJ_TYPE_STREAM: zx_obj_type_t = 29;
+#[cfg(zircon_nora)]
+pub const ZX_OBJ_TYPE_PAGER: zx_obj_type_t = 28;
 
 pub const ZX_CHANNEL_MAX_MSG_BYTES: u32 = 65536;
 pub const ZX_CHANNEL_MAX_MSG_HANDLES: u32 = 64;
@@ -31,9 +38,16 @@ pub const ZX_ERR_CALL_FAILED: zx_status_t = -5;
 pub const ZX_HANDLE_OP_MOVE: u32 = 0;
 // zx-abi: translated by fuchsia_zircon::HandleDisposition::into_raw
 pub const ZX_HANDLE_OP_DUPLICATE: u32 = 1;
+#[cfg(not(zircon_nora))]
 pub const ZX_DEFAULT_CHANNEL_RIGHTS: zx_rights_t =
     ZX_RIGHT_TRANSFER | ZX_RIGHT_WAIT | ZX_RIGHT_INSPECT | ZX_RIGHT_READ | ZX_RIGHT_WRITE |
         ZX_RIGHT_SIGNAL | ZX_RIGHT_SIGNAL_PEER;
+// NORA's zircon also gives a channel its property rights.
+#[cfg(zircon_nora)]
+pub const ZX_DEFAULT_CHANNEL_RIGHTS: zx_rights_t =
+    ZX_RIGHT_TRANSFER | ZX_RIGHT_WAIT | ZX_RIGHT_INSPECT | ZX_RIGHT_READ | ZX_RIGHT_WRITE |
+        ZX_RIGHT_SIGNAL | ZX_RIGHT_SIGNAL_PEER | ZX_RIGHT_GET_PROPERTY |
+        ZX_RIGHT_SET_PROPERTY;
 
 pub const ZX_VMO_RESIZABLE: u32 = 1 << 1;
 // These match the ZX_INFO_VMO_* flag bits now populated by the 2018 kernel's
@@ -285,9 +299,14 @@ extern "C" {
     ) -> zx_status_t;
     pub fn zx_deadline_after(nanoseconds: zx_duration_t) -> zx_time_t;
     // This tree's kernel takes the length as a uint32_t; zx_debug_write below
-    // keeps the modern usize signature for its callers.
+    // keeps the modern usize signature for its callers. NORA's zircon takes a
+    // size_t.
+    #[cfg(not(zircon_nora))]
     #[link_name = "zx_debug_write"]
     fn zx_debug_write_syscall(buffer: *const u8, length: u32) -> zx_status_t;
+    #[cfg(zircon_nora)]
+    #[link_name = "zx_debug_write"]
+    fn zx_debug_write_syscall(buffer: *const u8, length: usize) -> zx_status_t;
     pub fn zx_event_create(options: u32, out: *mut zx_handle_t) -> zx_status_t;
     pub fn zx_fifo_create(
         count: u32,
@@ -511,6 +530,7 @@ extern "C" {
         port_handle: zx_handle_t,
         key: u64,
     ) -> zx_status_t;
+    #[cfg(not(zircon_nora))]
     pub fn zx_vmar_map(
         handle: zx_handle_t,
         map_flags: u32,
@@ -520,13 +540,48 @@ extern "C" {
         len: usize,
         mapped_addr: *mut usize,
     ) -> zx_status_t;
+    // NORA's zircon takes the flags after the length; zx_vmar_map below keeps
+    // the flags-second signature for its callers.
+    #[cfg(zircon_nora)]
+    #[link_name = "zx_vmar_map"]
+    fn zx_vmar_map_syscall(
+        handle: zx_handle_t,
+        vmar_offset: usize,
+        vmo: zx_handle_t,
+        vmo_offset: u64,
+        len: usize,
+        map_flags: u32,
+        mapped_addr: *mut usize,
+    ) -> zx_status_t;
     pub fn zx_vmar_unmap(handle: zx_handle_t, addr: usize, len: usize) -> zx_status_t;
 }
 
 /// Writes `buffer` to the kernel debug log. The kernel reads a 32-bit length,
 /// so a longer buffer is cut at `u32::MAX` bytes.
+#[cfg(not(zircon_nora))]
 pub unsafe fn zx_debug_write(buffer: *const u8, buffer_size: usize) -> zx_status_t {
     zx_debug_write_syscall(buffer, core::cmp::min(buffer_size, u32::MAX as usize) as u32)
+}
+
+/// Writes `buffer` to the kernel debug log.
+#[cfg(zircon_nora)]
+pub unsafe fn zx_debug_write(buffer: *const u8, buffer_size: usize) -> zx_status_t {
+    zx_debug_write_syscall(buffer, buffer_size)
+}
+
+/// Maps `len` bytes of `vmo` from `vmo_offset` into `handle`, flags second as
+/// in Nebula's interface.
+#[cfg(zircon_nora)]
+pub unsafe fn zx_vmar_map(
+    handle: zx_handle_t,
+    map_flags: u32,
+    vmar_offset: usize,
+    vmo: zx_handle_t,
+    vmo_offset: u64,
+    len: usize,
+    mapped_addr: *mut usize,
+) -> zx_status_t {
+    zx_vmar_map_syscall(handle, vmar_offset, vmo, vmo_offset, len, map_flags, mapped_addr)
 }
 
 // Guest-trap kind + vmar permission options.

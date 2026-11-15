@@ -312,11 +312,23 @@ pub struct ModernZxInfoProcess {
 // 32-bit `int` rather than the `int64_t` modern Fuchsia uses.  Widening it here
 // would make the three flag bytes read as the return code's high bits, and the
 // modern std turns a return code that does not fit in an i32 into
-// `ExitStatus::code() == None`.
+// `ExitStatus::code() == None`.  NORA's zircon already has the 64-bit return
+// code; the kernel rejects a buffer smaller than its record.
+#[cfg(not(zircon_nora))]
 #[repr(C)]
 #[derive(Default)]
 pub struct LegacyZxInfoProcess {
     return_code: i32,
+    started: bool,
+    exited: bool,
+    debugger_attached: bool,
+}
+
+#[cfg(zircon_nora)]
+#[repr(C)]
+#[derive(Default)]
+pub struct LegacyZxInfoProcess {
+    return_code: i64,
     started: bool,
     exited: bool,
     debugger_attached: bool,

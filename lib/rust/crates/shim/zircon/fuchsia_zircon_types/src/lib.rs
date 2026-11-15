@@ -297,7 +297,10 @@ multiconst!(zx_obj_type_t, [
     ZX_OBJ_TYPE_BTI                 = 24;
     ZX_OBJ_TYPE_PROFILE             = 25;
     ZX_OBJ_TYPE_PMT                 = 26;
+    #[cfg(not(zircon_nora))]
     ZX_OBJ_TYPE_SUSPEND_TOKEN       = 35;
+    #[cfg(zircon_nora)]
+    ZX_OBJ_TYPE_SUSPEND_TOKEN       = 27;
 ]);
 
 // TODO: add an alias for this type in the C headers.
@@ -339,6 +342,8 @@ multiconst!(zx_rsrc_kind_t, [
     ZX_RSRC_KIND_IRQ        = 0x1002;
     ZX_RSRC_KIND_IOPORT     = 0x1001;
     ZX_RSRC_KIND_ROOT       = 0;
+    // NORA's zircon has no SMC resource.
+    #[cfg(not(zircon_nora))]
     ZX_RSRC_KIND_SMC        = 0x1006;
 ]);
 
@@ -573,6 +578,7 @@ multiconst!(u32, [
 
 pub type zx_excp_type_t = u32;
 
+#[cfg(not(zircon_nora))]
 multiconst!(zx_obj_type_t, [
     // This kernel's exception packet type is 0x07, not the modern 0x08.
     ZX_EXCP_GENERAL               = 0x007;
@@ -589,6 +595,23 @@ multiconst!(zx_obj_type_t, [
     ZX_EXCP_THREAD_STARTING       = 0x8007;
     ZX_EXCP_THREAD_EXITING        = 0x8107;
     ZX_EXCP_POLICY_ERROR          = 0x8207;
+]);
+
+// NORA's zircon's exception packet type is the modern 0x08.
+#[cfg(zircon_nora)]
+multiconst!(zx_obj_type_t, [
+    ZX_EXCP_GENERAL               = 0x008;
+    ZX_EXCP_FATAL_PAGE_FAULT      = 0x108;
+    ZX_EXCP_UNDEFINED_INSTRUCTION = 0x208;
+    ZX_EXCP_SW_BREAKPOINT         = 0x308;
+    ZX_EXCP_HW_BREAKPOINT         = 0x408;
+    ZX_EXCP_UNALIGNED_ACCESS      = 0x508;
+
+    ZX_EXCP_SYNTH                 = 0x80;
+
+    ZX_EXCP_THREAD_STARTING       = 0x8008;
+    ZX_EXCP_THREAD_EXITING        = 0x8108;
+    ZX_EXCP_POLICY_ERROR          = 0x8208;
 ]);
 
 #[repr(C)]
@@ -785,7 +808,10 @@ multiconst!(u32, [
     ZX_POL_NEW_SOCKET            = 9;
     ZX_POL_NEW_FIFO              = 10;
     ZX_POL_NEW_TIMER             = 11;
+    #[cfg(not(zircon_nora))]
     ZX_POL_NEW_PROCESS           = 12;
+    #[cfg(zircon_nora)]
+    ZX_POL_NEW_PROCESS           = 13;
 
     // policy actions
     ZX_POL_ACTION_ALLOW           = 0;

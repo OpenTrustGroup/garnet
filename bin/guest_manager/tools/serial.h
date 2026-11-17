@@ -8,10 +8,13 @@
 
 #include "garnet/bin/guest/tool/serial.h"
 
+#include <errno.h>
 #include <lib/async/cpp/wait.h>
 #include <poll.h>
+#include <unistd.h>
 #include <functional>
 #include <iostream>
+#include <string>
 
 #include "garnet/bin/guest/tool/service.h"
 #include "lib/fsl/socket/socket_drainer.h"
@@ -26,9 +29,16 @@ class InputReader {
   InputReader(std::function<void()> callback)
       : async_(async_get_default()), stop_callback_(callback) {}
 
+  // A listening console starts the reader again for each connection. The
+  // earlier socket is treated as failed: the keys it did not take are dropped,
+  // and a Ctrl-D that was waiting for them stops the shell now. Its wait has to
+  // be cancelled while its handle is still open, so SerialConsole::Start starts
+  // the reader before the output writer, which closes the earlier socket.
   void Start(zx_handle_t socket) {
+    fd_waiter_.Cancel();
+    wait_.Cancel(async_);
     socket_ = socket;
-    WaitForKeystroke();
+    Done();
   }
 
   void SetStopCallback(std::function<void()> callback) {
@@ -37,65 +47,99 @@ class InputReader {
 
  private:
   void WaitForKeystroke() {
-    if (!std::cin.eof()) {
+    if (!stdin_closed_) {
       fd_waiter_.Wait(fbl::BindMember(this, &InputReader::HandleKeystroke),
                       STDIN_FILENO, POLLIN);
     }
   }
 
+  // Takes every byte stdin has, not one: a buffered read (std::cin) pulls in
+  // all that is there, and the fd then shows nothing more until another byte
+  // arrives, so a second key that came with the first -- Ctrl-D right after
+  // Enter -- would wait for the next keystroke.
   void HandleKeystroke(zx_status_t status, uint32_t events) {
     if (status != ZX_OK) {
       return;
     }
-    int res = std::cin.get();
-    if (res < 0) {
+    char buf[64];
+    ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
+      WaitForKeystroke();
       return;
     }
-
-    if (res == kKeyCtrlD) {
-      FXL_CHECK(stop_callback_);
-      stop_callback_();
+    if (n <= 0) {
+      stdin_closed_ = true;
       return;
     }
-
-    // Treat backspace as DEL to play nicely with terminal emulation.
-    pending_key_ = res == '\b' ? 0x7f : static_cast<char>(res);
-    SendKeyToGuest();
+    for (ssize_t i = 0; i < n; i++) {
+      if (buf[i] == kKeyCtrlD) {
+        // stop once the keys before it are with the guest
+        stopping_ = true;
+        break;
+      }
+      // Treat backspace as DEL to play nicely with terminal emulation.
+      pending_.push_back(buf[i] == '\b' ? 0x7f : buf[i]);
+    }
+    SendKeysToGuest();
   }
 
-  void SendKeyToGuest() {
-    async_wait_result_t result = OnSocketReady(async_, ZX_OK, nullptr);
-    if (result == ASYNC_WAIT_AGAIN) {
-      wait_.set_object(socket_);
-      wait_.set_trigger(ZX_SOCKET_WRITABLE | ZX_SOCKET_WRITE_DISABLED |
-                        ZX_SOCKET_PEER_CLOSED);
-      wait_.set_handler(fbl::BindMember(this, &InputReader::OnSocketReady));
-      wait_.Begin(async_);
+  // Writes what the socket takes; on a full socket waits for it to drain and
+  // comes back. The wait is begun anew each time rather than kept by returning
+  // ASYNC_WAIT_AGAIN, because GRT's async::Wait stops tracking a wait that its
+  // handler keeps that way, and then cannot cancel it.
+  void SendKeysToGuest() {
+    while (!pending_.empty()) {
+      size_t actual = 0;
+      zx_status_t status = zx_socket_write(socket_, 0, pending_.data(),
+                                           pending_.size(), &actual);
+      if (status == ZX_ERR_SHOULD_WAIT) {
+        wait_.set_object(socket_);
+        wait_.set_trigger(ZX_SOCKET_WRITABLE | ZX_SOCKET_WRITE_DISABLED |
+                          ZX_SOCKET_PEER_CLOSED);
+        wait_.set_handler(fbl::BindMember(this, &InputReader::OnSocketReady));
+        if (wait_.Begin(async_) != ZX_OK) {
+          Done();
+        }
+        return;
+      }
+      if (status != ZX_OK) {
+        FXL_LOG(ERROR) << "Error " << status << " writing to socket";
+        break;
+      }
+      pending_.erase(0, actual);
     }
+    Done();
   }
 
   async_wait_result_t OnSocketReady(async_t* async,
                                     zx_status_t status,
                                     const zx_packet_signal_t* signal) {
     if (status != ZX_OK) {
-      return ASYNC_WAIT_FINISHED;
+      Done();
+    } else {
+      SendKeysToGuest();
     }
-    status = zx_socket_write(socket_, 0, &pending_key_, 1, nullptr);
-    if (status == ZX_ERR_SHOULD_WAIT) {
-      return ASYNC_WAIT_AGAIN;
-    }
-    if (status != ZX_OK) {
-      FXL_LOG(ERROR) << "Error " << status << " writing to socket";
-      return ASYNC_WAIT_FINISHED;
-    }
-    pending_key_ = 0;
-    WaitForKeystroke();
     return ASYNC_WAIT_FINISHED;
+  }
+
+  // Ends a round of sending keys, when they are all written, or when the socket
+  // failed or was replaced: what was not sent is dropped. After a Ctrl-D the
+  // shell stops; otherwise stdin is read again, so that a later Ctrl-D does.
+  void Done() {
+    pending_.clear();
+    if (stopping_) {
+      FXL_CHECK(stop_callback_);
+      stop_callback_();
+    } else {
+      WaitForKeystroke();
+    }
   }
 
   zx_handle_t socket_ = ZX_HANDLE_INVALID;
   fsl::FDWaiter fd_waiter_;
-  char pending_key_;
+  std::string pending_;
+  bool stdin_closed_ = false;
+  bool stopping_ = false;
   async_t* async_;
   async::Wait wait_;
   std::function<void()> stop_callback_;
@@ -146,6 +190,7 @@ class SerialConsole {
   void Start(zx::socket socket) {
     auto stop_cb = [this] { loop_->Quit(); };
     input_reader_->SetStopCallback(stop_cb);
+    // The reader first, while the earlier socket is open (InputReader::Start).
     input_reader_->Start(socket.get());
     output_writer_->Start(std::move(socket));
   }

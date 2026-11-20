@@ -50,8 +50,16 @@ sos_config:setVsockDevice("proxy")
 -- than into the REE rootfs, which every guest of every venue shares and which
 -- has no room to spare; /pkg/data is this vmm's own package, so the path is the
 -- one the sos package gives its resource. The guest sees the disk as /dev/vda,
--- the first and only block device this configuration asks for.
+-- the first block device this configuration asks for.
 sos_config:setBlockDevice("/pkg/data/test_utils.romfs")
+
+-- The identity of the federated-learning VM this guest plays, on a disk of its
+-- own that the guest sees as /dev/vdb: that VM's private key and the Key
+-- Manager's public key, from //garnet/bin/key_manager:dev_keys. tbox is the
+-- edge; tbox2_test.lua sets fl_vm to "aggregator" and then runs this file, so
+-- each guest gets its own key and never the other's. Guests that are not in an
+-- FL round never read the disk.
+sos_config:setBlockDevice("/pkg/data/identity/" .. (fl_vm or "edge") .. ".img")
 
 -- vgic percpu_interrupt
 -- None, and for the same reason as the interrupt table below: the vmm passes a

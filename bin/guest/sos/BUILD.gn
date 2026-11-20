@@ -5,6 +5,7 @@
 import("//build/otg/config.gni")
 import("//garnet/bin/guest/buildtools/romfs_image.gni")
 import("//garnet/bin/guest/guest.gni")
+import("//garnet/bin/key_manager/dev_keys.gni")
 
 tbox_dtb_image = "$target_out_dir/qemu/tbox_dtb"
 tbox_test_dtb_image = "$target_out_dir/qemu/tbox_test_dtb"
@@ -67,6 +68,14 @@ if (otg_verification_venue) {
     ]
     output = test_utils_romfs_image
   }
+
+  # The federated-learning VMs' development identities, one disk image each,
+  # made by //garnet/bin/key_manager:dev_keys. tbox_test.lua attaches the
+  # edge's to the tbox guest and tbox2_test.lua the aggregator's to tbox2, so
+  # each guest holds its own private key and no other VM's.
+  fl_identity_dir =
+      get_label_info("//garnet/bin/key_manager:dev_keys", "target_gen_dir") +
+      "/identity"
 }
 
 package("sos") {
@@ -107,5 +116,14 @@ package("sos") {
         dest = "test_utils.romfs"
       },
     ]
+    deps += [ "//garnet/bin/key_manager:dev_keys" ]
+    foreach(vm, dev_keys_vms) {
+      resources += [
+        {
+          path = rebase_path("$fl_identity_dir/$vm.img")
+          dest = "identity/$vm.img"
+        },
+      ]
+    }
   }
 }

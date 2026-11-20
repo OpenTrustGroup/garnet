@@ -25,10 +25,12 @@ guest_configs {
 # memory it runs in, a second reserved region the emulated machine publishes
 # beside the first. Everything else is the tbox test configuration: the guest
 # image, the lua and the device tree say nothing about where the guest sits.
+# tbox2_test.lua is that configuration with the federated-learning aggregator's
+# identity disk in place of the edge's, so the two guests hold different keys.
 guest_configs {
   vmid: 0,
   name: "tbox2",
-  default_cfg: "tbox_test.lua",
+  default_cfg: "tbox2_test.lua",
   bootloader: "tbox_test_bootloader.pb.txt",
   memory: "grt,tbox2-reserved",
   auto_start: false,

@@ -9,6 +9,10 @@
             "file": "garnet/bin/guest/sos/qemu/tbox_test.lua"
         },
         {
+            "bootfs_path": "data/tbox2_test.lua",
+            "file": "garnet/bin/guest/sos/qemu/tbox2_test.lua"
+        },
+        {
             "bootfs_path": "data/tbox_test_bootloader.pb.txt",
             "file": "garnet/bin/guest/sos/qemu/tbox_test_bootloader.pb.txt"
         }

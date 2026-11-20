@@ -10,6 +10,7 @@
 import("//build/compiled_action.gni")
 import("//build/package.gni")
 import("//build/rust/rustc_binary.gni")
+import("//garnet/bin/key_manager/dev_keys.gni")
 
 if (current_toolchain == host_toolchain) {
   # Generates the development identity keys; see keygen/main.rs.
@@ -29,6 +30,12 @@ if (current_toolchain == host_toolchain) {
 # for the VMs, gets vm_keys.json. The action reruns, and so makes new keys, only
 # when policy.json or the tool changes; until then a build directory keeps its
 # keys, and a clean build makes new ones.
+#
+# Each VM in dev_keys.gni's dev_keys_vms also gets an identity image under
+# dev_keys_identity_dir holding only its own private key, which the venus-ci
+# sos package carries and the test guests' lua configurations attach as a disk
+# (//garnet/bin/guest/sos/BUILD.gn).
+dev_keys_identity_dir = "$target_gen_dir/identity"
 compiled_action("dev_keys") {
   tool = ":key_manager_keygen"
   inputs = [ "policy.json" ]
@@ -36,8 +43,15 @@ compiled_action("dev_keys") {
     "$target_gen_dir/key_manager_keys.json",
     "$target_gen_dir/vm_keys.json",
   ]
-  args = [ rebase_path("policy.json", root_build_dir) ] +
-         rebase_path(outputs, root_build_dir)
+  foreach(vm, dev_keys_vms) {
+    outputs += [ "$dev_keys_identity_dir/$vm.img" ]
+  }
+  args = [
+           rebase_path("policy.json", root_build_dir),
+           rebase_path(outputs[0], root_build_dir),
+           rebase_path(outputs[1], root_build_dir),
+           rebase_path(dev_keys_identity_dir, root_build_dir),
+         ] + dev_keys_vms
 }
 
 rustc_binary("bin") {

@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Copyright 2026 Open Trust Group. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/rust/rustc_binary.gni")
+
+# One VM of an encrypted federated-learning round, run inside a Linux guest:
+# see src/main.rs. Built in the linux_arm64 guest toolchain, like
+# //garnet/bin/guest/tests/zenoh_vsock_peer, and packed onto the guest's
+# utility romfs by //garnet/bin/guest/sos:test_utils, which only venus-ci
+# builds.
+rustc_binary("fl_vm") {
+  edition = "2021"
+  sources = [ "src/main.rs" ]
+  deps = [
+    "//garnet/lib/rust/crates/key_manager",
+    "//third_party/rust-crates/mirrors/zenoh:zenoh",
+    "//third_party/rust_crates:aes-gcm",
+    "//third_party/rust_crates:argh",
+    "//third_party/rust_crates:p256",
+    "//third_party/rust_crates:serde",
+    "//third_party/rust_crates:serde_json",
+    "//third_party/rust_crates:tokio",
+    "//third_party/rust_crates:tracing-subscriber",
+  ]
+
+  # As for zenoh_vsock_peer: the romfs is read a block at a time, and nothing
+  # in the guest reads the symbol table.
+  rustflags = [ "-Cstrip=symbols" ]
+}

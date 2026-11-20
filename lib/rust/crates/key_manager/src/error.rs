@@ -17,4 +17,8 @@ pub enum Error {
     UnsupportedVersion(u32),
     #[error("signature does not verify against the pinned key")]
     BadSignature,
+    #[error("response answers a different request")]
+    WrongRequest,
+    #[error("round key does not unwrap")]
+    Unwrap,
 }

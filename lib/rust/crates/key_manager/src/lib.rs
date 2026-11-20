@@ -9,7 +9,8 @@
 //! envelope that carries both over a transport that is not trusted.
 //!
 //! Nothing here touches Zenoh. The service feeds each request to
-//! [`KeyManager::handle`] and sends back the bytes it returns.
+//! [`KeyManager::handle`] and sends back the bytes it returns; a VM builds
+//! requests with [`VmClient`] and reads the answers with [`PendingRequest`].
 //!
 //! Every request is signed with the VM's pinned identity key and every
 //! response with the Key Manager's, so a peer that answers on the Key
@@ -19,6 +20,7 @@
 //! challenge the Key Manager issued to the VM, so a captured request cannot be
 //! replayed.
 
+mod client;
 mod envelope;
 mod error;
 mod policy;
@@ -26,6 +28,7 @@ mod root_of_trust;
 mod round;
 mod server;
 
+pub use crate::client::{Answer, PendingRequest, VmClient};
 pub use crate::envelope::{Challenge, Operation, Refusal, PROTOCOL_VERSION};
 pub use crate::error::Error;
 pub use crate::policy::{Grant, OpKind, Policy, Purpose, VmId};

@@ -70,6 +70,10 @@ impl RoundKey {
         RoundKey(key)
     }
 
+    pub(crate) fn from_bytes(bytes: Zeroizing<[u8; ROUND_KEY_LEN]>) -> Self {
+        RoundKey(bytes)
+    }
+
     pub fn as_bytes(&self) -> &[u8; ROUND_KEY_LEN] {
         &self.0
     }

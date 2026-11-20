@@ -4,6 +4,7 @@
         "bitflags_test_package": "//garnet/lib/rust/crates/shim/bitflags:bitflags_test_package",
         "fdio_test_package": "//garnet/lib/rust/crates/shim/fdio:fdio_test_package",
         "fidl_test_package": "//garnet/lib/rust/crates/fidl:fidl_test_package",
+        "fl_model_test_package": "//garnet/lib/rust/crates/fl_model:fl_model_test_package",
         "fuchsia_async_test_package": "//garnet/lib/rust/crates/fuchsia_async:fuchsia_async_test_package",
         "fuchsia_component_servicefs_runtime_surface_package": "//garnet/bin/rust_smoke:fuchsia_component_servicefs_runtime_surface_package",
         "fuchsia_component_test_package": "//garnet/lib/rust/crates/shim/fuchsia_component:fuchsia_component_test_package",

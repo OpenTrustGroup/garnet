@@ -4,7 +4,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! One encrypted federated-learning round between two Linux guests at once.
+//! Encrypted federated learning between two Linux guests at once.
 //!
 //! An edge guest and an aggregator guest each run `fl_vm` (see
 //! //garnet/bin/key_manager/fl_vm), with their own development identity on a
@@ -25,6 +25,11 @@
 //! carries a canary string, and no tapped message may contain it. The router
 //! also keeps publishing junk on the keys the VMs listen on, which they must
 //! skip: the bus is untrusted, and a stray message may not end the round.
+//!
+//! The edge trains a tiny LoRA adapter over several rounds and prints its loss
+//! on its local data before each round and for the final model; the test
+//! requires the loss to fall every round, so the model really learns from the
+//! encrypted exchange.
 //!
 //! Each guest is driven from its own thread on its own `fuchsia_async`
 //! executor, and the router runs on a tokio runtime, as in
@@ -78,6 +83,8 @@ const JUNK_PERIOD: Duration = Duration::from_millis(500);
 
 /// What `fl_vm` puts in every plaintext; see its main.rs.
 const CANARY: &[u8] = b"SDT41-PLAINTEXT-CANARY";
+/// Training rounds `fl_vm` runs; both roles are told so on the command line.
+const ROUNDS: usize = 3;
 
 /// The whole test: two guests booting one after the other under TCG, each
 /// paging a zenoh build off a romfs, and the round. Every wait below takes what
@@ -124,7 +131,7 @@ impl Vm {
     fn is_done(&self, line: &str) -> bool {
         match self.role {
             "edge" => line == "fl-vm: edge: done",
-            _ => line.starts_with("fl-vm: aggregator: round ") && line.ends_with(" closed"),
+            _ => line == "fl-vm: aggregator: done",
         }
     }
 }
@@ -248,8 +255,9 @@ fn drive_guest(
             }
             to_router.send(FromGuest::Ready).map_err(|_| anyhow!("the router went away"))?;
             start.recv_timeout(left(deadline)).map_err(|_| anyhow!("the router never started"))?;
+            let rounds = ROUNDS.to_string();
             let command =
-                guest.test_util_command("fl_vm", &["--role", vm.role]).join(" ");
+                guest.test_util_command("fl_vm", &["--role", vm.role, "--rounds", &rounds]).join(" ");
             console.send_command(&command).map_err(|e| anyhow!("send command: {:?}", e)).await?;
             step("fl_vm started");
             read_until_done(&mut console, vm, deadline).await
@@ -369,8 +377,28 @@ fn edge_and_aggregator_complete_an_encrypted_round() {
         Err(_) => panic!("the router thread panicked"),
     };
 
-    assert!(edge.iter().any(|l| l == "fl-vm: edge: decrypted and verified the global model"));
-    assert!(aggregator.iter().any(|l| l.starts_with("fl-vm: aggregator: decrypted the update")));
+    // The edge's loss before each round and for the final model: it must fall
+    // every time, and end well below where it started.
+    let losses: Vec<f32> = edge
+        .iter()
+        .filter_map(|l| {
+            let rest = l.strip_prefix("fl-vm: edge: ")?;
+            let loss = rest.strip_prefix("final loss ").or_else(|| {
+                rest.strip_prefix("round ").and_then(|r| r.split_once(" loss ")).map(|(_, x)| x)
+            })?;
+            loss.parse().ok()
+        })
+        .collect();
+    assert_eq!(losses.len(), ROUNDS + 1, "loss lines: {:?}", losses);
+    assert!(losses.windows(2).all(|w| w[1] < w[0]), "the loss did not fall: {:?}", losses);
+    assert!(losses[ROUNDS] < 0.1 * losses[0], "the model hardly learned: {:?}", losses);
+    let updates = aggregator
+        .iter()
+        .filter(|l| {
+            l.starts_with("fl-vm: aggregator: round ") && l.contains(": decrypted the update")
+        })
+        .count();
+    assert_eq!(updates, ROUNDS, "the aggregator decrypted {} updates", updates);
 
     let delta = tapped.iter().find(|(key, _)| key == EDGE_DELTA_KEY);
     let global = tapped.iter().find(|(key, _)| key == GLOBAL_KEY);

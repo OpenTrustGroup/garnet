@@ -35,3 +35,10 @@ pub use crate::policy::{Grant, OpKind, Policy, Purpose, VmId};
 pub use crate::root_of_trust::{RootOfTrust, StaticRootOfTrust};
 pub use crate::round::{Admission, RoundId, RoundKey, ROUND_KEY_LEN};
 pub use crate::server::KeyManager;
+
+/// The key expression the Key Manager service answers queries on. A request is
+/// the query's payload, and the reply's payload is the response.
+pub const KEY_EXPR: &str = "otg/key-manager/v1";
+
+/// The vsock port the Key Manager service listens on.
+pub const VSOCK_PORT: u32 = 7450;

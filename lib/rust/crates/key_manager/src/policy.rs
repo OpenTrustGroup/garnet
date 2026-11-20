@@ -4,6 +4,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::envelope::from_json;
+use crate::error::Error;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,7 +33,8 @@ impl From<&str> for Purpose {
 }
 
 /// An operation a policy can grant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OpKind {
     OpenRound,
     ProvisionKey,
@@ -39,7 +42,8 @@ pub enum OpKind {
 }
 
 /// What one VM may do: these operations, on rounds of these purposes.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Grant {
     pub operations: BTreeSet<OpKind>,
     pub purposes: BTreeSet<Purpose>,
@@ -54,8 +58,11 @@ impl Grant {
     }
 }
 
-/// The policy table. A VM without an entry is refused everything.
-#[derive(Clone, Debug, Default)]
+/// The policy table. A VM without an entry is refused everything. Reading one
+/// fails on a field it does not know, so a misspelled key is an error rather
+/// than a silently missing grant.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Policy {
     grants: BTreeMap<VmId, Grant>,
 }
@@ -63,6 +70,12 @@ pub struct Policy {
 impl Policy {
     pub fn new() -> Self {
         Policy::default()
+    }
+
+    /// Reads a policy written as
+    /// `{"grants": {"<vm>": {"operations": [...], "purposes": [...]}}}`.
+    pub fn from_json(bytes: &[u8]) -> Result<Self, Error> {
+        from_json(bytes)
     }
 
     /// Sets what `vm` may do, replacing any earlier grant.
@@ -92,6 +105,24 @@ mod tests {
         assert!(policy.allows(&edge, OpKind::ProvisionKey, &"fl-update".into()));
         assert!(!policy.allows(&edge, OpKind::OpenRound, &"fl-update".into()));
         assert!(!policy.allows(&edge, OpKind::ProvisionKey, &"diagnostics".into()));
+    }
+
+    #[test]
+    fn reads_json() {
+        let policy = Policy::from_json(
+            br#"{"grants": {"edge": {"operations": ["provision_key"], "purposes": ["fl-update"]}}}"#,
+        )
+        .unwrap();
+        assert!(policy.allows(&"edge".into(), OpKind::ProvisionKey, &"fl-update".into()));
+        assert!(!policy.allows(&"edge".into(), OpKind::OpenRound, &"fl-update".into()));
+        assert!(Policy::from_json(br#"{"grants": {"edge": {"operations": ["fly"]}}}"#).is_err());
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        let grant = br#"{"grants": {"edge": {"operations": [], "purposes": [], "purpose": []}}}"#;
+        assert!(Policy::from_json(grant).is_err());
+        assert!(Policy::from_json(br#"{"grants": {}, "grant": {}}"#).is_err());
     }
 
     #[test]

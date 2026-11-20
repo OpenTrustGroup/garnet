@@ -1,5 +1,8 @@
 {
     "packages": {
+        "key_manager": "//garnet/bin/key_manager:key_manager",
+        "key_manager_config": "//garnet/bin/key_manager:config",
+        "key_manager_zenoh_test_package": "//garnet/bin/key_manager:key_manager_zenoh_test_package",
         "tokio_runtime_spike_package": "//garnet/bin/rust_smoke/tokio_runtime_spike:tokio_runtime_spike_package",
         "zenoh-buffers_test_package": "//third_party/rust-crates/mirrors/zenoh:zenoh-buffers_test_package",
         "zenoh-crypto_test_package": "//third_party/rust-crates/mirrors/zenoh:zenoh-crypto_test_package",

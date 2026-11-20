@@ -1,0 +1,12 @@
+{
+  "grants": {
+    "aggregator": {
+      "operations": ["open_round", "provision_key", "close_round"],
+      "purposes": ["fl-update"]
+    },
+    "edge": {
+      "operations": ["provision_key"],
+      "purposes": ["fl-update"]
+    }
+  }
+}

@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Copyright 2026 Open Trust Group. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# The VMs in policy.json that get an identity image from
+# //garnet/bin/key_manager:dev_keys, for the package that carries the images
+# and for the keygen, which fails unless this is exactly the policy's list. GN
+# cannot read the VM names out of policy.json, so a VM added there needs a line
+# here.
+dev_keys_vms = [
+  "aggregator",
+  "edge",
+]

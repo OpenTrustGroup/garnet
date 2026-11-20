@@ -1,5 +1,6 @@
 {
     "packages": {
-        "openddk_manager_test_package": "//garnet/bin/guest/tests/openddk_manager_test:openddk_manager_test_package"
+        "openddk_manager_test_package": "//garnet/bin/guest/tests/openddk_manager_test:openddk_manager_test_package",
+        "vmm_serial_unittests": "//garnet/bin/guest_manager/tools:serial_tests"
     }
 }

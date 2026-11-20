@@ -54,13 +54,16 @@ if (otg_verification_venue) {
       "//garnet/bin/guest/tests/virtio_vsock_test_util(//build/toolchain:linux_arm64)"
   zenoh_vsock_peer_label =
       "//garnet/bin/guest/tests/zenoh_vsock_peer(//build/toolchain:linux_arm64)"
+  fl_vm_label = "//garnet/bin/key_manager/fl_vm(//build/toolchain:linux_arm64)"
 
   romfs_image("test_utils") {
     deps = [
+      fl_vm_label,
       virtio_vsock_test_util_label,
       zenoh_vsock_peer_label,
     ]
     inputs = [
+      get_label_info(fl_vm_label, "root_out_dir") + "/fl_vm",
       get_label_info(virtio_vsock_test_util_label, "root_out_dir") +
           "/virtio_vsock_test_util",
       get_label_info(zenoh_vsock_peer_label, "root_out_dir") +

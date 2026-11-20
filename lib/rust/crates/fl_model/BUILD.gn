@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Copyright 2026 Open Trust Group. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/rust/rustc_library.gni")
+
+# The models federated learning trains, behind one trait: see src/lib.rs.
+# fl_vm builds it for the Linux guest; its unit tests run on the target.
+rustc_library("fl_model") {
+  edition = "2021"
+  with_unit_tests = true
+  sources = [
+    "src/lib.rs",
+    "src/lora.rs",
+  ]
+}

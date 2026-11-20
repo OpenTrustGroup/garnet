@@ -6,8 +6,9 @@
 
 import("//build/rust/rustc_binary.gni")
 
-# One VM of an encrypted federated-learning round, run inside a Linux guest:
-# see src/main.rs. Built in the linux_arm64 guest toolchain, like
+# One VM of encrypted federated learning, run inside a Linux guest: see
+# src/main.rs. The model it trains comes from //garnet/lib/rust/crates/fl_model.
+# Built in the linux_arm64 guest toolchain, like
 # //garnet/bin/guest/tests/zenoh_vsock_peer, and packed onto the guest's
 # utility romfs by //garnet/bin/guest/sos:test_utils, which only venus-ci
 # builds.
@@ -15,6 +16,7 @@ rustc_binary("fl_vm") {
   edition = "2021"
   sources = [ "src/main.rs" ]
   deps = [
+    "//garnet/lib/rust/crates/fl_model",
     "//garnet/lib/rust/crates/key_manager",
     "//third_party/rust-crates/mirrors/zenoh:zenoh",
     "//third_party/rust_crates:aes-gcm",

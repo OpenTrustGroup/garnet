@@ -4,23 +4,31 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! One VM of an encrypted federated-learning round, run inside a Linux guest.
+//! One VM of encrypted federated learning, run inside a Linux guest.
 //!
-//! Two guests run this, one per role, and talk over zenoh through the host:
+//! Two guests run this, one per role, and talk over zenoh through the host.
+//! Training runs for `--rounds` rounds, and each is also a Key Manager round
+//! with a key of its own:
 //!
 //! 1. The aggregator opens a round with the Key Manager and both VMs call
 //!    `provision_key` for it, so each holds the same round key. That is the
 //!    only time either talks to the Key Manager: the data below never passes
 //!    through it.
-//! 2. The edge encrypts its model update with the round key and publishes it.
-//! 3. The aggregator decrypts it, averages it into the global model (FedAvg),
-//!    re-encrypts the result and publishes that.
-//! 4. The edge decrypts the global model, checks it, and says it is done; the
-//!    aggregator then closes the round, which destroys the round key.
+//! 2. The aggregator encrypts the global model with the round key and
+//!    publishes it.
+//! 3. The edge decrypts it, reports its loss on the edge's local data, trains
+//!    from it on that data, and publishes the encrypted result.
+//! 4. The aggregator decrypts that and combines it into the next global model
+//!    (FedAvg); then it closes the round, which destroys the round key.
 //!
-//! The model is a short vector of numbers, standing in for a LoRA adapter
-//! delta. What this program proves is the path: keys come only from the Key
-//! Manager, wrapped to this VM, and the bus only ever carries ciphertext.
+//! In the last round the aggregator also sends the final global model, which
+//! the edge loads and acknowledges before the round closes.
+//!
+//! The model is behind the [`fl_model::Model`] trait and travels as an
+//! opaque blob; the default is a tiny LoRA adapter (see
+//! //garnet/lib/rust/crates/fl_model). Keys come only
+//! from the Key Manager, wrapped to this VM, and the bus only ever carries
+//! ciphertext.
 //!
 //! Each VM's identity is a disk the host attaches, /dev/vdb, holding that VM's
 //! own private key and the Key Manager's public key (see
@@ -29,6 +37,7 @@
 //! Output is plain lines on stdout prefixed `fl-vm:`; the host test drives this
 //! through the guest console and matches on them.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aes_gcm::aead::rand_core::RngCore;
@@ -41,6 +50,10 @@ use key_manager::{
 use p256::ecdsa::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use zenoh::Wait;
+
+use fl_model::Model;
+use zenoh::handlers::RingChannel;
+use zenoh::qos::CongestionControl;
 
 /// The host end of a vsock connection is always CID 2 from inside the guest.
 const HOST_CID: u32 = 2;
@@ -58,8 +71,19 @@ const ROUND_KEY_EXPR: &str = "otg/fl/round";
 const DELTA_KEY_EXPR: &str = "otg/fl/delta";
 /// Where the aggregator publishes the encrypted global model.
 const GLOBAL_KEY_EXPR: &str = "otg/fl/global";
-/// Where an edge says it has the global model, under its own VM name.
+/// Where an edge says it has the final model, under its own VM name.
 const DONE_KEY_EXPR: &str = "otg/fl/done";
+
+/// Training rounds, unless `--rounds` says otherwise. Both roles must agree.
+const DEFAULT_ROUNDS: u32 = 3;
+/// How many samples a subscription keeps. Anyone may publish on the keys the
+/// VMs subscribe to, and zenoh's default queue blocks the whole session once
+/// it is full, so each subscription keeps only the newest samples instead.
+const SUBSCRIPTION_DEPTH: usize = 64;
+/// How often the aggregator publishes the global model again until the edge
+/// answers. A subscription keeps no history, so an edge that subscribes late
+/// gets the next copy.
+const REPUBLISH: Duration = Duration::from_secs(2);
 
 /// Ciphertext frames: version, round id, AES-GCM nonce, ciphertext.
 const FRAME_VERSION: u8 = 1;
@@ -69,9 +93,6 @@ const AAD_CONTEXT: &[u8] = b"otg-fl/v1";
 /// ever crossed the bus in the clear.
 const CANARY: &str = "SDT41-PLAINTEXT-CANARY";
 
-/// The model before this round, which both sides start from.
-const GLOBAL_BEFORE: [f32; 8] = [0.5; 8];
-
 /// Long enough for both guests to boot and find each other under TCG.
 const TIMEOUT: Duration = Duration::from_secs(180);
 /// How long the session keeps trying to reach the host router.
@@ -80,11 +101,19 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(FromArgs)]
-/// Take part in one encrypted federated-learning round.
+/// Take part in encrypted federated learning.
 struct Args {
     /// the role to play: edge or aggregator
     #[argh(option)]
     role: String,
+
+    /// the model to train
+    #[argh(option, default = "String::from(fl_model::lora::NAME)")]
+    model: String,
+
+    /// the training rounds, the same for both roles
+    #[argh(option, default = "DEFAULT_ROUNDS")]
+    rounds: u32,
 
     /// the host vsock port to connect to
     #[argh(option, default = "DEFAULT_PORT")]
@@ -95,19 +124,24 @@ struct Args {
     identity: String,
 }
 
-/// A model update as the edge sends it, before encryption.
+/// An edge's trained parameters, before encryption.
 #[derive(Serialize, Deserialize)]
 struct Update {
     canary: String,
+    model: String,
     samples: u32,
-    delta: Vec<f32>,
+    params: Vec<u8>,
 }
 
-/// The global model as the aggregator sends it, before encryption.
+/// The global model as the aggregator sends it, before encryption. `last`
+/// marks the final model, sent after the last round's update.
 #[derive(Serialize, Deserialize)]
 struct Global {
     canary: String,
-    weights: Vec<f32>,
+    model: String,
+    round: u32,
+    last: bool,
+    params: Vec<u8>,
 }
 
 /// This VM's identity disk: a JSON object padded with zero bytes.
@@ -303,155 +337,281 @@ fn parse_round_id(text: &str) -> Option<RoundId> {
     Some(RoundId(id))
 }
 
-/// The update this edge contributes: deterministic, so the edge can check the
-/// global model that comes back.
-fn edge_update() -> Update {
-    Update {
-        canary: CANARY.to_string(),
-        samples: 120,
-        delta: (0..GLOBAL_BEFORE.len()).map(|i| 0.125 * (i as f32 + 1.0)).collect(),
-    }
-}
-
-/// FedAvg: the global model moves by the sample-weighted mean of the deltas.
-fn fed_avg(updates: &[Update]) -> Vec<f32> {
-    let total: f32 = updates.iter().map(|u| u.samples as f32).sum();
-    let mut weights = GLOBAL_BEFORE.to_vec();
-    for update in updates {
-        let share = update.samples as f32 / total;
-        for (w, d) in weights.iter_mut().zip(&update.delta) {
-            *w += share * d;
+/// Waits for `until` while publishing `frame` as the global model every
+/// [`REPUBLISH`], so an edge that subscribes after a copy went by gets the
+/// next one.
+async fn while_publishing<T>(
+    session: &zenoh::Session,
+    frame: Vec<u8>,
+    until: impl std::future::Future<Output = T>,
+) -> T {
+    tokio::pin!(until);
+    loop {
+        session
+            .put(GLOBAL_KEY_EXPR, frame.clone())
+            .await
+            .unwrap_or_else(|e| fail(format!("publish the global model: {}", e)));
+        tokio::select! {
+            result = &mut until => return result,
+            _ = tokio::time::sleep(REPUBLISH) => {}
         }
     }
-    weights
 }
 
-async fn aggregator(session: zenoh::Session, me: String, client: VmClient) {
-    let round_id = match call(&session, &client, Operation::OpenRound { purpose: PURPOSE.into() }).await {
-        Answer::RoundOpened(id) => id,
-        other => fail(format!("open_round answered {:?}", other)),
+fn seal_global(
+    key: &RoundKey,
+    round_id: &RoundId,
+    me: &str,
+    model: &dyn Model,
+    round: u32,
+    last: bool,
+    params: &[u8],
+) -> Vec<u8> {
+    let global = Global {
+        canary: CANARY.to_string(),
+        model: model.name().to_string(),
+        round,
+        last,
+        params: params.to_vec(),
     };
-    let key = provision(&session, &client, round_id).await;
-    say!("aggregator: round {} open, round key provisioned", round_id);
+    let plaintext = serde_json::to_vec(&global).expect("a model always serializes");
+    seal(key, round_id, "global", me, &plaintext)
+}
 
-    // Subscribe before anyone can learn the round id, so no update is missed.
+async fn aggregator(
+    session: zenoh::Session,
+    me: String,
+    client: VmClient,
+    model: Box<dyn Model>,
+    rounds: u32,
+) {
+    // Subscribe before anyone can learn a round id, so no update is missed.
+    // Frames left over from an earlier round do not open under a later
+    // round's key and are skipped.
     let deltas = session
         .declare_subscriber(format!("{}/*", DELTA_KEY_EXPR))
+        .with(RingChannel::new(SUBSCRIPTION_DEPTH))
         .await
         .unwrap_or_else(|e| fail(format!("subscribe to updates: {}", e)));
-    let done = session
-        .declare_subscriber(format!("{}/*", DONE_KEY_EXPR))
-        .await
-        .unwrap_or_else(|e| fail(format!("subscribe to acknowledgements: {}", e)));
-    let round_hex = round_id.to_string();
+    // Answers with the round currently open, or nothing between rounds.
+    let open = Arc::new(Mutex::new(None::<String>));
+    let answer = open.clone();
     let _round = session
         .declare_queryable(ROUND_KEY_EXPR)
         .callback(move |query| {
-            let _ = query.reply(ROUND_KEY_EXPR, round_hex.clone()).wait();
+            // Take the id and let the lock go before replying.
+            let current = answer.lock().unwrap().clone();
+            if let Some(round_hex) = current {
+                let _ = query.reply(ROUND_KEY_EXPR, round_hex).wait();
+            }
         })
         .await
         .unwrap_or_else(|e| fail(format!("declare the round queryable: {}", e)));
 
-    let (sender, update) = next_frame(
-        "aggregator",
-        "delta",
-        &key,
-        &round_id,
-        || deltas.recv_async(),
-        last_segment,
-        |plaintext| serde_json::from_slice::<Update>(plaintext).map_err(|e| e.to_string()),
-    )
-    .await;
-    say!("aggregator: decrypted the update from {} ({} samples)", sender, update.samples);
+    let mut global = model.initial();
+    for round in 1..=rounds {
+        let round_id =
+            match call(&session, &client, Operation::OpenRound { purpose: PURPOSE.into() }).await {
+                Answer::RoundOpened(id) => id,
+                other => fail(format!("open_round answered {:?}", other)),
+            };
+        let key = provision(&session, &client, round_id).await;
+        *open.lock().unwrap() = Some(round_id.to_string());
+        say!("aggregator: round {} open as {}, round key provisioned", round, round_id);
 
-    let global = Global { canary: CANARY.to_string(), weights: fed_avg(&[update]) };
-    let plaintext = serde_json::to_vec(&global).expect("a model always serializes");
-    session
-        .put(GLOBAL_KEY_EXPR, seal(&key, &round_id, "global", &me, &plaintext))
-        .await
-        .unwrap_or_else(|e| fail(format!("publish the global model: {}", e)));
-    say!("aggregator: published the encrypted global model");
+        let frame = seal_global(&key, &round_id, &me, &*model, round, false, &global);
+        let name = model.name();
+        let (sender, update) = while_publishing(
+            &session,
+            frame,
+            next_frame(
+                "aggregator",
+                "delta",
+                &key,
+                &round_id,
+                || deltas.recv_async(),
+                last_segment,
+                |plaintext| {
+                    let update: Update =
+                        serde_json::from_slice(plaintext).map_err(|e| e.to_string())?;
+                    if update.model != name {
+                        return Err(format!("an update of model {}", update.model));
+                    }
+                    if update.samples == 0 {
+                        return Err("an update of no samples".to_string());
+                    }
+                    model.check(&update.params)?;
+                    Ok(update)
+                },
+            ),
+        )
+        .await;
+        say!(
+            "aggregator: round {}: decrypted the update from {} ({} samples)",
+            round,
+            sender,
+            update.samples
+        );
+        global = model
+            .aggregate(&[(update.params, update.samples)])
+            .unwrap_or_else(|e| fail(format!("aggregate: {}", e)));
 
-    // Sealed like everything else, so no peer without the round key can end
-    // the round early.
-    next_frame(
-        "aggregator",
-        "done",
-        &key,
-        &round_id,
-        || done.recv_async(),
-        |key_expr| last_segment(key_expr).filter(|vm| *vm == sender),
-        |plaintext| if plaintext == b"ok" { Ok(()) } else { Err("not ok".to_string()) },
-    )
-    .await;
-    match call(&session, &client, Operation::CloseRound { round_id }).await {
-        Answer::RoundClosed(id) if id == round_id => {}
-        other => fail(format!("close_round answered {:?}", other)),
+        if round == rounds {
+            // Subscribed only now, so that nothing piles up on it in the
+            // earlier rounds. Sealed like everything else, so no peer without
+            // the round key can end the round early.
+            let done = session
+                .declare_subscriber(format!("{}/*", DONE_KEY_EXPR))
+                .with(RingChannel::new(SUBSCRIPTION_DEPTH))
+                .await
+                .unwrap_or_else(|e| fail(format!("subscribe to acknowledgements: {}", e)));
+            let frame = seal_global(&key, &round_id, &me, &*model, round, true, &global);
+            while_publishing(
+                &session,
+                frame,
+                next_frame(
+                    "aggregator",
+                    "done",
+                    &key,
+                    &round_id,
+                    || done.recv_async(),
+                    |key_expr| last_segment(key_expr).filter(|vm| *vm == sender),
+                    |plaintext| if plaintext == b"ok" { Ok(()) } else { Err("not ok".to_string()) },
+                ),
+            )
+            .await;
+            say!("aggregator: {} has the final model", sender);
+        }
+        *open.lock().unwrap() = None;
+        match call(&session, &client, Operation::CloseRound { round_id }).await {
+            Answer::RoundClosed(id) if id == round_id => {}
+            other => fail(format!("close_round answered {:?}", other)),
+        }
+        say!("aggregator: round {} closed", round);
     }
-    say!("aggregator: round {} closed", round_id);
+    say!("aggregator: done");
     let _ = session.close().await;
 }
 
-async fn edge(session: zenoh::Session, me: String, client: VmClient) {
-    // Ask the aggregator for the round until it has opened one.
+/// Asks the aggregator for its open round until it names one other than
+/// `last`, the round this edge already took part in.
+async fn next_round(session: &zenoh::Session, last: Option<RoundId>) -> RoundId {
     let deadline = tokio::time::Instant::now() + TIMEOUT;
-    let round_id = loop {
+    loop {
         let replies = session
             .get(ROUND_KEY_EXPR)
             .timeout(QUERY_TIMEOUT)
             .await
             .unwrap_or_else(|e| fail(format!("query the round: {}", e)));
-        // Keep the first id that parses: any peer may answer here too.
+        // Any peer may answer here too, with any id, so look at every reply
+        // for one that is not the round already taken part in.
         let mut found = None;
         while let Ok(reply) = replies.recv_async().await {
-            if let (None, Ok(sample)) = (found, reply.result()) {
-                found = sample.payload().try_to_string().ok().and_then(|t| parse_round_id(&t));
+            if let Ok(sample) = reply.result() {
+                let id = sample.payload().try_to_string().ok().and_then(|t| parse_round_id(&t));
+                if found.is_none() && id.is_some() && id != last {
+                    found = id;
+                }
             }
         }
         match found {
-            Some(id) => break id,
-            None if tokio::time::Instant::now() < deadline => {
+            Some(id) => return id,
+            _ if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_secs(1)).await
             }
-            None => fail("no aggregator answered with a round"),
+            _ => fail("no aggregator answered with a new round"),
         }
-    };
-    let key = provision(&session, &client, round_id).await;
-    say!("edge: joined round {}, round key provisioned", round_id);
+    }
+}
 
+async fn edge(
+    session: zenoh::Session,
+    me: String,
+    client: VmClient,
+    model: Box<dyn Model>,
+    rounds: u32,
+) {
     let globals = session
         .declare_subscriber(GLOBAL_KEY_EXPR)
+        .with(RingChannel::new(SUBSCRIPTION_DEPTH))
         .await
         .unwrap_or_else(|e| fail(format!("subscribe to the global model: {}", e)));
-    let update = edge_update();
-    let expected = fed_avg(&[edge_update()]);
-    let plaintext = serde_json::to_vec(&update).expect("an update always serializes");
-    session
-        .put(format!("{}/{}", DELTA_KEY_EXPR, me), seal(&key, &round_id, "delta", &me, &plaintext))
-        .await
-        .unwrap_or_else(|e| fail(format!("publish the update: {}", e)));
-    say!("edge: published the encrypted update");
+    let name = model.name();
+    let checked = &*model;
+    // Takes the global model of `round`, the final one if `last`.
+    let parse_global = |round: u32, last: bool| {
+        move |plaintext: &[u8]| {
+            let global: Global = serde_json::from_slice(plaintext).map_err(|e| e.to_string())?;
+            if global.model != name {
+                return Err(format!("a global model of model {}", global.model));
+            }
+            if global.round != round || global.last != last {
+                return Err(format!(
+                    "round {} (last {}), not the one awaited",
+                    global.round, global.last
+                ));
+            }
+            checked.check(&global.params)?;
+            Ok(global)
+        }
+    };
 
-    let (_, global) = next_frame(
-        "edge",
-        "global",
-        &key,
-        &round_id,
-        || globals.recv_async(),
-        |_| Some("aggregator".to_string()),
-        |plaintext| serde_json::from_slice::<Global>(plaintext).map_err(|e| e.to_string()),
-    )
-    .await;
-    let close = global.weights.len() == expected.len()
-        && global.weights.iter().zip(&expected).all(|(a, b)| (a - b).abs() < 1e-6);
-    if !close {
-        fail(format!("the global model is {:?}, expected {:?}", global.weights, expected));
+    let mut last = None;
+    for round in 1..=rounds {
+        let round_id = next_round(&session, last).await;
+        last = Some(round_id);
+        let key = provision(&session, &client, round_id).await;
+        say!("edge: joined round {} as {}, round key provisioned", round, round_id);
+
+        let (_, global) = next_frame(
+            "edge",
+            "global",
+            &key,
+            &round_id,
+            || globals.recv_async(),
+            |_| Some("aggregator".to_string()),
+            parse_global(round, false),
+        )
+        .await;
+        let loss =
+            model.evaluate(&global.params).unwrap_or_else(|e| fail(format!("evaluate: {}", e)));
+        say!("edge: round {} loss {:e}", round, loss);
+
+        let (params, samples) =
+            model.train(&global.params).unwrap_or_else(|e| fail(format!("train: {}", e)));
+        let update =
+            Update { canary: CANARY.to_string(), model: name.to_string(), samples, params };
+        let plaintext = serde_json::to_vec(&update).expect("an update always serializes");
+        session
+            .put(format!("{}/{}", DELTA_KEY_EXPR, me), seal(&key, &round_id, "delta", &me, &plaintext))
+            // Sent once, so it waits for room rather than being dropped.
+            .congestion_control(CongestionControl::Block)
+            .await
+            .unwrap_or_else(|e| fail(format!("publish the update: {}", e)));
+        say!("edge: round {}: published the encrypted update", round);
+
+        if round == rounds {
+            let (_, last_global) = next_frame(
+                "edge",
+                "global",
+                &key,
+                &round_id,
+                || globals.recv_async(),
+                |_| Some("aggregator".to_string()),
+                parse_global(round, true),
+            )
+            .await;
+            let loss = model
+                .evaluate(&last_global.params)
+                .unwrap_or_else(|e| fail(format!("evaluate: {}", e)));
+            say!("edge: final loss {:e}", loss);
+            session
+                .put(format!("{}/{}", DONE_KEY_EXPR, me), seal(&key, &round_id, "done", &me, b"ok"))
+                .congestion_control(CongestionControl::Block)
+                .await
+                .unwrap_or_else(|e| fail(format!("acknowledge: {}", e)));
+        }
     }
-    say!("edge: decrypted and verified the global model");
-    session
-        .put(format!("{}/{}", DONE_KEY_EXPR, me), seal(&key, &round_id, "done", &me, b"ok"))
-        .await
-        .unwrap_or_else(|e| fail(format!("acknowledge: {}", e)));
     say!("edge: done");
     // Let the acknowledgement leave before the session goes.
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -487,9 +647,14 @@ async fn main() {
         .unwrap_or_else(|e| fail(format!("open a session to the host: {}", e)));
     say!("{}: session open as zenoh id {}", args.role, session.zid());
 
+    let model = fl_model::by_name(&args.model)
+        .unwrap_or_else(|| fail(format!("unknown model {}", args.model)));
+    if args.rounds == 0 {
+        fail("--rounds must be at least 1");
+    }
     match args.role.as_str() {
-        "aggregator" => aggregator(session, me, client).await,
-        "edge" => edge(session, me, client).await,
+        "aggregator" => aggregator(session, me, client, model, args.rounds).await,
+        "edge" => edge(session, me, client, model, args.rounds).await,
         other => fail(format!("unknown role {}", other)),
     }
 }

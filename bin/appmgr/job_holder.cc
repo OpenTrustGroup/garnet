@@ -133,7 +133,7 @@ bool need_svc(const char* url) {
       strcmp(url, "file://guest_manager") == 0 ||
       strcmp(url, "file://nbl_activity_lifecycle_srv") == 0)
     return true;
-
+  if (OTG_VENUS_CI && strcmp(url, "file://key_manager") == 0) return true;
   return false;
 }
 

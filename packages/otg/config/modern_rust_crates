@@ -8,7 +8,8 @@
         "fuchsia_component_servicefs_runtime_surface_package": "//garnet/bin/rust_smoke:fuchsia_component_servicefs_runtime_surface_package",
         "fuchsia_component_test_package": "//garnet/lib/rust/crates/shim/fuchsia_component:fuchsia_component_test_package",
         "fuchsia_runtime_test_package": "//garnet/lib/rust/crates/shim/fuchsia_runtime:fuchsia_runtime_test_package",
-        "fuchsia_syslog_test_package": "//garnet/lib/rust/crates/shim/fuchsia_syslog:fuchsia_syslog_test_package"
+        "fuchsia_syslog_test_package": "//garnet/lib/rust/crates/shim/fuchsia_syslog:fuchsia_syslog_test_package",
+        "key_manager_test_package": "//garnet/lib/rust/crates/key_manager:key_manager_test_package"
     },
     "labels": [
         "//garnet/lib/modern_fidl:modern_fidl_tools",

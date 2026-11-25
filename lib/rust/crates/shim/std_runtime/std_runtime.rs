@@ -31,7 +31,7 @@ pub static mut __llvm_profile_counter_bias: isize = 0;
 
 // LLVM source-based coverage. The profile runtime creates a VMO from a startup
 // constructor and publishes it to the loader's data sink, issuing modern zircon
-// syscalls to do it, so shim the one this kernel spells differently and rename
+// syscalls to do it, so shim the ones this kernel spells differently and rename
 // each published VMO so per-process profiles do not collide. Wired via
 // -Wl,--wrap in build/config/rust:coverage.
 //
@@ -69,10 +69,88 @@ pub unsafe extern "C" fn __wrap__zx_vmo_create(
     real_zx_vmo_create(size, 0, out)
 }
 
-// zx_vmar_map needs no shim: this kernel already takes the modern argument
-// order (vmar, map_flags, vmar_offset, vmo, vmo_offset, len, out), and its
-// ZX_VM_FLAG_PERM_{READ,WRITE} bits are what the modern ZX_VM_PERM_{READ,WRITE}
-// names alias in types.h.
+// The runtime maps that VMO with the modern zx_vmar_map argument order
+// (vmar, options, vmar_offset, vmo, vmo_offset, len, out), with only
+// ZX_VM_PERM_READ | ZX_VM_PERM_WRITE (InstrProfilingPlatformFuchsia.c).
+// Nebula's zircon takes that order, and its ZX_VM_FLAG_PERM_{READ,WRITE} bits
+// are what those modern names alias in types.h, so there the call passes
+// through unchanged. NORA's zircon takes the flags after the length, as
+// otg-dev's 2018 kernel does: unchanged, the vmo handle would arrive as the
+// offset, the map would fail with ZX_ERR_BAD_HANDLE and the runtime would give
+// up before it publishes the VMO, so no process would write a profile. There
+// the arguments are reordered; the two perm bits are the same, and any other
+// option is refused with ZX_ERR_INVALID_ARGS, the code upstream's
+// sys_vmar_map returns for an option it does not know, rather than passed on
+// as some other 2018 flag. The zircon shim crate reorders the same way for Rust callers
+// (fuchsia_zircon_sys's zx_vmar_map under zircon_nora), passing its options
+// through.
+//
+// --wrap takes every _zx_vmar_map reference in the link. On NORA, C and C++
+// built against <zircon/syscalls/nebula.h> or the legacy zx library call
+// _zx_vmar_map in this kernel's order already, so a Rust test that links such
+// an object would have its maps reordered twice in a coverage build. No Rust
+// test does today; see build/config/rust/rust_coverage.md.
+#[cfg(rust_coverage)]
+extern "C" {
+    #[cfg(not(zircon_nora))]
+    #[link_name = "__real__zx_vmar_map"]
+    fn real_zx_vmar_map(
+        vmar: ZxHandle,
+        options: u32,
+        vmar_offset: usize,
+        vmo: ZxHandle,
+        vmo_offset: u64,
+        len: usize,
+        mapped_addr: *mut usize,
+    ) -> ZxStatus;
+    #[cfg(zircon_nora)]
+    #[link_name = "__real__zx_vmar_map"]
+    fn real_zx_vmar_map(
+        vmar: ZxHandle,
+        vmar_offset: usize,
+        vmo: ZxHandle,
+        vmo_offset: u64,
+        len: usize,
+        map_flags: u32,
+        mapped_addr: *mut usize,
+    ) -> ZxStatus;
+}
+
+#[cfg(all(rust_coverage, zircon_nora))]
+const ZX_VM_PERM_READ: u32 = 1 << 0;
+#[cfg(all(rust_coverage, zircon_nora))]
+const ZX_VM_PERM_WRITE: u32 = 1 << 1;
+
+#[cfg(all(rust_coverage, not(zircon_nora)))]
+#[no_mangle]
+pub unsafe extern "C" fn __wrap__zx_vmar_map(
+    vmar: ZxHandle,
+    options: u32,
+    vmar_offset: usize,
+    vmo: ZxHandle,
+    vmo_offset: u64,
+    len: usize,
+    mapped_addr: *mut usize,
+) -> ZxStatus {
+    real_zx_vmar_map(vmar, options, vmar_offset, vmo, vmo_offset, len, mapped_addr)
+}
+
+#[cfg(all(rust_coverage, zircon_nora))]
+#[no_mangle]
+pub unsafe extern "C" fn __wrap__zx_vmar_map(
+    vmar: ZxHandle,
+    options: u32,
+    vmar_offset: usize,
+    vmo: ZxHandle,
+    vmo_offset: u64,
+    len: usize,
+    mapped_addr: *mut usize,
+) -> ZxStatus {
+    if options & !(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE) != 0 {
+        return ZX_ERR_INVALID_ARGS;
+    }
+    real_zx_vmar_map(vmar, vmar_offset, vmo, vmo_offset, len, options, mapped_addr)
+}
 
 // The runtime names its profile VMO by module signature, identical across every
 // process, so a loader that does file the sink would collide them into a single

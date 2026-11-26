@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/otg/config.gni")
+import("//build/grt/config.gni")
 import("//garnet/bin/guest/buildtools/romfs_image.gni")
 import("//garnet/bin/guest/guest.gni")
 import("//garnet/bin/key_manager/dev_keys.gni")
@@ -44,10 +44,10 @@ action("gen_qemu_tbox_test_dtb") {
 # guest toolchain, so each binary comes from that toolchain's output directory
 # rather than this one.
 #
-# Only the verification venue builds them.  The image is around 20 MB and
-# every other venue's guest would carry it without ever mounting it; Fxfs is
-# behind the same gate.
-if (otg_verification_venue) {
+# Only the venus-ci verification venue builds them.  The image is around 20 MB
+# and every other venue's guest would carry it without ever mounting it; this
+# gate is the same one the /features devicetree and Fxfs are behind.
+if (zircon_project == "venus-ci") {
   test_utils_romfs_image = "$target_out_dir/test_utils.romfs"
 
   virtio_vsock_test_util_label =
@@ -111,7 +111,7 @@ package("sos") {
   # The utilities travel with the vmm rather than in the guest's rootfs, so the
   # rootfs stays the one the product ships and the vmm reaches the image at
   # /pkg/data -- its own package -- when tbox_test.lua names it.
-  if (otg_verification_venue) {
+  if (zircon_project == "venus-ci") {
     deps += [ ":test_utils" ]
     resources += [
       {

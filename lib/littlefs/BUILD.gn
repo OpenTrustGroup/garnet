@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
-import("//build/otg/config.gni")  # otg_verification_venue
+import("//build/grt/config.gni")  # zircon_project
 
-# The dev line (the verification venue) builds the server for read speed: a
-# block cache with read-ahead and block sizes up to 1 MiB, from the
-# superblock. The production line (venus-hee) builds it as it ships.
-# LittleFs's members depend on the define, so it is a public config.
+# The dev line (venus-ci) builds the server for read speed: a block cache with
+# read-ahead and block sizes up to 1 MiB, from the superblock. The production
+# line (venus-hee) builds it as it ships. LittleFs's members depend on the
+# define, so it is a public config.
 config("littlefs_server_config") {
-  if (otg_verification_venue) {
+  if (zircon_project == "venus-ci") {
     defines = [ "LITTLEFS_FAST_READ" ]
   }
 }

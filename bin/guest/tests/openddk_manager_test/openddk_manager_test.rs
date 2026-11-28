@@ -22,14 +22,14 @@ use anyhow::{anyhow, Error};
 use fuchsia_async as fasync;
 use guest_test::openddk_manager::OpenDdkGuestManager;
 
-/// The tbox guest, the one entry the CI guest table carries.
-const CONFIGURED_VMID: i8 = 1;
+/// The tbox guest, which the CI guest table puts in the SOS slot.
+const CONFIGURED_VMID: i8 = -1;
 
 /// A vmid the CI table does not carry. It is negative because a vmid is a
 /// signed byte on the wire and an unsigned one in the manager's table lookup,
 /// so a client that widened it wrongly would ask about some other guest
 /// entirely rather than about none.
-const UNCONFIGURED_NEGATIVE_VMID: i8 = -1;
+const UNCONFIGURED_NEGATIVE_VMID: i8 = -2;
 
 /// A vmid no configuration carries, used to ask the manager for a guest that
 /// does not exist.

@@ -8,9 +8,16 @@
 # is left out of this table rather than configured and ignored. The guest tests
 # launch the guest they want, which is why tbox runs the test configuration
 # beside the production one.
+#
+# tbox takes the SOS slot, user vmid -1, the one the left-out SOS would have:
+# a guest there hosts user VMs as an SOS does, which the crosvm tests need
+# (the vmm gives a guest in the TBox slot no GpuPing service, without which a
+# user VM's vmm cannot start). It needs the venus-ci QEMU features' wdt-sink:
+# without it the SOS slot's guest needs the platform watchdog, which QEMU
+# does not have.
 
 guest_configs {
-  vmid: 1,
+  vmid: -1,
   name: "tbox",
   default_cfg: "tbox_test.lua",
   bootloader: "tbox_test_bootloader.pb.txt",

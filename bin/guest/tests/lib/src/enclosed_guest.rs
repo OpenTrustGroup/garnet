@@ -35,9 +35,10 @@ const OPENDDK_GUEST_CID: u32 = 10;
 ///
 /// The hypervisor knows exactly three guests -- it maps a user vmid onto
 /// `Guest::VMID_SOS`, `VMID_ALPS` or `VMID_TBOX` and indexes arrays of
-/// `MAX_VM_NUM` by the result. SOS is not used here: it has a boot problem of
-/// its own, and the CI guest table does not start it.
-const OPENDDK_LINUX_VMID: i8 = 1;
+/// `MAX_VM_NUM` by the result. tbox runs in the SOS slot, user vmid -1: a
+/// guest there can host user VMs as an SOS does (the crosvm tests), and
+/// nothing else in the CI image takes that slot.
+const OPENDDK_LINUX_VMID: i8 = -1;
 
 /// The second guest table entry the Linux guest tests use: `tbox2`, which runs
 /// the same test configuration as `tbox` in a reserved memory region of its own,

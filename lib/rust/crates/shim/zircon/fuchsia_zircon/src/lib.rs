@@ -857,10 +857,18 @@ impl Channel {
     /// available, reading it into `buf`.
     ///
     /// The 2018 kernel has no `zx_channel_call_etc` (handle-with-rights) syscall,
-    /// so this uses the plain `zx_channel_call`, which assigns a transaction id
-    /// to the outgoing message and delivers only the reply with the matching id
-    /// (leaving unrelated messages, such as events, queued). Outgoing handle
-    /// rights metadata is dropped, and read handles are returned without rights.
+    /// so this uses the plain `zx_channel_call`, which delivers only the reply
+    /// whose transaction id matches the outgoing message's (leaving unrelated
+    /// messages, such as events, queued). Outgoing handle rights metadata is
+    /// dropped, and read handles are returned without rights.
+    ///
+    /// Modern Fuchsia's kernel assigns the transaction id, and the FIDL
+    /// runtime's synchronous client sends zero for it to fill in. Nebula's
+    /// release kernel takes the id as the message carries it, as its own C
+    /// callers (fdio's zxrio) expect, so a zero would be matched as zero:
+    /// this assigns one, from the range modern kernels use for it (high bit
+    /// set), which ids userspace picks for channel_write (1 to 0x7FFFFFFF)
+    /// never collide with. A kernel that assigns the id overwrites it.
     pub fn call_etc(
         &self,
         deadline: Time,
@@ -872,6 +880,15 @@ impl Channel {
             || handle_dispositions.len() > sys::ZX_CHANNEL_MAX_MSG_HANDLES as usize
         {
             return Err(Status::OUT_OF_RANGE);
+        }
+        // A message too short to carry a transaction id cannot be matched to
+        // its reply, as modern kernels also refuse it.
+        if bytes.len() < mem::size_of::<u32>() {
+            return Err(Status::INVALID_ARGS);
+        }
+        let mut wr_bytes = bytes.to_vec();
+        if wr_bytes[..4] == [0, 0, 0, 0] {
+            wr_bytes[..4].copy_from_slice(&next_call_txid().to_le_bytes());
         }
         let mut wr_handles = Vec::with_capacity(handle_dispositions.len());
         for handle_disposition in handle_dispositions.iter_mut() {
@@ -896,11 +913,11 @@ impl Channel {
             [0 as sys::zx_handle_t; sys::ZX_CHANNEL_MAX_MSG_HANDLES as usize];
 
         let args = sys::zx_channel_call_args_t {
-            wr_bytes: bytes.as_ptr(),
+            wr_bytes: wr_bytes.as_ptr(),
             wr_handles: wr_handles.as_ptr(),
             rd_bytes: rd_bytes.as_mut_ptr(),
             rd_handles: rd_raw_handles.as_mut_ptr(),
-            wr_num_bytes: bytes.len() as u32,
+            wr_num_bytes: wr_bytes.len() as u32,
             wr_num_handles: wr_handles.len() as u32,
             rd_num_bytes: rd_bytes.len() as u32,
             rd_num_handles: rd_raw_handles.len() as u32,
@@ -1936,6 +1953,14 @@ pub fn system_get_num_cpus() -> u32 {
 
 pub mod prelude {
     pub use crate::DurationNum;
+}
+
+// The transaction ids Channel::call_etc assigns: the high bit set, as modern
+// kernels assign them, and never zero.
+fn next_call_txid() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    (NEXT.fetch_add(1, Ordering::Relaxed) & 0x7FFF_FFFF) | 0x8000_0000
 }
 
 pub fn ok(raw: sys::zx_status_t) -> Result<(), Status> {

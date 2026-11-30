@@ -2,8 +2,6 @@
 
 pub use fuchsia_zircon_types::*;
 
-pub const ZX_INFO_VMO: zx_object_info_topic_t = 22;
-pub const ZX_INFO_STREAM: zx_object_info_topic_t = 26;
 pub const ZX_OBJ_TYPE_NONE: zx_obj_type_t = 0;
 pub const ZX_OBJ_TYPE_CHANNEL: zx_obj_type_t = 4;
 pub const ZX_OBJ_TYPE_EVENT: zx_obj_type_t = 5;
@@ -11,18 +9,10 @@ pub const ZX_OBJ_TYPE_SOCKET: zx_obj_type_t = 14;
 // zx-abi: kernel name ZX_OBJ_TYPE_EVENT_PAIR
 pub const ZX_OBJ_TYPE_EVENTPAIR: zx_obj_type_t = 16;
 // The object type numbers below are this tree's kernel's, which differ
-// from modern Fuchsia's for log, stream and pager objects, and in NORA's
-// zircon from Nebula's for stream and pager objects.
+// from modern Fuchsia's for log objects. Nebula's release kernel has no
+// stream or pager objects.
 pub const ZX_OBJ_TYPE_LOG: zx_obj_type_t = 12;
 pub const ZX_OBJ_TYPE_GUEST: zx_obj_type_t = 20;
-#[cfg(not(zircon_nora))]
-pub const ZX_OBJ_TYPE_STREAM: zx_obj_type_t = 34;
-#[cfg(not(zircon_nora))]
-pub const ZX_OBJ_TYPE_PAGER: zx_obj_type_t = 33;
-#[cfg(zircon_nora)]
-pub const ZX_OBJ_TYPE_STREAM: zx_obj_type_t = 29;
-#[cfg(zircon_nora)]
-pub const ZX_OBJ_TYPE_PAGER: zx_obj_type_t = 28;
 
 pub const ZX_CHANNEL_MAX_MSG_BYTES: u32 = 65536;
 pub const ZX_CHANNEL_MAX_MSG_HANDLES: u32 = 64;
@@ -49,10 +39,9 @@ pub const ZX_DEFAULT_CHANNEL_RIGHTS: zx_rights_t =
         ZX_RIGHT_SIGNAL | ZX_RIGHT_SIGNAL_PEER | ZX_RIGHT_GET_PROPERTY |
         ZX_RIGHT_SET_PROPERTY;
 
+// Nebula's release kernel has no option for it: any VMO can be resized.
+// zx-abi: translated by fuchsia_zircon::Vmo::create_with_opts
 pub const ZX_VMO_RESIZABLE: u32 = 1 << 1;
-// These match the ZX_INFO_VMO_* flag bits now populated by the 2018 kernel's
-// ZX_INFO_VMO topic (see zircon/system/public/zircon/syscalls/object.h).
-pub const ZX_INFO_VMO_PAGER_BACKED: u32 = 1 << 5;
 pub const ZX_VMO_CLONE_COPY_ON_WRITE: u32 = 1;
 // Vmo::create_child copies a snapshot child itself and drops the options this
 // kernel's zx_vmo_clone lacks; Vmo::op_range writes zeroes for ZERO.
@@ -68,7 +57,6 @@ pub const ZX_VMO_CHILD_SLICE: u32 = 0;
 pub const ZX_VMO_CHILD_NO_WRITE: u32 = 0;
 // zx-abi: translated by fuchsia_zircon::Vmo::op_range
 pub const ZX_VMO_OP_ZERO: u32 = 0;
-pub const ZX_VMO_OP_DONT_NEED: u32 = 11;
 pub const ZX_WAIT_ASYNC_ONCE: u32 = 0;
 pub const ZX_WAIT_ASYNC_REPEATING: u32 = 1;
 pub const ZX_FIFO_READABLE: zx_signals_t = ZX_OBJECT_READABLE;
@@ -82,43 +70,6 @@ pub const ZX_PROP_SOCKET_RX_BUF_MAX: u32 = 8;
 pub const ZX_PROP_SOCKET_RX_BUF_SIZE: u32 = 9;
 pub const ZX_PROP_SOCKET_TX_BUF_MAX: u32 = 10;
 pub const ZX_PROP_SOCKET_TX_BUF_SIZE: u32 = 11;
-pub const ZX_STREAM_MODE_READ: u32 = 1 << 0;
-pub const ZX_STREAM_MODE_WRITE: u32 = 1 << 1;
-pub const ZX_STREAM_APPEND: u32 = 1 << 0;
-pub const ZX_STREAM_SEEK_ORIGIN_START: zx_stream_seek_origin_t = 0;
-pub const ZX_STREAM_SEEK_ORIGIN_CURRENT: zx_stream_seek_origin_t = 1;
-pub const ZX_STREAM_SEEK_ORIGIN_END: zx_stream_seek_origin_t = 2;
-
-#[repr(C)]
-#[derive(Default, Debug, Copy, Clone, Eq, PartialEq)]
-pub struct zx_info_vmo_t {
-    pub koid: zx_koid_t,
-    pub name: [u8; ZX_MAX_NAME_LEN],
-    pub size_bytes: u64,
-    pub parent_koid: zx_koid_t,
-    pub num_children: usize,
-    pub num_mappings: usize,
-    pub share_count: usize,
-    pub flags: u32,
-    pub committed_bytes: u64,
-    pub handle_rights: zx_rights_t,
-}
-
-#[repr(C)]
-#[derive(Default, Debug, Copy, Clone, Eq, PartialEq)]
-pub struct zx_info_stream_t {
-    pub options: u32,
-    pub padding1: [u8; 4],
-    pub seek: zx_off_t,
-    pub content_size: u64,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct zx_iovec_t {
-    pub buffer: *const u8,
-    pub capacity: usize,
-}
 
 // zx-abi: translated by fuchsia_zircon::HandleDisposition::into_raw
 #[repr(C)]
@@ -191,27 +142,6 @@ pub struct zx_packet_guest_io_t {
     pub reserved0: u64,
     pub reserved1: u64,
     pub reserved2: u64,
-}
-
-#[repr(u16)]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub enum zx_page_request_command_t {
-    ZX_PAGER_VMO_READ = 1,
-    ZX_PAGER_VMO_DIRTY = 2,
-    ZX_PAGER_VMO_COMPLETE = 3,
-    #[doc(hidden)]
-    __Nonexhaustive,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct zx_packet_page_request_t {
-    pub command: zx_page_request_command_t,
-    pub flags: u16,
-    pub reserved0: u32,
-    pub offset: u64,
-    pub length: u64,
-    pub reserved1: u64,
 }
 
 #[repr(C)]
@@ -386,32 +316,6 @@ extern "C" {
         deadline: zx_time_t,
         observed: *mut zx_signals_t,
     ) -> zx_status_t;
-    pub fn zx_pager_create(options: u32, out: *mut zx_handle_t) -> zx_status_t;
-    pub fn zx_pager_create_vmo(
-        pager: zx_handle_t,
-        options: u32,
-        port: zx_handle_t,
-        key: u64,
-        size: u64,
-        out: *mut zx_handle_t,
-    ) -> zx_status_t;
-    pub fn zx_pager_detach_vmo(pager: zx_handle_t, vmo: zx_handle_t) -> zx_status_t;
-    pub fn zx_pager_op_range(
-        pager: zx_handle_t,
-        op: u32,
-        pager_vmo: zx_handle_t,
-        offset: u64,
-        length: u64,
-        data: u64,
-    ) -> zx_status_t;
-    pub fn zx_pager_supply_pages(
-        pager: zx_handle_t,
-        pager_vmo: zx_handle_t,
-        offset: u64,
-        length: u64,
-        aux_vmo: zx_handle_t,
-        aux_offset: u64,
-    ) -> zx_status_t;
     pub fn zx_port_create(options: u32, out: *mut zx_handle_t) -> zx_status_t;
     pub fn zx_port_queue(
         handle: zx_handle_t,
@@ -441,48 +345,6 @@ extern "C" {
         options: u32,
         buffer: *const u8,
         buffer_size: usize,
-        actual: *mut usize,
-    ) -> zx_status_t;
-    pub fn zx_stream_create(
-        options: u32,
-        vmo: zx_handle_t,
-        seek: zx_off_t,
-        out: *mut zx_handle_t,
-    ) -> zx_status_t;
-    pub fn zx_stream_readv(
-        handle: zx_handle_t,
-        options: u32,
-        vector: *const zx_iovec_t,
-        vector_count: usize,
-        actual: *mut usize,
-    ) -> zx_status_t;
-    pub fn zx_stream_readv_at(
-        handle: zx_handle_t,
-        options: u32,
-        offset: zx_off_t,
-        vector: *const zx_iovec_t,
-        vector_count: usize,
-        actual: *mut usize,
-    ) -> zx_status_t;
-    pub fn zx_stream_seek(
-        handle: zx_handle_t,
-        whence: zx_stream_seek_origin_t,
-        offset: i64,
-        out_seek: *mut zx_off_t,
-    ) -> zx_status_t;
-    pub fn zx_stream_writev(
-        handle: zx_handle_t,
-        options: u32,
-        vector: *const zx_iovec_t,
-        vector_count: usize,
-        actual: *mut usize,
-    ) -> zx_status_t;
-    pub fn zx_stream_writev_at(
-        handle: zx_handle_t,
-        options: u32,
-        offset: zx_off_t,
-        vector: *const zx_iovec_t,
-        vector_count: usize,
         actual: *mut usize,
     ) -> zx_status_t;
     pub fn zx_system_get_num_cpus() -> u32;

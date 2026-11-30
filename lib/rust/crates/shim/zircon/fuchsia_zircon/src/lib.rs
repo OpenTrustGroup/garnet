@@ -445,51 +445,6 @@ impl HandleInfo {
     }
 }
 
-pub fn object_get_info_vmo(handle: HandleRef<'_>) -> Result<VmoInfo, Status> {
-    let mut info = sys::zx_info_vmo_t::default();
-    let mut actual = 0;
-    let mut avail = 0;
-    let status = unsafe {
-        // zx-abi: passes fuchsia_zircon_sys::zx_info_vmo_t
-        sys::zx_object_get_info(
-            handle.raw_handle(),
-            sys::ZX_INFO_VMO,
-            &mut info as *mut sys::zx_info_vmo_t as *mut u8,
-            mem::size_of::<sys::zx_info_vmo_t>(),
-            &mut actual,
-            &mut avail,
-        )
-    };
-    ok(status).map(|()| VmoInfo::from(info))
-}
-
-pub fn object_get_vmo_content_size(handle: HandleRef<'_>) -> Result<u64, Status> {
-    let mut content_size = 0u64;
-    let status = unsafe {
-        // zx-abi: passes bytes
-        sys::zx_object_get_property(
-            handle.raw_handle(),
-            sys::ZX_PROP_VMO_CONTENT_SIZE,
-            &mut content_size as *mut u64 as *mut u8,
-            mem::size_of::<u64>(),
-        )
-    };
-    ok(status).map(|()| content_size)
-}
-
-pub fn object_set_vmo_content_size(handle: HandleRef<'_>, content_size: &u64) -> Result<(), Status> {
-    let status = unsafe {
-        // zx-abi: passes bytes
-        sys::zx_object_set_property(
-            handle.raw_handle(),
-            sys::ZX_PROP_VMO_CONTENT_SIZE,
-            content_size as *const u64 as *const u8,
-            mem::size_of::<u64>(),
-        )
-    };
-    ok(status)
-}
-
 static VMO_CONTENT_SIZE_SHIM: Mutex<Vec<(sys::zx_koid_t, u64)>> = Mutex::new(Vec::new());
 
 fn handle_koid(handle: HandleRef<'_>) -> Result<sys::zx_koid_t, Status> {
@@ -543,8 +498,11 @@ impl ObjectType {
     pub const JOB: ObjectType = ObjectType(sys::ZX_OBJ_TYPE_JOB);
     pub const FIFO: ObjectType = ObjectType(sys::ZX_OBJ_TYPE_FIFO);
     pub const PORT: ObjectType = ObjectType(sys::ZX_OBJ_TYPE_PORT);
-    pub const PAGER: ObjectType = ObjectType(sys::ZX_OBJ_TYPE_PAGER);
-    pub const STREAM: ObjectType = ObjectType(sys::ZX_OBJ_TYPE_STREAM);
+    // Nebula's release kernel has no pager or stream objects. FIDL's handle
+    // table still names the types (fuchsia.io carries stream handles), so they
+    // keep modern Fuchsia's numbers, which no object here ever reports.
+    pub const PAGER: ObjectType = ObjectType(33);
+    pub const STREAM: ObjectType = ObjectType(34);
 
     pub fn into_raw(self) -> sys::zx_obj_type_t {
         self.0
@@ -1284,219 +1242,10 @@ impl Default for SocketOpts {
     }
 }
 
-zircon_flags! {
-    pub struct StreamOptions: u32 {
-        const MODE_READ = sys::ZX_STREAM_MODE_READ;
-        const MODE_WRITE = sys::ZX_STREAM_MODE_WRITE;
-    }
-}
-
-zircon_flags! {
-    pub struct StreamReadOptions: u32 {
-        const _RESERVED = 0;
-    }
-}
-
-zircon_flags! {
-    pub struct StreamWriteOptions: u32 {
-        const APPEND = sys::ZX_STREAM_APPEND;
-    }
-}
-
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub enum StreamSeekOrigin {
-    Start,
-    Current,
-    End,
-}
-
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct StreamInfo {
-    pub options: StreamOptions,
-    pub seek: u64,
-    pub content_size: u64,
-}
-
-impl From<sys::zx_info_stream_t> for StreamInfo {
-    fn from(info: sys::zx_info_stream_t) -> StreamInfo {
-        StreamInfo {
-            options: StreamOptions::from_bits_truncate(info.options),
-            seek: info.seek,
-            content_size: info.content_size,
-        }
-    }
-}
-
-impl Stream {
-    pub fn create(options: StreamOptions, vmo: &Vmo, offset: u64) -> Result<Stream, Status> {
-        let mut handle = 0;
-        let status =
-            unsafe { sys::zx_stream_create(options.bits(), vmo.raw_handle(), offset, &mut handle) };
-        ok(status).map(|()| Stream::from(unsafe { Handle::from_raw(handle) }))
-    }
-
-    pub fn readv(
-        &self,
-        options: StreamReadOptions,
-        buffers: &[&mut [u8]],
-    ) -> Result<usize, Status> {
-        let iovec: Vec<_> = buffers
-            .iter()
-            .map(|buffer| sys::zx_iovec_t { buffer: buffer.as_ptr(), capacity: buffer.len() })
-            .collect();
-        let mut actual = 0;
-        let status = unsafe {
-            // zx-abi: passes fuchsia_zircon_sys::zx_iovec_t
-            sys::zx_stream_readv(
-                self.raw_handle(),
-                options.bits(),
-                iovec.as_ptr(),
-                iovec.len(),
-                &mut actual,
-            )
-        };
-        ok(status).map(|()| actual)
-    }
-
-    pub fn readv_at(
-        &self,
-        options: StreamReadOptions,
-        offset: u64,
-        buffers: &[&mut [u8]],
-    ) -> Result<usize, Status> {
-        let iovec: Vec<_> = buffers
-            .iter()
-            .map(|buffer| sys::zx_iovec_t { buffer: buffer.as_ptr(), capacity: buffer.len() })
-            .collect();
-        let mut actual = 0;
-        let status = unsafe {
-            // zx-abi: passes fuchsia_zircon_sys::zx_iovec_t
-            sys::zx_stream_readv_at(
-                self.raw_handle(),
-                options.bits(),
-                offset,
-                iovec.as_ptr(),
-                iovec.len(),
-                &mut actual,
-            )
-        };
-        ok(status).map(|()| actual)
-    }
-
-    pub fn writev(&self, options: StreamWriteOptions, buffers: &[&[u8]]) -> Result<usize, Status> {
-        let iovec: Vec<_> = buffers
-            .iter()
-            .map(|buffer| sys::zx_iovec_t { buffer: buffer.as_ptr(), capacity: buffer.len() })
-            .collect();
-        let mut actual = 0;
-        let status = unsafe {
-            // zx-abi: passes fuchsia_zircon_sys::zx_iovec_t
-            sys::zx_stream_writev(
-                self.raw_handle(),
-                options.bits(),
-                iovec.as_ptr(),
-                iovec.len(),
-                &mut actual,
-            )
-        };
-        ok(status).map(|()| actual)
-    }
-
-    pub fn writev_at(
-        &self,
-        options: StreamWriteOptions,
-        offset: u64,
-        buffers: &[&[u8]],
-    ) -> Result<usize, Status> {
-        let iovec: Vec<_> = buffers
-            .iter()
-            .map(|buffer| sys::zx_iovec_t { buffer: buffer.as_ptr(), capacity: buffer.len() })
-            .collect();
-        let mut actual = 0;
-        let status = unsafe {
-            // zx-abi: passes fuchsia_zircon_sys::zx_iovec_t
-            sys::zx_stream_writev_at(
-                self.raw_handle(),
-                options.bits(),
-                offset,
-                iovec.as_ptr(),
-                iovec.len(),
-                &mut actual,
-            )
-        };
-        ok(status).map(|()| actual)
-    }
-
-    pub fn seek(&self, whence: StreamSeekOrigin, offset: i64) -> Result<u64, Status> {
-        let raw_whence = match whence {
-            StreamSeekOrigin::Start => sys::ZX_STREAM_SEEK_ORIGIN_START,
-            StreamSeekOrigin::Current => sys::ZX_STREAM_SEEK_ORIGIN_CURRENT,
-            StreamSeekOrigin::End => sys::ZX_STREAM_SEEK_ORIGIN_END,
-        };
-        let mut seek = 0;
-        let status = unsafe { sys::zx_stream_seek(self.raw_handle(), raw_whence, offset, &mut seek) };
-        ok(status).map(|()| seek)
-    }
-
-    pub fn info(&self) -> Result<StreamInfo, Status> {
-        let mut info = sys::zx_info_stream_t::default();
-        let mut actual = 0;
-        let mut avail = 0;
-        let status = unsafe {
-            // zx-abi: passes fuchsia_zircon_sys::zx_info_stream_t
-            sys::zx_object_get_info(
-                self.raw_handle(),
-                sys::ZX_INFO_STREAM,
-                &mut info as *mut sys::zx_info_stream_t as *mut u8,
-                mem::size_of::<sys::zx_info_stream_t>(),
-                &mut actual,
-                &mut avail,
-            )
-        };
-        ok(status).map(|()| StreamInfo::from(info))
-    }
-}
-
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
 pub struct Vmo(Handle);
 impl_handle_based!(Vmo);
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct VmoInfo {
-    pub koid: Koid,
-    pub size_bytes: u64,
-    pub parent_koid: Koid,
-    pub num_children: usize,
-    pub num_mappings: usize,
-    pub share_count: usize,
-    pub flags: VmoInfoFlags,
-    pub committed_bytes: u64,
-    pub handle_rights: Rights,
-}
-
-impl Default for VmoInfo {
-    fn default() -> VmoInfo {
-        Self::from(sys::zx_info_vmo_t::default())
-    }
-}
-
-impl From<sys::zx_info_vmo_t> for VmoInfo {
-    fn from(info: sys::zx_info_vmo_t) -> VmoInfo {
-        VmoInfo {
-            koid: Koid::from_raw(info.koid),
-            size_bytes: info.size_bytes,
-            parent_koid: Koid::from_raw(info.parent_koid),
-            num_children: info.num_children,
-            num_mappings: info.num_mappings,
-            share_count: info.share_count,
-            flags: VmoInfoFlags::from_bits_truncate(info.flags),
-            committed_bytes: info.committed_bytes,
-            handle_rights: Rights::from_bits_truncate(info.handle_rights),
-        }
-    }
-}
 
 impl Vmo {
     pub fn create(size: u64) -> Result<Vmo, Status> {
@@ -1558,10 +1307,6 @@ impl Vmo {
         ok(status)
     }
 
-    pub fn info(&self) -> Result<VmoInfo, Status> {
-        object_get_info_vmo(self.as_handle_ref())
-    }
-
     pub fn create_child(
         &self,
         opts: VmoChildOptions,
@@ -1608,43 +1353,23 @@ impl Vmo {
         Ok(vmo)
     }
 
+    // Nebula's release kernel has no content size property
+    // (ZX_PROP_VMO_CONTENT_SIZE): the size is kept in this process.
     pub fn get_content_size(&self) -> Result<u64, Status> {
-        object_get_vmo_content_size(self.as_handle_ref()).or_else(|status| {
-            if status == Status::INVALID_ARGS || status == Status::WRONG_TYPE {
-                match get_vmo_content_size_shim(self.as_handle_ref())? {
-                    Some(content_size) => Ok(content_size),
-                    None => self.get_size(),
-                }
-            } else {
-                Err(status)
-            }
-        })
+        match get_vmo_content_size_shim(self.as_handle_ref())? {
+            Some(content_size) => Ok(content_size),
+            None => self.get_size(),
+        }
     }
 
     pub fn set_content_size(&self, content_size: &u64) -> Result<(), Status> {
-        object_set_vmo_content_size(self.as_handle_ref(), content_size).or_else(|status| {
-            if status == Status::INVALID_ARGS || status == Status::WRONG_TYPE {
-                set_vmo_content_size_shim(self.as_handle_ref(), *content_size)
-            } else {
-                Err(status)
-            }
-        })
+        set_vmo_content_size_shim(self.as_handle_ref(), *content_size)
     }
 }
 
 zircon_flags! {
     pub struct VmoOptions: u32 {
         const RESIZABLE = sys::ZX_VMO_RESIZABLE;
-    }
-}
-
-zircon_flags! {
-    // This kernel's zx_info_vmo_t never reports a resizable VMO: bit 1 of
-    // its flags is unassigned, so the flag is left out rather than always
-    // reading false.
-    pub struct VmoInfoFlags: u32 {
-        const IS_COW_CLONE = sys::ZX_INFO_VMO_IS_COW_CLONE;
-        const PAGER_BACKED = sys::ZX_INFO_VMO_PAGER_BACKED;
     }
 }
 
@@ -1680,19 +1405,13 @@ impl VmoOp {
     pub const CACHE_CLEAN: VmoOp = VmoOp(sys::ZX_VMO_OP_CACHE_CLEAN);
     pub const CACHE_CLEAN_INVALIDATE: VmoOp = VmoOp(sys::ZX_VMO_OP_CACHE_CLEAN_INVALIDATE);
     pub const ZERO: VmoOp = VmoOp(sys::ZX_VMO_OP_ZERO);
-    pub const TRY_LOCK: VmoOp = VmoOp(sys::ZX_VMO_OP_DONT_NEED);
 }
 
+// No pager objects in Nebula's release kernel: the type is only FIDL's.
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
 pub struct Pager(Handle);
 impl_handle_based!(Pager);
-
-zircon_flags! {
-    pub struct PagerOptions: u32 {
-        const _RESERVED = 0;
-    }
-}
 
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
@@ -1706,7 +1425,6 @@ pub struct Packet(sys::zx_port_packet_t);
 pub enum PacketContents {
     User(UserPacket),
     SignalOne(SignalPacket),
-    Pager(PagerPacket),
     // Guest bell trap packet; superseded by the real fuchsia_zircon.
     GuestBell(GuestBellPacket),
     #[doc(hidden)]
@@ -1718,9 +1436,6 @@ pub struct UserPacket(sys::zx_packet_user_t);
 
 #[derive(Debug, Copy, Clone)]
 pub struct SignalPacket(sys::zx_packet_signal_t);
-
-#[derive(Debug, Copy, Clone)]
-pub struct PagerPacket(sys::zx_packet_page_request_t);
 
 // Guest bell packet accessor; superseded by the real fuchsia_zircon.
 #[derive(Debug, Copy, Clone)]
@@ -1760,9 +1475,6 @@ impl Packet {
                 PacketContents::SignalOne(SignalPacket(unsafe {
                     mem::transmute_copy(&self.0.union)
                 }))
-            }
-            sys::zx_packet_type_t::ZX_PKT_TYPE_PAGE_REQUEST => {
-                PacketContents::Pager(PagerPacket(unsafe { mem::transmute_copy(&self.0.union) }))
             }
             // Guest bell trap; superseded by the real fuchsia_zircon.
             sys::zx_packet_type_t::ZX_PKT_TYPE_GUEST_BELL => {
@@ -1804,16 +1516,6 @@ impl SignalPacket {
 
     pub fn raw_packet(&self) -> &sys::zx_packet_signal_t {
         &self.0
-    }
-}
-
-impl PagerPacket {
-    pub fn command(&self) -> sys::zx_page_request_command_t {
-        self.0.command
-    }
-
-    pub fn range(&self) -> ops::Range<u64> {
-        self.0.offset..self.0.offset + self.0.length
     }
 }
 
@@ -1929,93 +1631,6 @@ impl Guest {
                 key,
             )
         })
-    }
-}
-
-pub enum PagerOp {
-    Fail(Status),
-}
-
-impl Pager {
-    pub fn create(options: PagerOptions) -> Result<Pager, Status> {
-        let mut out = 0;
-        let status = unsafe { sys::zx_pager_create(options.bits(), &mut out) };
-        ok(status)?;
-        Ok(Pager::from(unsafe { Handle::from_raw(out) }))
-    }
-
-    pub fn create_vmo(
-        &self,
-        options: VmoOptions,
-        port: &Port,
-        key: u64,
-        size: u64,
-    ) -> Result<Vmo, Status> {
-        let mut out = 0;
-        // The 2018 kernel now honors ZX_VMO_RESIZABLE for pager-backed VMOs, so pass the
-        // options through unchanged; callers (e.g. Fxfs) rely on RESIZABLE to grow and
-        // shrink file-backing VMOs.
-        let status = unsafe {
-            sys::zx_pager_create_vmo(
-                self.raw_handle(),
-                options.bits(),
-                port.raw_handle(),
-                key,
-                size,
-                &mut out,
-            )
-        };
-        ok(status)?;
-        let vmo = Vmo::from(unsafe { Handle::from_raw(out) });
-        vmo.set_content_size(&size)?;
-        Ok(vmo)
-    }
-
-    pub fn detach_vmo(&self, vmo: &Vmo) -> Result<(), Status> {
-        let status = unsafe { sys::zx_pager_detach_vmo(self.raw_handle(), vmo.raw_handle()) };
-        ok(status)
-    }
-
-    pub fn supply_pages(
-        &self,
-        vmo: &Vmo,
-        range: ops::Range<u64>,
-        aux_vmo: &Vmo,
-        aux_offset: u64,
-    ) -> Result<(), Status> {
-        let status = unsafe {
-            sys::zx_pager_supply_pages(
-                self.raw_handle(),
-                vmo.raw_handle(),
-                range.start,
-                range.end - range.start,
-                aux_vmo.raw_handle(),
-                aux_offset,
-            )
-        };
-        ok(status)
-    }
-
-    pub fn op_range(
-        &self,
-        op: PagerOp,
-        pager_vmo: &Vmo,
-        range: ops::Range<u64>,
-    ) -> Result<(), Status> {
-        let (op, data) = match op {
-            PagerOp::Fail(status) => (sys::ZX_PAGER_OP_FAIL, status.into_raw() as u64),
-        };
-        let status = unsafe {
-            sys::zx_pager_op_range(
-                self.raw_handle(),
-                op,
-                pager_vmo.raw_handle(),
-                range.start,
-                range.end - range.start,
-                data,
-            )
-        };
-        ok(status)
     }
 }
 
@@ -2296,8 +1911,9 @@ impl Time {
 }
 
 pub fn system_get_page_size() -> u32 {
-    // Uses the fixed 2018 Zircon page size without a newer syscall.
-    sys::ZX_PAGE_SIZE
+    // Nebula's release kernel has no zx_system_get_page_size (nor
+    // ZX_PAGE_SIZE): its arm64 pages are 4 KiB.
+    4096
 }
 
 /// Get the amount of physical memory on the system, in bytes.
@@ -2329,35 +1945,6 @@ pub fn ok(raw: sys::zx_status_t) -> Result<(), Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sys::zx_page_request_command_t::ZX_PAGER_VMO_READ;
-
-    #[test]
-    fn pager_packet_decoding_uses_local_abi() {
-        let page_request = sys::zx_packet_page_request_t {
-            command: ZX_PAGER_VMO_READ,
-            flags: 0,
-            reserved0: 0,
-            offset: 4096,
-            length: 8192,
-            reserved1: 0,
-        };
-        let packet = Packet(sys::zx_port_packet_t {
-            key: 42,
-            packet_type: sys::zx_packet_type_t::ZX_PKT_TYPE_PAGE_REQUEST,
-            status: sys::ZX_OK,
-            union: unsafe { mem::transmute_copy(&page_request) },
-        });
-
-        assert_eq!(packet.key(), 42);
-        match packet.contents() {
-            PacketContents::Pager(contents) => {
-                assert_eq!(contents.command(), ZX_PAGER_VMO_READ);
-                assert_eq!(contents.range(), 4096..12288);
-            }
-            _ => panic!("wrong packet type"),
-        }
-    }
-
     #[test]
     fn signal_packet_decoding_preserves_vmo_zero_children() {
         let signal = sys::zx_packet_signal_t {

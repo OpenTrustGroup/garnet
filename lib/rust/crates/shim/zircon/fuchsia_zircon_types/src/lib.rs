@@ -12,7 +12,6 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::AtomicI32;
 
 pub type zx_addr_t = usize;
-pub type zx_stream_seek_origin_t = u32;
 pub type zx_clock_t = u32;
 pub type zx_duration_t = i64;
 pub type zx_futex_t = AtomicI32;
@@ -107,11 +106,6 @@ multiconst!(u32, [
     ZX_VMO_RESIZABLE = 1 << 1;
 ]);
 
-multiconst!(u32, [
-    ZX_INFO_VMO_IS_COW_CLONE = 1 << 2;
-    ZX_INFO_VMO_PAGER_BACKED = 1 << 5;
-]);
-
 // TODO: add an alias for this type in the C headers.
 multiconst!(u32, [
     ZX_VMO_OP_COMMIT = 1;
@@ -126,12 +120,10 @@ multiconst!(u32, [
 
 // TODO: add an alias for this type in the C headers.
 multiconst!(zx_vm_option_t, [
+    // zx-abi: kernel name ZX_VM_FLAG_PERM_READ
     ZX_VM_PERM_READ             = 1 << 0;
+    // zx-abi: kernel name ZX_VM_FLAG_PERM_WRITE
     ZX_VM_PERM_WRITE            = 1 << 1;
-    ZX_VM_SPECIFIC              = 1 << 4;
-    ZX_VM_CAN_MAP_SPECIFIC      = 1 << 6;
-    ZX_VM_CAN_MAP_READ          = 1 << 7;
-    ZX_VM_CAN_MAP_WRITE         = 1 << 8;
 ]);
 
 // matches ///zircon/system/public/zircon/errors.h
@@ -299,10 +291,6 @@ multiconst!(zx_obj_type_t, [
     ZX_OBJ_TYPE_BTI                 = 24;
     ZX_OBJ_TYPE_PROFILE             = 25;
     ZX_OBJ_TYPE_PMT                 = 26;
-    #[cfg(not(zircon_nora))]
-    ZX_OBJ_TYPE_SUSPEND_TOKEN       = 35;
-    #[cfg(zircon_nora)]
-    ZX_OBJ_TYPE_SUSPEND_TOKEN       = 27;
 ]);
 
 // TODO: add an alias for this type in the C headers.
@@ -324,9 +312,6 @@ multiconst!(u32, [
 
     // Argument is the base address of the vDSO mapping (or zero), a uintptr_t.
     ZX_PROP_PROCESS_VDSO_BASE_ADDRESS = 6;
-
-    // The size of the content in a VMO, in bytes.
-    ZX_PROP_VMO_CONTENT_SIZE          = 17;
 ]);
 
 // Value for ZX_THREAD_STATE_SINGLE_STEP. The value can be 0 (not single-stepping), or 1
@@ -384,18 +369,6 @@ impl Debug for PadByte {
     }
 }
 
-multiconst!(zx_stream_seek_origin_t, [
-    ZX_STREAM_SEEK_ORIGIN_START        = 0;
-    ZX_STREAM_SEEK_ORIGIN_CURRENT      = 1;
-    ZX_STREAM_SEEK_ORIGIN_END          = 2;
-]);
-
-// Stream constants
-pub const ZX_STREAM_MODE_READ: u32 = 1 << 0;
-pub const ZX_STREAM_MODE_WRITE: u32 = 1 << 1;
-
-pub const ZX_STREAM_APPEND: u32 = 1 << 0;
-
 // Buffer size limits on the cprng syscalls
 pub const ZX_CPRNG_DRAW_MAX_LEN: usize = 256;
 pub const ZX_CPRNG_ADD_ENTROPY_MAX_LEN: usize = 256;
@@ -406,12 +379,6 @@ pub const ZX_VMO_CHILD_SNAPSHOT: u32 = 1 << 0;
 // channel write size constants
 pub const ZX_CHANNEL_MAX_MSG_HANDLES: u32 = 64;
 pub const ZX_CHANNEL_MAX_MSG_BYTES: u32 = 65536;
-
-// Page size constant
-pub const ZX_PAGE_SIZE: u32 = 4096;
-
-// Task response codes if a process is externally killed
-pub const ZX_TASK_RETCODE_EXCEPTION_KILL: i64 = -1028;
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -467,13 +434,6 @@ pub struct zx_handle_disposition_t {
     pub type_: zx_obj_type_t,
     pub rights: zx_rights_t,
     pub result: zx_status_t,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct zx_iovec_t {
-    pub buffer: *const u8,
-    pub capacity: usize,
 }
 
 pub type zx_pci_irq_swizzle_lut_t = [[[u32; 4]; 8]; 32];
@@ -565,19 +525,6 @@ pub struct zx_port_packet_t {
     pub union: [u8; 32],
 }
 
-#[repr(u16)]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub enum zx_page_request_command_t {
-    ZX_PAGER_VMO_READ = 0x0000,
-    ZX_PAGER_VMO_COMPLETE = 0x0001,
-    #[doc(hidden)]
-    __Nonexhaustive,
-}
-
-multiconst!(u32, [
-    ZX_PAGER_OP_FAIL = 1;
-]);
-
 pub type zx_excp_type_t = u32;
 
 #[cfg(not(zircon_nora))]
@@ -652,8 +599,6 @@ pub type zx_excp_policy_code_t = u32;
 #[derive(Copy, Clone)]
 pub struct zx_exception_context_t {
     pub arch: zx_exception_header_arch_t,
-    pub synth_code: zx_excp_policy_code_t,
-    pub synth_data: u32,
 }
 
 #[repr(C)]
@@ -730,9 +675,8 @@ multiconst!(zx_object_info_topic_t, [
     ZX_INFO_HANDLE_COUNT               = 19; // zx_info_handle_count_t[1]
     ZX_INFO_BTI                        = 20; // zx_info_bti_t[1]
     ZX_INFO_PROCESS_HANDLE_STATS       = 21; // zx_info_process_handle_stats_t[1]
-    // ZX_INFO_SOCKET is left out: this tree's kernel has no such topic, and
-    // 22 is its ZX_INFO_VMO, which fuchsia_zircon_sys defines.
-    ZX_INFO_STREAM                     = 26; // zx_info_stream_t[1]
+    // ZX_INFO_SOCKET, ZX_INFO_VMO and ZX_INFO_STREAM are left out: Nebula's
+    // release kernel has none of them.
 ]);
 
 // This macro takes struct-like syntax and creates another macro that can be used to create

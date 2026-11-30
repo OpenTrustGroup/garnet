@@ -134,7 +134,7 @@ mod tests {
     fn test_translate() -> Result<(), anyhow::Error> {
         let size = zx::system_get_page_size() as usize * 1024;
         let vmo = zx::Vmo::create(size as u64)?;
-        let koid = vmo.info()?.koid;
+        let koid = vmo.get_koid()?;
         let base;
 
         let get_maps = || {

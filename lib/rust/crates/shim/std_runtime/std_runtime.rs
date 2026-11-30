@@ -200,6 +200,26 @@ extern "C" {
     #[link_name = "__real_zx_futex_wait"]
     fn real_zx_futex_wait(value_ptr: *const ZxFutex, current_value: i32, deadline: ZxTime)
         -> ZxStatus;
+    #[link_name = "__real_zx_deadline_after"]
+    fn real_zx_deadline_after(nanoseconds: i64) -> ZxTime;
+    #[link_name = "__real_zx_object_wait_one"]
+    fn real_zx_object_wait_one(handle: ZxHandle, waitfor: u32, deadline: ZxTime, observed: *mut u32)
+        -> ZxStatus;
+    #[link_name = "__real_zx_object_wait_many"]
+    fn real_zx_object_wait_many(items: *mut u8, count: u32, deadline: ZxTime) -> ZxStatus;
+    #[link_name = "__real_zx_port_wait"]
+    fn real_zx_port_wait(handle: ZxHandle, deadline: ZxTime, packet: *mut u8, count: usize)
+        -> ZxStatus;
+    #[link_name = "__real_zx_channel_call"]
+    fn real_zx_channel_call(
+        handle: ZxHandle,
+        options: u32,
+        deadline: ZxTime,
+        args: *const u8,
+        actual_bytes: *mut u32,
+        actual_handles: *mut u32,
+        read_status: *mut ZxStatus,
+    ) -> ZxStatus;
     #[link_name = "__real_zx_object_get_info"]
     fn real_zx_object_get_info(
         handle: ZxHandle,
@@ -251,7 +271,90 @@ pub unsafe extern "C" fn __wrap_zx_futex_wait(
     deadline: ZxTime,
 ) -> ZxStatus {
     let _ = new_futex_owner;
-    real_zx_futex_wait(value_ptr, current_value.into_inner() as i32, deadline)
+    real_zx_futex_wait(value_ptr, current_value.into_inner() as i32, kernel_deadline(deadline))
+}
+
+// Modern Fuchsia's ZX_TIME_INFINITE is INT64_MAX, and std, the shim and the
+// FIDL runtime pass that for "no deadline". This kernel's zx_time_t is
+// unsigned and its infinity is UINT64_MAX: INT64_MAX is to it a deadline 292
+// years away, for which every wait arms, and later cancels, a real timer.
+// OTG's kernels map it in the waiting syscalls ("Treat INT64_MAX deadlines
+// as infinite": object_wait_one, object_wait_many with items, port_wait,
+// futex_wait, channel_call). Nebula's release kernel is used as it is, so
+// every Rust link wraps the same syscalls (build/rust/rustc_*.gni) and maps
+// the deadline here. Like OTG's kernels, zx_nanosleep, zx_timer_set and a
+// zero-count zx_object_wait_many keep theirs: they have no infinite path and
+// arm a timer at whatever deadline they get, so mapping would only change
+// the value that reaches the platform timer.
+// zx_abi_layout_check.py reads these definitions to accept INT64_MAX.
+const ZX_TIME_INFINITE_MODERN: ZxTime = i64::MAX;
+const ZX_TIME_INFINITE: u64 = u64::MAX;
+
+fn kernel_deadline(deadline: ZxTime) -> ZxTime {
+    if deadline == ZX_TIME_INFINITE_MODERN { ZX_TIME_INFINITE as ZxTime } else { deadline }
+}
+
+// This kernel's vDSO saturates at UINT64_MAX, not INT64_MAX, so a long
+// enough duration comes back past INT64_MAX, which a modern caller reads as a
+// time before boot. Nothing in this tree asks for one; saturate at INT64_MAX,
+// as modern Fuchsia's zx_deadline_after does, as a safeguard. OTG's kernels
+// do not, as their vDSO is the same.
+#[no_mangle]
+pub unsafe extern "C" fn __wrap_zx_deadline_after(nanoseconds: i64) -> ZxTime {
+    let deadline = real_zx_deadline_after(nanoseconds);
+    if nanoseconds > 0 && deadline < 0 { ZX_TIME_INFINITE_MODERN } else { deadline }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __wrap_zx_object_wait_one(
+    handle: ZxHandle,
+    waitfor: u32,
+    deadline: ZxTime,
+    observed: *mut u32,
+) -> ZxStatus {
+    real_zx_object_wait_one(handle, waitfor, kernel_deadline(deadline), observed)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __wrap_zx_object_wait_many(
+    items: *mut u8,
+    count: u32,
+    deadline: ZxTime,
+) -> ZxStatus {
+    // With no items the call is a sleep, which keeps its deadline (above).
+    let deadline = if count > 0 { kernel_deadline(deadline) } else { deadline };
+    real_zx_object_wait_many(items, count, deadline)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __wrap_zx_port_wait(
+    handle: ZxHandle,
+    deadline: ZxTime,
+    packet: *mut u8,
+    count: usize,
+) -> ZxStatus {
+    real_zx_port_wait(handle, kernel_deadline(deadline), packet, count)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __wrap_zx_channel_call(
+    handle: ZxHandle,
+    options: u32,
+    deadline: ZxTime,
+    args: *const u8,
+    actual_bytes: *mut u32,
+    actual_handles: *mut u32,
+    read_status: *mut ZxStatus,
+) -> ZxStatus {
+    real_zx_channel_call(
+        handle,
+        options,
+        kernel_deadline(deadline),
+        args,
+        actual_bytes,
+        actual_handles,
+        read_status,
+    )
 }
 
 #[no_mangle]

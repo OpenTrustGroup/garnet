@@ -20,11 +20,15 @@ static_library("littlefs") {
 
   public_configs = [ ":littlefs_server_config" ]
 
+  # OTG's changes, the fast read path (LITTLEFS_FAST_READ, set exactly in
+  # venus-ci) and the lookup, unmount and readdir fixes, are venus-ci's only
+  # (see //garnet/lib/venus_ci).
   sources = [
     "bcache.cpp",
     "vnode.cpp",
     "littlefs.cpp",
   ]
+  public_configs += [ "//garnet/lib/venus_ci:venue" ]
 
   public_deps = [
     "//third_party/littlefs",

@@ -7,7 +7,9 @@
 #include "lib/fxl/log_settings.h"
 
 #include <zircon/types.h>
+#if OTG_VENUS_CI
 #include <algorithm>
+#endif
 #include <threads.h>
 
 extern thread_local uint64_t g_tls_lfs_write_blks;
@@ -97,140 +99,7 @@ static int lfs_unlock(const struct lfs_config *c) __TA_RELEASE(&lfs_mutex_) {
   return 0;
 }
 
-#ifndef LITTLEFS_FAST_READ
-// Without LITTLEFS_FAST_READ (the production line, venus-hee): littlefs as
-// nebula ships it -- 4 KiB blocks, read and written one block per FIFO
-// transaction.
-
-zx_status_t LittleFs::MountAndServe(const options_t* options,
-                                    async_t* async,
-                                    zx::channel mount_channel) {
-
-  if (options->verbose) {
-    fxl::LogSettings log_settings = fxl::GetLogSettings();
-    log_settings.min_log_level = static_cast<fxl::LogSeverity>(-1);
-    fxl::SetLogSettings(log_settings);
-  }
-
-  enable_lfs_metrics = options->collect_metrics;
-
-  int ret = lfs_mount(&lfs_, &cfg_);
-  if (ret < 0) {
-    FXL_LOG(ERROR) << "failed to mount filesystem: " << ret;
-    return ZX_ERR_INTERNAL;
-  }
-
-  auto status = VnodeDir::Alloc(&root_dir_, &lfs_, fbl::String("."));
-  if (status != ZX_OK) {
-    return status;
-  }
-
-  SetReadonly(options->readonly);
-  set_async(async);
-
-  return ServeDirectory(root_dir_, fbl::move(mount_channel));
-}
-
-zx_status_t LittleFs::Format(uint32_t block_size) {
-  if (block_size != 0 && block_size != kBlockSize) {
-    FXL_LOG(ERROR) << "this littlefs formats only " << kBlockSize << "-byte blocks";
-    return ZX_ERR_NOT_SUPPORTED;
-  }
-  int ret = lfs_format(&lfs_, &cfg_);
-  if (ret < 0) {
-    FXL_LOG(ERROR) << "failed to format filesystem: " << ret;
-    return ZX_ERR_INTERNAL;
-  }
-
-  return ZX_OK;
-}
-
-zx_status_t LittleFs::Create(fbl::unique_ptr<Bcache> bc,
-                             std::unique_ptr<LittleFs>* out) {
-  auto fs = std::make_unique<LittleFs>();
-  if (!fs) {
-    return ZX_ERR_NO_MEMORY;
-  }
-
-  zx_status_t status;
-  if ((status = MappedVmo::Create(kBlockSize, "read_buffer", &fs->read_vmo_)) !=
-      ZX_OK) {
-    FXL_LOG(ERROR) << "failed to create read VMO: " << status;
-    return status;
-  }
-
-  if ((status = bc->AttachVmo(fs->read_vmo_->GetVmo(), &fs->read_vmoid_)) !=
-      ZX_OK) {
-    FXL_LOG(ERROR) << "failed to attach write VMO: " << status;
-    return status;
-  }
-
-  if ((status = MappedVmo::Create(kBlockSize, "write_buffer",
-                                  &fs->write_vmo_)) != ZX_OK) {
-    FXL_LOG(ERROR) << "failed to create write VMO: " << status;
-    return status;
-  }
-
-  if ((status = bc->AttachVmo(fs->write_vmo_->GetVmo(), &fs->write_vmoid_)) !=
-      ZX_OK) {
-    FXL_LOG(ERROR) << "failed to attach write VMO: " << status;
-    return status;
-  }
-
-  fs->cfg_.context = fs.get();
-  fs->cfg_.read = lfs_read;
-  fs->cfg_.prog = lfs_write;
-  fs->cfg_.erase = lfs_erase;
-  fs->cfg_.sync = lfs_sync;
-  fs->cfg_.lock = lfs_lock;
-  fs->cfg_.unlock = lfs_unlock;
-  fs->cfg_.read_size = kBlockSize;
-  fs->cfg_.prog_size = kBlockSize;
-  fs->cfg_.block_size = kBlockSize;
-  fs->cfg_.block_count = bc->Maxblk();
-  fs->cfg_.cache_size = kBlockSize;
-  fs->cfg_.lookahead_size = 32 * 1024;
-  fs->cfg_.block_cycles = -1;  // disable wear leveling
-  fs->bc_ = fbl::move(bc);
-
-  *out = fbl::move(fs);
-  return ZX_OK;
-}
-
-int LittleFs::read(lfs_block_t block,
-                   lfs_off_t off,
-                   void* buffer,
-                   lfs_size_t size) {
-  zx_status_t status;
-  fs::ReadTxn<kBlockSize, Bcache> txn(bc_.get());
-  txn.Enqueue(read_vmoid_, /*vmo_offset=*/0, block, /*nblocks=*/1);
-  if ((status = txn.Flush()) != ZX_OK) {
-    FXL_LOG(ERROR) << "failed to read block " << block << ": " << status;
-    return LFS_ERR_IO;
-  }
-
-  memcpy(buffer, static_cast<uint8_t*>(read_vmo_->GetData()) + off, size);
-  return LFS_ERR_OK;
-}
-
-int LittleFs::write(lfs_block_t block,
-                    lfs_off_t off,
-                    const void* buffer,
-                    lfs_size_t size) {
-  memcpy(static_cast<uint8_t*>(write_vmo_->GetData()) + off, buffer, size);
-
-  zx_status_t status;
-  fs::WriteTxn<kBlockSize, Bcache> txn(bc_.get());
-  txn.Enqueue(write_vmoid_, /*vmo_offset=*/0, block, /*nblocks=*/1);
-  if ((status = txn.Flush()) != ZX_OK) {
-    FXL_LOG(ERROR) << "failed to write block " << block << ": " << status;
-    return LFS_ERR_IO;
-  }
-
-  return LFS_ERR_OK;
-}
-
-#else  // LITTLEFS_FAST_READ
+#if OTG_VENUS_CI
 // LITTLEFS_FAST_READ (set for the dev line, venus-ci), built for read speed
 // (OT-268): a block cache with read-ahead below littlefs, and any
 // power-of-two block size up to kMaxBlockSize, taken from the filesystem
@@ -264,6 +133,7 @@ void LittleFs::Configure(uint32_t block_size, uint32_t block_count) {
   cfg_.block_cycles = -1;  // disable wear leveling
 }
 
+#endif
 zx_status_t LittleFs::MountAndServe(const options_t* options,
                                     async_t* async,
                                     zx::channel mount_channel) {
@@ -276,6 +146,7 @@ zx_status_t LittleFs::MountAndServe(const options_t* options,
 
   enable_lfs_metrics = options->collect_metrics;
 
+#if OTG_VENUS_CI
   int ret = LFS_ERR_INVAL;
   for (uint32_t block_size : kMountBlockSizes) {
     Configure(block_size, 0);
@@ -284,6 +155,9 @@ zx_status_t LittleFs::MountAndServe(const options_t* options,
       break;
     }
   }
+#else
+  int ret = lfs_mount(&lfs_, &cfg_);
+#endif
   if (ret < 0) {
     FXL_LOG(ERROR) << "failed to mount filesystem: " << ret;
     return ZX_ERR_INTERNAL;
@@ -300,6 +174,7 @@ zx_status_t LittleFs::MountAndServe(const options_t* options,
   return ServeDirectory(root_dir_, fbl::move(mount_channel));
 }
 
+#if OTG_VENUS_CI
 zx_status_t LittleFs::Format(uint32_t block_size) {
   if (block_size == 0)
     block_size = kDefaultBlockSize;
@@ -310,6 +185,9 @@ zx_status_t LittleFs::Format(uint32_t block_size) {
   }
   Configure(block_size,
             static_cast<uint32_t>(uint64_t{bc_->Maxblk()} * kBlockSize / block_size));
+#else
+zx_status_t LittleFs::Format() {
+#endif
   int ret = lfs_format(&lfs_, &cfg_);
   if (ret < 0) {
     FXL_LOG(ERROR) << "failed to format filesystem: " << ret;
@@ -327,6 +205,7 @@ zx_status_t LittleFs::Create(fbl::unique_ptr<Bcache> bc,
   }
 
   zx_status_t status;
+#if OTG_VENUS_CI
   if ((status = MappedVmo::Create(kCacheBlocks * kBlockSize, "block_cache",
                                   &fs->cache_vmo_)) != ZX_OK) {
     FXL_LOG(ERROR) << "failed to create block cache VMO: " << status;
@@ -346,6 +225,25 @@ zx_status_t LittleFs::Create(fbl::unique_ptr<Bcache> bc,
     FXL_LOG(ERROR) << "failed to create write VMO: " << status;
     return status;
   }
+#else
+  if ((status = MappedVmo::Create(kBlockSize, "read_buffer", &fs->read_vmo_)) !=
+      ZX_OK) {
+    FXL_LOG(ERROR) << "failed to create read VMO: " << status;
+    return status;
+  }
+
+  if ((status = bc->AttachVmo(fs->read_vmo_->GetVmo(), &fs->read_vmoid_)) !=
+      ZX_OK) {
+    FXL_LOG(ERROR) << "failed to attach write VMO: " << status;
+    return status;
+  }
+
+  if ((status = MappedVmo::Create(kBlockSize, "write_buffer",
+                                  &fs->write_vmo_)) != ZX_OK) {
+    FXL_LOG(ERROR) << "failed to create write VMO: " << status;
+    return status;
+  }
+#endif
 
   if ((status = bc->AttachVmo(fs->write_vmo_->GetVmo(), &fs->write_vmoid_)) !=
       ZX_OK) {
@@ -360,21 +258,32 @@ zx_status_t LittleFs::Create(fbl::unique_ptr<Bcache> bc,
   fs->cfg_.sync = lfs_sync;
   fs->cfg_.lock = lfs_lock;
   fs->cfg_.unlock = lfs_unlock;
+#if OTG_VENUS_CI
   fs->Configure(kBlockSize, bc->Maxblk());
+#else
+  fs->cfg_.read_size = kBlockSize;
+  fs->cfg_.prog_size = kBlockSize;
+  fs->cfg_.block_size = kBlockSize;
+  fs->cfg_.block_count = bc->Maxblk();
+  fs->cfg_.cache_size = kBlockSize;
+  fs->cfg_.lookahead_size = 32 * 1024;
+  fs->cfg_.block_cycles = -1;  // disable wear leveling
+#endif
   fs->bc_ = fbl::move(bc);
 
   *out = fbl::move(fs);
   return ZX_OK;
 }
 
-// Reads go through a direct-mapped cache of 4 KiB device blocks, whatever the
-// filesystem's block size. A miss reads the device blocks the request needs
-// in one transaction -- kReadaheadBlocks of them if the block before is
-// cached, which is what a sequential read looks like.
 int LittleFs::read(lfs_block_t block,
                    lfs_off_t off,
                    void* buffer,
                    lfs_size_t size) {
+#if OTG_VENUS_CI
+  // Reads go through a direct-mapped cache of 4 KiB device blocks, whatever
+  // the filesystem's block size. A miss reads the device blocks the request
+  // needs in one transaction -- kReadaheadBlocks of them if the block before
+  // is cached, which is what a sequential read looks like.
   uint64_t byte = uint64_t{block} * cfg_.block_size + off;
   uint8_t* out = static_cast<uint8_t*>(buffer);
   const uint32_t devblocks = bc_->Maxblk();
@@ -407,16 +316,28 @@ int LittleFs::read(lfs_block_t block,
     byte += n;
     size -= n;
   }
+#else
+  zx_status_t status;
+  fs::ReadTxn<kBlockSize, Bcache> txn(bc_.get());
+  txn.Enqueue(read_vmoid_, /*vmo_offset=*/0, block, /*nblocks=*/1);
+  if ((status = txn.Flush()) != ZX_OK) {
+    FXL_LOG(ERROR) << "failed to read block " << block << ": " << status;
+    return LFS_ERR_IO;
+  }
+
+  memcpy(buffer, static_cast<uint8_t*>(read_vmo_->GetData()) + off, size);
+#endif
   return LFS_ERR_OK;
 }
 
-// Writes go straight to the device -- littlefs programs whole 4 KiB units, its
-// prog_size -- and update any cached copy, so the cache never holds anything
-// the device does not.
 int LittleFs::write(lfs_block_t block,
                     lfs_off_t off,
                     const void* buffer,
                     lfs_size_t size) {
+#if OTG_VENUS_CI
+  // Writes go straight to the device -- littlefs programs whole 4 KiB units,
+  // its prog_size -- and update any cached copy, so the cache never holds
+  // anything the device does not.
   const uint64_t byte = uint64_t{block} * cfg_.block_size + off;
   if (byte % kBlockSize != 0 || size % kBlockSize != 0 || size > kMaxCacheSize) {
     FXL_LOG(ERROR) << "unaligned program of " << size << " bytes at " << byte;
@@ -446,10 +367,20 @@ int LittleFs::write(lfs_block_t block,
                    << status;
     return LFS_ERR_IO;
   }
+#else
+  memcpy(static_cast<uint8_t*>(write_vmo_->GetData()) + off, buffer, size);
+
+  zx_status_t status;
+  fs::WriteTxn<kBlockSize, Bcache> txn(bc_.get());
+  txn.Enqueue(write_vmoid_, /*vmo_offset=*/0, block, /*nblocks=*/1);
+  if ((status = txn.Flush()) != ZX_OK) {
+    FXL_LOG(ERROR) << "failed to write block " << block << ": " << status;
+    return LFS_ERR_IO;
+  }
+
+#endif
   return LFS_ERR_OK;
 }
-
-#endif  // LITTLEFS_FAST_READ
 
 int LittleFs::sync() {
   int ret = bc_->Sync();

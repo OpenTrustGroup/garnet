@@ -33,6 +33,7 @@ action("gen_qemu_tbox_test_dtb") {
   args = [
     rebase_path("$tbox_test_dtb_image"),
     rebase_path("//garnet/bin/guest/sos/qemu/tbox_test_dts"),
+    "-@",
   ]
   outputs = [
     tbox_test_dtb_image,
@@ -85,7 +86,6 @@ package("sos") {
   deps = [
     "//garnet/bin/guest:bin_sos",
     ":gen_qemu_tbox_dtb",
-    ":gen_qemu_tbox_test_dtb",
     "//garnet/lib/utrace:utrace",
   ]
 
@@ -108,19 +108,23 @@ package("sos") {
     {
       path = rebase_path("$tbox_dtb_image")
       dest = "tbox_dtb"
-    },
-    {
-      path = rebase_path("$tbox_test_dtb_image")
-      dest = "tbox_test_dtb"
     }
   ]
 
   # The utilities travel with the vmm rather than in the guest's rootfs, so the
   # rootfs stays the one the product ships and the vmm reaches the image at
   # /pkg/data -- its own package -- when tbox_test.lua names it.
+  # The test guest's devicetree (tbox_test.lua) too is venus-ci's only.
   if (zircon_project == "venus-ci") {
-    deps += [ ":test_utils" ]
+    deps += [
+      ":gen_qemu_tbox_test_dtb",
+      ":test_utils",
+    ]
     resources += [
+      {
+        path = rebase_path("$tbox_test_dtb_image")
+        dest = "tbox_test_dtb"
+      },
       {
         path = rebase_path("$test_utils_romfs_image")
         dest = "test_utils.romfs"

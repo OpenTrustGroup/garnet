@@ -8,6 +8,7 @@ executable("bin") {
     "guest_manager.cc",
     "guest_manager_reporter.cc",
   ]
+  configs += [ "//garnet/lib/venus_ci:venue" ]
 
   deps = [
     "//garnet/bin/guest_manager/proto:config",

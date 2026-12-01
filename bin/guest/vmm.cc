@@ -1561,11 +1561,13 @@ Vmm::~Vmm() {
   FXL_DCHECK(!nested_environment_created_ || shutdown_started_);
   interrupt_controller_.Shutdown();
   guest_.Join();
-  // The devices this VMM owns are destroyed below and as this body returns,
-  // and each of them cancels the waits it began on the guest's loops. Stop
-  // those loops while the devices are still alive, so that no worker thread
-  // is dispatching a wait that a device is about to cancel.
+#if OTG_VENUS_CI
+  // The devices this VMM owns are destroyed below and as the destructor
+  // returns, and each of them cancels the waits it began on the guest's loops.
+  // Stop those loops while the devices are still alive, so that no worker
+  // thread is dispatching a wait that a device is about to cancel.
   guest_.StopDeviceLoops();
+#endif
   vsmmus_.clear();
   pci_blocks_.clear();
   mmio_blocks_.clear();
@@ -1765,74 +1767,6 @@ zx_status_t Vmm::InitializePciVirtioBlock() {
       return status;
     }
     pci_blocks_.push_back(fbl::move(block));
-  }
-
-  return ZX_OK;
-}
-
-// Attaches the block devices the guest's lua configuration named with
-// setBlockDevice(), in that order, each as its own virtio-block PCI device.
-//
-// Unlike the two initializers above this one takes its backing from the
-// configuration rather than from the host device tree, so it runs on every
-// platform: a guest that names no block device gets none, and one that names
-// a file gets it whether or not the host has an eMMC. The bus assigns each
-// device the next free slot and the interrupt that goes with it, and the vmm
-// writes the matching interrupt-map entry when it adds the pci node to the
-// guest device tree, so no guest device tree or interrupt configuration
-// changes as devices are added here.
-zx_status_t Vmm::InitializeConfiguredBlockDevices() {
-  for (const machina::BlockSpec& spec : cfg_.block_devices()) {
-    bool read_only = spec.mode == machina::BlockDispatcher::Mode::RO;
-    fbl::unique_fd fd(open(spec.path.c_str(), read_only ? O_RDONLY : O_RDWR));
-    if (!fd) {
-      FXL_LOG(ERROR) << "Failed to open block device " << spec.path;
-      return ZX_ERR_IO;
-    }
-
-    machina::BlockDispatcher::DispatcherOptions options = {
-        .mode = spec.mode,
-        .data_plane = spec.data_plane,
-        .vmid = guest_.vmid(),
-    };
-    fbl::unique_ptr<machina::BlockDispatcher> dispatcher;
-    zx_status_t status = machina::BlockDispatcher::CreateFromFd(
-        fd.release(), options, guest_.phys_mem(), &dispatcher);
-    if (status != ZX_OK) {
-      FXL_LOG(ERROR) << "Failed to create block dispatcher for " << spec.path
-                     << ": " << status;
-      return status;
-    }
-
-    auto block = std::make_unique<machina::VirtioBlock>(
-        guest_.phys_mem(), machina::VirtioBlock::Transport::PCI);
-    if (!block) {
-      return ZX_ERR_NO_MEMORY;
-    }
-
-    status = block->SetDispatcher(fbl::move(dispatcher));
-    if (status != ZX_OK) {
-      FXL_LOG(ERROR) << "Failed to set block dispatcher for " << spec.path
-                     << ": " << status;
-      return status;
-    }
-
-    status = block->Start();
-    if (status != ZX_OK) {
-      FXL_LOG(ERROR) << "Failed to start virtio-block for " << spec.path
-                     << ": " << status;
-      return status;
-    }
-
-    status = bus_.Connect(block->pci_device());
-    if (status != ZX_OK) {
-      FXL_LOG(ERROR) << "Failed to connect virtio-block for " << spec.path
-                     << " to the pci bus: " << status;
-      return status;
-    }
-
-    FXL_LOG(INFO) << "virtio-block backed by " << spec.path;
-    configured_blocks_.push_back(std::move(block));
   }
 
   return ZX_OK;
@@ -2340,21 +2274,14 @@ zx_status_t Vmm::Initialize(virtualization::Config vmm_cfg,
                 << (int32_t)vmm_cfg.vmid;
 
   guest_.SetUserVmid(vmm_cfg.vmid);
-
-  // Only a guest that reaches the TEE is announced to it. A guest configured
-  // without a vTEE notifier IRQ has no way to call into the TEE, so telling the
-  // TEE about it buys nothing and costs the matching VM_DESTROYED secure call
-  // when the guest is torn down -- which under QEMU does not return once the
-  // guest's vcpus have run, and strands the vmm. The TEE ignores a destroy for
-  // a VM it was never told about, so a guest skipped here can be stopped.
-  if (cfg_.vtee_notifier_irq() != 0) {
-    status = guest_.TeeVmCreate(vmm_cfg.vmid);
-    if (status != ZX_OK) {
-      FXL_LOG(ERROR) << "Tee vm create failed " << status;
-      return status;
-    }
-  } else {
-    FXL_LOG(INFO) << "No vTEE configured, skipping tee vm create";
+#if OTG_VENUS_CI
+  status = TeeVmCreateIfVtee(vmm_cfg.vmid);
+#else
+  status = guest_.TeeVmCreate(vmm_cfg.vmid);
+#endif
+  if (status != ZX_OK) {
+    FXL_LOG(ERROR) << "Tee vm create failed " << status;
+    return status;
   }
 
   if (!cfg_.reg_access().empty()) {
@@ -2595,48 +2522,21 @@ zx_status_t Vmm::Initialize(virtualization::Config vmm_cfg,
     }
   }
 
+#if OTG_VENUS_CI
   status = InitializeConfiguredBlockDevices();
   if (status != ZX_OK) {
     FXL_LOG(ERROR) << "Failed to initialize configured block devices: "
                    << status;
     return status;
   }
-
-  // Setup virtio-vsock. Either device presents the same virtio PCI device to
-  // the guest; they differ in who services the queues and in which vsock
-  // protocols the host side speaks. The guest picks one with setVsockDevice()
-  // in its lua configuration.
-  //
-  // Every guest self-identifies as DEFAULT_GUEST_CID and the host demuxes
-  // guests by their per-vmm HostVsockEndpoint rather than a shared CID
-  // namespace, so concurrent guests sharing this CID do not collide.
-  // TODO(OT-157): Allocate a unique CID per guest before a shared host vsock
-  // namespace, guest-to-guest vsock, or CID-based guest routing is needed.
-  if (!features_.virtio_vsock_enabled()) {
-    FXL_LOG(INFO) << "virtio-vsock disabled by /features";
-  } else if (cfg_.vsock_device_kind() == machina::VsockDeviceKind::PROXY) {
-    FXL_LOG(INFO) << "virtio-vsock BE (out-of-process)";
-    vsock_proxy_ = std::make_unique<VirtioVsockProxy>(
-        guest_.phys_mem(), guest_.device_async(),
-        application_context_->launcher().get());
-    if (!vsock_proxy_) {
-      return ZX_ERR_NO_MEMORY;
-    }
-
-    status = bus_.Connect(vsock_proxy_->pci_device());
-    if (status != ZX_OK) {
-      FXL_LOG(ERROR) << "Failed to connect virtio-vsock devices to pci bus: "
-                      << status;
-      return status;
-    }
-
-    status = vsock_proxy_->Start(virtualization::DEFAULT_GUEST_CID);
-    if (status != ZX_OK) {
-      FXL_LOG(ERROR) << "Failed to start virtio-vsock device component: "
-                      << status;
-      return status;
-    }
-  } else {
+  status = InitializeOutOfProcessVsock();
+  if (status != ZX_OK)
+    return status;
+  if (features_.virtio_vsock_enabled() && !vsock_proxy_) {
+#else
+  if (features_.virtio_vsock_enabled()) {
+#endif
+    // Setup virtio-vsock
     FXL_LOG(INFO) << "virtio-vsock BE";
     vsock_ = std::make_unique<machina::VirtioVsock>(guest_.phys_mem(),
                                                     guest_.device_async());
@@ -2657,14 +2557,15 @@ zx_status_t Vmm::Initialize(virtualization::Config vmm_cfg,
   }
 
   if (features_.gzfs_enabled()) {
-    // gzfs listens on |host_vsock_endpoint_|, which only the in-process device
-    // feeds. Refuse the combination rather than hand gzfs an endpoint no
-    // device is driving.
+#if OTG_VENUS_CI
+    // gzfs listens on |host_vsock_endpoint_|, which only the in-process
+    // device feeds. Refuse the combination rather than hand gzfs an endpoint
+    // no device is driving.
     if (vsock_proxy_) {
       FXL_LOG(ERROR) << "gzfs requires the in-process virtio-vsock device";
       return ZX_ERR_NOT_SUPPORTED;
     }
-
+#endif
     gzfs_vsock_srv_ = std::make_unique<GzFsVsockService>(guest_.vmid());
     if (!gzfs_vsock_srv_) {
       FXL_LOG(ERROR) << "Failed to create gzfs vsock service instance: "
@@ -3208,21 +3109,10 @@ void Vmm::GetHostVsockEndpoint(
     return;
   }
 
-  // The out-of-process device serves HostVsockEndpoint itself, so hand it the
-  // request channel rather than binding it here. The channel carries whichever
-  // of the two vsock protocols the device speaks; the client on the far end
-  // picks the one matching the device its guest names, so this method only
-  // routes the channel and never speaks on it.
-  if (vsock_proxy_) {
-    zx_status_t status =
-        vsock_proxy_->ForwardHostVsockEndpoint(request.TakeChannel());
-    if (status != ZX_OK) {
-      FXL_LOG(ERROR) << "Failed to forward HostVsockEndpoint to the device: "
-                     << status;
-    }
+#if OTG_VENUS_CI
+  if (ForwardHostVsockEndpoint(&request))
     return;
-  }
-
+#endif
   host_vsock_endpoint_.AddBinding(std::move(request));
 }
 
@@ -3261,3 +3151,150 @@ void Vmm::CreateNestedEnvironment() {
         component::ConnectToEnvironmentService(std::move(request));
       });
 }
+
+#if OTG_VENUS_CI
+// Attaches the block devices the guest's lua configuration named with
+// setBlockDevice(), in that order, each as its own virtio-block PCI device.
+//
+// Unlike the two initializers above this one takes its backing from the
+// configuration rather than from the host device tree, so it runs on every
+// platform: a guest that names no block device gets none, and one that names
+// a file gets it whether or not the host has an eMMC. The bus assigns each
+// device the next free slot and the interrupt that goes with it, and the vmm
+// writes the matching interrupt-map entry when it adds the pci node to the
+// guest device tree, so no guest device tree or interrupt configuration
+// changes as devices are added here.
+zx_status_t Vmm::InitializeConfiguredBlockDevices() {
+  for (const machina::BlockSpec& spec : cfg_.block_devices()) {
+    bool read_only = spec.mode == machina::BlockDispatcher::Mode::RO;
+    fbl::unique_fd fd(open(spec.path.c_str(), read_only ? O_RDONLY : O_RDWR));
+    if (!fd) {
+      FXL_LOG(ERROR) << "Failed to open block device " << spec.path;
+      return ZX_ERR_IO;
+    }
+
+    machina::BlockDispatcher::DispatcherOptions options = {
+        .mode = spec.mode,
+        .data_plane = spec.data_plane,
+        .vmid = guest_.vmid(),
+    };
+    fbl::unique_ptr<machina::BlockDispatcher> dispatcher;
+    zx_status_t status = machina::BlockDispatcher::CreateFromFd(
+        fd.release(), options, guest_.phys_mem(), &dispatcher);
+    if (status != ZX_OK) {
+      FXL_LOG(ERROR) << "Failed to create block dispatcher for " << spec.path
+                     << ": " << status;
+      return status;
+    }
+
+    auto block = std::make_unique<machina::VirtioBlock>(
+        guest_.phys_mem(), machina::VirtioBlock::Transport::PCI);
+    if (!block) {
+      return ZX_ERR_NO_MEMORY;
+    }
+
+    status = block->SetDispatcher(fbl::move(dispatcher));
+    if (status != ZX_OK) {
+      FXL_LOG(ERROR) << "Failed to set block dispatcher for " << spec.path
+                     << ": " << status;
+      return status;
+    }
+
+    status = block->Start();
+    if (status != ZX_OK) {
+      FXL_LOG(ERROR) << "Failed to start virtio-block for " << spec.path
+                     << ": " << status;
+      return status;
+    }
+
+    status = bus_.Connect(block->pci_device());
+    if (status != ZX_OK) {
+      FXL_LOG(ERROR) << "Failed to connect virtio-block for " << spec.path
+                     << " to the pci bus: " << status;
+      return status;
+    }
+
+    FXL_LOG(INFO) << "virtio-block backed by " << spec.path;
+    configured_blocks_.push_back(std::move(block));
+  }
+
+  return ZX_OK;
+}
+
+// Only a guest that reaches the TEE is announced to it. A guest configured
+// without a vTEE notifier IRQ has no way to call into the TEE, so telling the
+// TEE about it buys nothing and costs the matching VM_DESTROYED secure call
+// when the guest is torn down -- which under QEMU does not return once the
+// guest's vcpus have run, and strands the vmm. The TEE ignores a destroy for
+// a VM it was never told about, so a guest skipped here can be stopped.
+zx_status_t Vmm::TeeVmCreateIfVtee(int32_t vmid) {
+  if (cfg_.vtee_notifier_irq() == 0) {
+    FXL_LOG(INFO) << "No vTEE configured, skipping tee vm create";
+    return ZX_OK;
+  }
+  return guest_.TeeVmCreate(vmid);
+}
+
+// Sets up the out-of-process virtio-vsock device, if the guest picks it with
+// setVsockDevice("proxy"), before the in-process one would be set up; the
+// in-process device is then skipped. Either vsock device presents the same
+// virtio PCI device to the guest; they differ in who services the queues and
+// in which vsock protocols the host side speaks.
+//
+// Every guest self-identifies as DEFAULT_GUEST_CID and the host demuxes
+// guests by their per-vmm HostVsockEndpoint rather than a shared CID
+// namespace, so concurrent guests sharing this CID do not collide.
+// TODO(OT-157): Allocate a unique CID per guest before a shared host vsock
+// namespace, guest-to-guest vsock, or CID-based guest routing is needed.
+zx_status_t Vmm::InitializeOutOfProcessVsock() {
+  if (!features_.virtio_vsock_enabled()) {
+    FXL_LOG(INFO) << "virtio-vsock disabled by /features";
+    return ZX_OK;
+  }
+  if (cfg_.vsock_device_kind() != machina::VsockDeviceKind::PROXY) {
+    return ZX_OK;
+  }
+
+  FXL_LOG(INFO) << "virtio-vsock BE (out-of-process)";
+  vsock_proxy_ = std::make_unique<VirtioVsockProxy>(
+      guest_.phys_mem(), guest_.device_async(),
+      application_context_->launcher().get());
+  if (!vsock_proxy_) {
+    return ZX_ERR_NO_MEMORY;
+  }
+
+  zx_status_t status = bus_.Connect(vsock_proxy_->pci_device());
+  if (status != ZX_OK) {
+    FXL_LOG(ERROR) << "Failed to connect virtio-vsock devices to pci bus: "
+                   << status;
+    return status;
+  }
+
+  status = vsock_proxy_->Start(virtualization::DEFAULT_GUEST_CID);
+  if (status != ZX_OK) {
+    FXL_LOG(ERROR) << "Failed to start virtio-vsock device component: "
+                   << status;
+    return status;
+  }
+  return ZX_OK;
+}
+
+// The out-of-process device serves HostVsockEndpoint itself, so hand it the
+// request channel rather than binding it here. The channel carries whichever
+// of the two vsock protocols the device speaks; the client on the far end
+// picks the one matching the device its guest names, so this method only
+// routes the channel and never speaks on it. Returns whether it did.
+bool Vmm::ForwardHostVsockEndpoint(
+    fidl::InterfaceRequest<virtualization::HostVsockEndpoint>* request) {
+  if (!vsock_proxy_) {
+    return false;
+  }
+  zx_status_t status =
+      vsock_proxy_->ForwardHostVsockEndpoint(request->TakeChannel());
+  if (status != ZX_OK) {
+    FXL_LOG(ERROR) << "Failed to forward HostVsockEndpoint to the device: "
+                   << status;
+  }
+  return true;
+}
+#endif

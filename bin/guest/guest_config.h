@@ -78,11 +78,13 @@ class GuestConfig {
   uint32_t gpu_irq() const { return gpu_irq_; }
   uint32_t gpu_ping_irq() const { return gpu_ping_irq_; }
   const std::vector<uint16_t>& vsock_irqs() const { return vsock_irqs_; }
+#if OTG_VENUS_CI
   // Which virtio-vsock device implementation this guest gets; see
   // setVsockDevice().
   machina::VsockDeviceKind vsock_device_kind() const {
     return vsock_device_kind_;
   }
+#endif
   const std::vector<uint16_t>& apu_irqs() const { return apu_irqs_; }
   const std::vector<uint16_t>& cmdq_irqs() const { return cmdq_irqs_; }
   uint32_t guest_reserved_memory() const { return guest_reserved_memory_; }
@@ -228,6 +230,7 @@ class GuestConfig {
   {
     vsock_irqs_.push_back(num);
   }
+#if OTG_VENUS_CI
   // Selects the virtio-vsock device implementation. "legacy" is the vmm's own
   // machina::VirtioVsock, which serves the vsock protocols in
   // //garnet/public/lib/virtualization/fidl; "proxy" is the virtio_vsock
@@ -260,6 +263,7 @@ class GuestConfig {
     spec.data_plane = machina::BlockDispatcher::DataPlane::FDIO;
     block_specs_.push_back(std::move(spec));
   }
+#endif
   void setWakeupIrq(uint32_t num)
   {
     wakeup_irqs_.push_back(num);
@@ -471,8 +475,10 @@ class GuestConfig {
   uint32_t gpu_irq_{0};
   uint32_t gpu_ping_irq_{0};
   std::vector<uint16_t> vsock_irqs_;
+#if OTG_VENUS_CI
   machina::VsockDeviceKind vsock_device_kind_ =
       machina::VsockDeviceKind::LEGACY;
+#endif
   std::vector<uint16_t> apu_irqs_;
   std::vector<uint16_t> cmdq_irqs_;
   std::vector<machina::VmemSpec> vmem_spec_;

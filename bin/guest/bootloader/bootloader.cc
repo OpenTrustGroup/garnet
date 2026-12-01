@@ -112,8 +112,12 @@ static zx_status_t load_image_from_file(machina::Guest& guest,
     return ZX_ERR_IO;
   }
 
+#if OTG_VENUS_CI
+  // Report where the payload was placed: the callers read it. A fix venus-hee
+  // shares, off there until Nebula's release carries it.
   *out_offset = payload.offset();
   *out_size = file_size;
+#endif
   return ZX_OK;
 }
 

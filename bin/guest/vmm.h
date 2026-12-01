@@ -11,7 +11,9 @@
 #include "garnet/bin/guest/guest_features.h"
 #include "garnet/bin/guest/tee-smc.h"
 #include "garnet/bin/guest/host_vsock_endpoint_impl.h"
+#if OTG_VENUS_CI
 #include "garnet/bin/guest/virtio_vsock_proxy.h"
+#endif
 #include "garnet/lib/machina/fdt_utils.h"
 #include "garnet/lib/machina/interrupt_controller.h"
 #include "garnet/lib/machina/ipc_message.h"
@@ -67,7 +69,14 @@ class Vmm : public GuestController {
   zx_status_t InitializeMmioVirtioBlock();
   zx_status_t InitializePciVirtioBlock();
   zx_status_t InitializePvBlock(uint16_t ufs_lun, uint32_t index);
+#if OTG_VENUS_CI
+  // venus-ci's part of the vmm (see //garnet/lib/venus_ci).
   zx_status_t InitializeConfiguredBlockDevices();
+  zx_status_t TeeVmCreateIfVtee(int32_t vmid);
+  zx_status_t InitializeOutOfProcessVsock();
+  bool ForwardHostVsockEndpoint(
+      fidl::InterfaceRequest<virtualization::HostVsockEndpoint>* request);
+#endif
   zx_status_t InitializeVirtioRpmb();
   zx_status_t Initialize(virtualization::Config vmm_cfg,
                          GuestFeatures features);
@@ -110,8 +119,10 @@ class Vmm : public GuestController {
   std::vector<fbl::unique_ptr<machina::VirtioBlock>> pci_blocks_;
   std::vector<fbl::unique_ptr<machina::VirtioBlock>> mmio_blocks_;
   std::vector<fbl::unique_ptr<machina::PvBlockDevice>> pv_blocks_;
+#if OTG_VENUS_CI
   // One per setBlockDevice() in the guest's lua configuration, in that order.
   std::vector<std::unique_ptr<machina::VirtioBlock>> configured_blocks_;
+#endif
   std::unique_ptr<machina::VirtioRpmb> rpmb_;
   std::vector<std::unique_ptr<machina::RegAccess>> reg_handlers_;
   std::unique_ptr<machina::InterruptServiceImpl> interrupt_svc_;
@@ -124,11 +135,14 @@ class Vmm : public GuestController {
   machina::Uart uart_;
   std::unique_ptr<machina::VirtioConsole> console_;
   zx::socket console_socket_;
-  // Exactly one of these is created, per the guest's setVsockDevice(). The
-  // in-process device is served by |host_vsock_endpoint_|; the out-of-process
-  // one serves its own endpoint, which GetHostVsockEndpoint forwards to.
-  std::unique_ptr<machina::VirtioVsock> vsock_;
+#if OTG_VENUS_CI
+  // At most one of vsock_ and vsock_proxy_ is created, per the guest's
+  // setVsockDevice(). The in-process device is served by
+  // |host_vsock_endpoint_|; the out-of-process one serves its own endpoint,
+  // which GetHostVsockEndpoint forwards to.
   std::unique_ptr<VirtioVsockProxy> vsock_proxy_;
+#endif
+  std::unique_ptr<machina::VirtioVsock> vsock_;
   HostVsockEndpointImpl host_vsock_endpoint_;
 
   std::unique_ptr<VmlogSrv> vmlog_sink_;

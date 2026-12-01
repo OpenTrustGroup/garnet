@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/grt/config.gni")  # zircon_project
 import("//build/package.gni")
 
 source_set("lib") {
@@ -39,6 +40,7 @@ source_set("lib") {
     "//garnet/lib/para_partition",
   ]
   configs -= [ "//build/config:no_exceptions" ]
+  configs += [ "//garnet/lib/venus_ci:venue" ]
 
   defines = [ "_ALL_SOURCE=1" ]
 }
@@ -127,10 +129,10 @@ executable("bin_sos") {
     "host_vsock_endpoint_impl.cc",
     "host_vsock_endpoint_impl.h",
   ]
+  configs += [ "//garnet/lib/venus_ci:venue" ]
 
   deps = [
     ":lib",
-    ":virtio_proxy",
     ":vmm_controller_teardown",
     "//garnet/lib/block_locator",
     "//zircon/system/public:public",
@@ -148,6 +150,11 @@ executable("bin_sos") {
     "RPROC_NOTIFY_WITH_PHYS_IRQ",
     "VMLOG_SINKING_USE_NOTIFY_MODE=1",
   ]
+
+  # venus-ci's out-of-process virtio-vsock device (vmm.cc, OTG_VENUS_CI).
+  if (zircon_project == "venus-ci") {
+    deps += [ ":virtio_proxy" ]
+  }
 }
 
 executable("guest_unittests") {

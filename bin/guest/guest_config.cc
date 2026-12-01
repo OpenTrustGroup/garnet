@@ -1211,8 +1211,10 @@ zx_status_t GuestConfigParser::ParseConfigFromLua(const std::string& cfg_path, G
     .addFunction("setWakeupIrq", &GuestConfig::setWakeupIrq)
     .addFunction("setVteeNotifierIrq", &GuestConfig::setVteeNotifierIrq)
     .addFunction("setVsockIrqs", &GuestConfig::setVsockIrqs)
+#if OTG_VENUS_CI
     .addFunction("setVsockDevice", &GuestConfig::setVsockDevice)
     .addFunction("setBlockDevice", &GuestConfig::setBlockDevice)
+#endif
     .addFunction("setApuIrqs", &GuestConfig::setApuIrqs)
     .addFunction("setTipcVqNotifierIrq", &GuestConfig::setTipcVqNotifierIrq)
     .addFunction("setVhmIrq", &GuestConfig::setVhmIrq)

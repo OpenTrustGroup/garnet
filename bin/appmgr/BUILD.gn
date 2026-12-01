@@ -18,8 +18,6 @@ source_set("lib") {
     "application_namespace.h",
     "application_runner_holder.cc",
     "application_runner_holder.h",
-    "cmx_metadata.cc",
-    "cmx_metadata.h",
     "dynamic_library_loader.cc",
     "dynamic_library_loader.h",
     "job_holder.cc",
@@ -64,16 +62,15 @@ source_set("lib") {
     ]
   }
 
-  # need_svc() gives /svc to the SDT Key Manager, which sysmgr starts in the
-  # venus-ci image only, so that it reaches HostVsockEndpoint. The check takes
-  # the place of a blank line in job_holder.cc, so that nothing below it moves:
-  # the log macros carry line numbers, and venus-hee's appmgr, built with 0,
-  # stays byte for byte what it was.
+  # OTG's venus-ci additions to job_holder.cc (see //garnet/lib/venus_ci):
+  # .cmx sandboxes, and /svc for the SDT Key Manager.
   if (zircon_project == "venus-ci") {
-    defines += [ "OTG_VENUS_CI=1" ]
-  } else {
-    defines += [ "OTG_VENUS_CI=0" ]
+    sources += [
+      "cmx_metadata.cc",
+      "cmx_metadata.h",
+    ]
   }
+  public_configs = [ "//garnet/lib/venus_ci:venue" ]
 }
 
 executable("bin") {
@@ -94,11 +91,13 @@ executable("tests") {
   output_name = "appmgr_unittests"
 
   sources = [
-    "cmx_metadata_unittest.cc",
     "namespace_builder_unittest.cc",
     "runtime_metadata_unittest.cc",
     "sandbox_metadata_unittest.cc",
   ]
+  if (zircon_project == "venus-ci") {
+    sources += [ "cmx_metadata_unittest.cc" ]
+  }
 
   deps = [
     ":lib",

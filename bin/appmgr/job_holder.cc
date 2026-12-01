@@ -28,12 +28,13 @@
 #include <utility>
 #include <vector>
 
-#include "garnet/bin/appmgr/cmx_metadata.h"
 #include "garnet/bin/appmgr/dynamic_library_loader.h"
 #include "garnet/bin/appmgr/namespace_builder.h"
 #include "garnet/bin/appmgr/runtime_metadata.h"
-#include "garnet/bin/appmgr/sandbox_metadata.h"
 #include "garnet/bin/appmgr/url_resolver.h"
+#if OTG_VENUS_CI
+#include "garnet/bin/appmgr/cmx_metadata.h"
+#endif
 #include "garnet/lib/far/format.h"
 #include "lib/app/cpp/connect.h"
 #include "lib/fsl/handles/object_info.h"
@@ -1072,7 +1073,13 @@ bool need_svc(const char* url) {
       strcmp(url, "file://guest_manager") == 0 ||
       strcmp(url, "file://nbl_activity_lifecycle_srv") == 0)
     return true;
-  if (OTG_VENUS_CI && strcmp(url, "file://key_manager") == 0) return true;
+
+#if OTG_VENUS_CI
+  // The SDT Key Manager, which sysmgr starts in the venus-ci image only, so
+  // that it reaches HostVsockEndpoint.
+  if (strcmp(url, "file://key_manager") == 0)
+    return true;
+#endif
   return false;
 }
 
@@ -1719,8 +1726,10 @@ void JobHolder::CreateApplicationFromPackage(
     fxl::RefPtr<ApplicationNamespace> application_namespace) {
   zx::channel pkg;
   std::unique_ptr<archive::FileSystem> pkg_fs;
+#if OTG_VENUS_CI
   std::string cmx_data;
   std::string cmx_path = CmxMetadata::GetCmxPath(package->resolved_url.get());
+#endif
   std::string sandbox_data;
   std::string runtime_data;
   ExportedDirType exported_dir_layout(ExportedDirType::kPublicDebugCtrlLayout);
@@ -1731,7 +1740,9 @@ void JobHolder::CreateApplicationFromPackage(
     pkg_fs =
         std::make_unique<archive::FileSystem>(std::move(package->data->vmo));
     pkg = pkg_fs->OpenAsDirectory();
+#if OTG_VENUS_CI
     pkg_fs->GetFileAsString(cmx_path, &cmx_data);
+#endif
     pkg_fs->GetFileAsString(kSandboxPath, &sandbox_data);
     if (!pkg_fs->GetFileAsString(kRuntimePath, &runtime_data))
       app_data = pkg_fs->GetFileAsVMO(kAppPath);
@@ -1741,9 +1752,10 @@ void JobHolder::CreateApplicationFromPackage(
   } else if (package->directory) {
     fxl::UniqueFD fd =
         fsl::OpenChannelAsFileDescriptor(std::move(package->directory));
-    if (!cmx_path.empty()) {
+#if OTG_VENUS_CI
+    if (!cmx_path.empty())
       files::ReadFileToStringAt(fd.get(), cmx_path, &cmx_data);
-    }
+#endif
     files::ReadFileToStringAt(fd.get(), kSandboxPath, &sandbox_data);
     if (!files::ReadFileToStringAt(fd.get(), kRuntimePath, &runtime_data))
       VmoFromFilenameAt(fd.get(), kAppPath, &app_data);
@@ -1774,24 +1786,18 @@ void JobHolder::CreateApplicationFromPackage(
   }
 #endif
 
-  // If meta/*.cmx exists, read sandbox data from it, instead of meta/sandbox.
-  // TODO(CP-37): Remove meta/sandbox once completely migrated.
+#if OTG_VENUS_CI
   if (!sandbox_data.empty() || !cmx_data.empty()) {
     SandboxMetadata sandbox;
-
-    CmxMetadata cmx;
-    if (!cmx_data.empty()) {
-      if (!cmx.ParseSandboxMetadata(cmx_data, &sandbox)) {
-        FXL_LOG(ERROR) << "Failed to parse cmx sandbox metadata for "
-                       << launch_info.url;
-        return;
-      }
-    } else {
-      if (!sandbox.Parse(sandbox_data)) {
-        FXL_LOG(ERROR) << "Failed to parse sandbox metadata for "
-                       << launch_info.url;
-        return;
-      }
+    if (!VenusCiParseSandbox(&sandbox, sandbox_data, cmx_data)) {
+#else
+  if (!sandbox_data.empty()) {
+    SandboxMetadata sandbox;
+    if (!sandbox.Parse(sandbox_data)) {
+#endif
+      FXL_LOG(ERROR) << "Failed to parse sandbox metadata for "
+                     << launch_info.url;
+      return;
     }
 
     // If an app has the "shell" feature, then we use the libraries from the
@@ -1895,4 +1901,20 @@ ApplicationRunnerHolder* JobHolder::GetOrCreateRunner(
   return result.first->second.get();
 }
 
+#if OTG_VENUS_CI
+// If meta/*.cmx exists, read sandbox data from it, instead of meta/sandbox.
+// TODO(CP-37): Remove meta/sandbox once completely migrated.
+bool VenusCiParseSandbox(SandboxMetadata* sandbox,
+                         const std::string& sandbox_data,
+                         const std::string& cmx_data) {
+  if (cmx_data.empty())
+    return sandbox->Parse(sandbox_data);
+  CmxMetadata cmx;
+  if (!cmx.ParseSandboxMetadata(cmx_data, sandbox)) {
+    FXL_LOG(ERROR) << "Failed to parse the .cmx sandbox metadata";
+    return false;
+  }
+  return true;
+}
+#endif
 }  // namespace component

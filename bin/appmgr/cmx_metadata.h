@@ -36,6 +36,12 @@ class CmxMetadata {
   static std::string GetCmxPath(std::string resolved_url);
 };
 
+// The sandbox from the .cmx file if there is one, else from meta/sandbox
+// (job_holder.cc).
+bool VenusCiParseSandbox(SandboxMetadata* sandbox,
+                         const std::string& sandbox_data,
+                         const std::string& cmx_data);
+
 }  // namespace component
 
 #endif  // GARNET_BIN_APPMGR_CMX_METADATA_H_

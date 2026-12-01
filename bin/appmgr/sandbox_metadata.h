@@ -10,8 +10,10 @@
 #include <string>
 #include <vector>
 
+#if OTG_VENUS_CI
 #include "third_party/rapidjson/rapidjson/document.h"
 
+#endif
 namespace component {
 
 class SandboxMetadata {
@@ -20,7 +22,11 @@ class SandboxMetadata {
   ~SandboxMetadata();
 
   bool Parse(const std::string& data);
+#if OTG_VENUS_CI
+  // Upstream's: parses a sandbox already in a JSON value (a .cmx file's
+  // "sandbox").
   bool Parse(const rapidjson::Value& sandbox_value);
+#endif
   bool HasFeature(const std::string& feature);
 
   const std::vector<std::string>& dev() const { return dev_; }

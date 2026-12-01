@@ -8,7 +8,9 @@
 
 #include "gtest/gtest.h"
 
+#if OTG_VENUS_CI
 #include "third_party/rapidjson/rapidjson/document.h"
+#endif
 
 namespace component {
 namespace {
@@ -32,6 +34,7 @@ TEST(SandboxMetadata, Parse) {
   EXPECT_FALSE(sandbox.HasFeature("banana"));
 }
 
+#if OTG_VENUS_CI
 TEST(SandboxMetadata, ParseRapidJson) {
   rapidjson::Document document;
   document.SetObject();
@@ -47,6 +50,7 @@ TEST(SandboxMetadata, ParseRapidJson) {
   EXPECT_EQ(0u, sandbox.features().size());
   EXPECT_EQ("class/input", sandbox.dev()[0]);
 }
+#endif
 
 }  // namespace
 }  // namespace component

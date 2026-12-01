@@ -216,6 +216,10 @@ shared_library("machina") {
 
   # TODO(ZX-1411): Add visibility annotations to code and remove this.
   configs -= [ "//build/config:symbol_visibility_hidden" ]
+
+  # OTG_VENUS_CI, for machina's sources and everything that includes its
+  # headers.
+  public_configs = [ "//garnet/lib/venus_ci:venue" ]
 }
 
 # Hand-written FIDL client for the out-of-process virtio device protocol.

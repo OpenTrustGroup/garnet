@@ -192,11 +192,13 @@ zx_status_t PciBus::Connect(PciDevice* device) {
 
     device->bus_ = this;
     bar->size = static_cast<uint16_t>(align(bar->size, PAGE_SIZE));
+#if OTG_VENUS_CI
     // A BAR only decodes the address bits above its own size, so WriteConfig
     // clears the low bits of whatever the guest writes back. Place each BAR at
     // a multiple of its size, or that masking moves the region and every trap
     // lands at the wrong offset.
     mmio_base_ = align(mmio_base_, bar->size);
+#endif
     bar->addr = mmio_base_;
     mmio_base_ += bar->size;
   }

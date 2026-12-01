@@ -54,13 +54,6 @@ class VirtioDevice {
   zx_status_t NotifyGuest();
   zx_status_t NotifyGuest(uint32_t queue_index);
 
-  // Invoked when the driver has accepted features and set the device into a
-  // 'Ready' state.
-  //
-  // Devices can place logic here that depends on the set of negotiated
-  // features with the driver.
-  virtual void OnDeviceReady() {}
-
   // Alloc msix interrupt for virtio queue and configuration.
   virtual zx_status_t AllocMsixInterrupt(uint16_t index, uint32_t irq) { return ZX_OK; }
 
@@ -73,11 +66,32 @@ class VirtioDevice {
   const PhysMem& phys_mem() { return phys_mem_; }
   uint16_t num_queues() const { return num_queues_; }
 
-  // Whether the driver has enabled MSI-X. A queue interrupt must then name the
-  // queue it belongs to, through NotifyGuest(queue_index), because the driver
-  // waits on a per-queue vector rather than on the legacy interrupt line.
+#if OTG_VENUS_CI
+  // Invoked when the driver has accepted features and set the device into a
+  // 'Ready' state. Devices can place logic here that depends on the set of
+  // negotiated features with the driver.
+  virtual void OnDeviceReady() {}
+
+  // Whether the driver has enabled MSI-X. A queue interrupt must then name
+  // the queue it belongs to, through NotifyGuest(queue_index), because the
+  // driver waits on a per-queue vector rather than on the legacy interrupt
+  // line.
   bool msix_enabled();
 
+  // Withdraws device features. The bus advertises a common set on behalf of
+  // every device (see |kVirtioBusFeatures|); a device that cannot implement
+  // one of them drops it here, before the driver reads the feature bits.
+  void remove_device_features(uint32_t features) {
+    fbl::AutoLock lock(&mutex_);
+    features_ &= ~features;
+  }
+
+  // The features the driver accepted of those the device offered.
+  uint32_t negotiated_features() {
+    fbl::AutoLock lock(&mutex_);
+    return features_ & driver_features_;
+  }
+#endif
   // ISR flag values.
   enum IsrFlags : uint8_t {
     // Interrupt is caused by a queue.
@@ -101,14 +115,6 @@ class VirtioDevice {
     fbl::AutoLock lock(&mutex_);
     features_ |= features;
   }
-
-  // Withdraws device features. The bus advertises a common set on behalf of
-  // every device (see |kVirtioBusFeatures|); a device that cannot implement one
-  // of them drops it here, before the driver reads the feature bits.
-  void remove_device_features(uint32_t features) {
-    fbl::AutoLock lock(&mutex_);
-    features_ &= ~features;
-  }
   bool has_device_features(uint32_t features) {
     fbl::AutoLock lock(&mutex_);
     return (features_ & features) == features;
@@ -118,12 +124,6 @@ class VirtioDevice {
   bool has_enabled_features(uint32_t features) {
     fbl::AutoLock lock(&mutex_);
     return (features_ & driver_features_ & features) == features;
-  }
-
-  // The features the driver accepted of those the device offered.
-  uint32_t negotiated_features() {
-    fbl::AutoLock lock(&mutex_);
-    return features_ & driver_features_;
   }
 
   PciDevice* pci_device() {

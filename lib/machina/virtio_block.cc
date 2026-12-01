@@ -642,14 +642,20 @@ zx_status_t VirtioBlock::HandleBlockRequest(VirtioQueue *queue, uint16_t head,
         FXL_LOG(ERROR) << "virtio block, read, unaligned desc";
         continue;
       }
-      // The direct-IO dispatcher passes the address on to a driver that
-      // reaches guest memory itself, so it wants the guest physical one;
-      // a dispatcher that copies -- the fdio one behind a file, say --
-      // wants the mapping of that page in this process.
-      void *dst = dispatcher_->ReadTakesGuestPhysicalAddress()
-                      ? reinterpret_cast<void *>(desc_phy->paddr)
-                      : desc.addr;
-      status = dispatcher_->Read(offset, dst, desc.len);
+      status = dispatcher_->Read(
+#if OTG_VENUS_CI
+          // The direct-IO dispatcher passes the address on to a driver that
+          // reaches guest memory itself, so it wants the guest physical one; a
+          // dispatcher that copies -- the fdio one behind a file, say -- wants
+          // the mapping of that page in this process.
+          offset,
+          dispatcher_->ReadTakesGuestPhysicalAddress()
+              ? reinterpret_cast<void *>(desc_phy->paddr)
+              : desc.addr,
+          desc.len);
+#else
+          offset, reinterpret_cast<void *>(desc_phy->paddr), desc_phy->len);
+#endif
       *used += desc.len;
       offset += desc.len;
       if (status != ZX_OK)

@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Copyright 2026 Open Trust Group. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/grt/config.gni")  # zircon_project
+
+# OTG_VENUS_CI: 1 in the venus-ci verification venue, 0 in every other image.
+#
+# venus-hee, the production image, must build as Nebula's release does but
+# for build ids and line numbers, so OTG's changes to code venus-hee shares
+# sit under #if OTG_VENUS_CI. Lines it adds move the __LINE__ of the code
+# below them; nothing else of venus-hee may change. Stripped of every block
+# venus-hee's preprocessor discards, each file venus-hee builds is Nebula's,
+# and the stripped sources build venus-hee as the release does, build ids
+# aside.
+config("venue") {
+  if (zircon_project == "venus-ci") {
+    defines = [ "OTG_VENUS_CI=1" ]
+  } else {
+    defines = [ "OTG_VENUS_CI=0" ]
+  }
+}

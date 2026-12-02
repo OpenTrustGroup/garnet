@@ -405,7 +405,7 @@ mod tests {
         let mut executor = LocalExecutor::new().unwrap();
         executor.run_singlethreaded(simple_task_for_snapshot());
         let snapshot = executor.snapshot();
-        snapshot_sanity_check(&snapshot, 0);
+        snapshot_sanity_check(&snapshot, 0, true);
     }
 
     #[test]
@@ -417,7 +417,7 @@ mod tests {
         executor.wake_expired_timers();
         assert!(executor.run_until_stalled(&mut fut).is_ready());
         let snapshot = executor.snapshot();
-        snapshot_sanity_check(&snapshot, 0);
+        snapshot_sanity_check(&snapshot, 0, true);
     }
 
     #[test]
@@ -425,7 +425,15 @@ mod tests {
         let mut executor = SendExecutor::new(2).unwrap();
         executor.run(simple_task_for_snapshot());
         let snapshot = executor.snapshot();
-        snapshot_sanity_check(&snapshot, /* extra_tasks */ 1);
+        // OTG: no notification wakeup is required here, unlike upstream. With
+        // two worker threads, whether a waker crosses threads -- and so
+        // whether a notification wakeup happens at all -- depends on how the
+        // threads are scheduled: under QEMU TCG on a loaded host none did,
+        // and the test failed (Jira OT-363). Upstream's comment below already
+        // allows that notifications may be eliminated.
+        snapshot_sanity_check(
+            &snapshot, /* extra_tasks */ 1, /* expect_notification */ false,
+        );
     }
 
     // This task spawns another tasks, which completes. It should wake up from IO, notification
@@ -456,7 +464,13 @@ mod tests {
     // Sanity check for running simple_task on an executor. `extra_tasks` represents
     // synthetic tasks that are added as an impl detail of the execution - e.g. a multithreaded
     // execution run creates an extra synthetic task for the main future.
-    pub fn snapshot_sanity_check(snapshot: &Snapshot, extra_tasks: usize) {
+    // `expect_notification` (OTG) is false for a multithreaded run, where a
+    // notification wakeup depends on scheduling.
+    pub fn snapshot_sanity_check(
+        snapshot: &Snapshot,
+        extra_tasks: usize,
+        expect_notification: bool,
+    ) {
         assert!(snapshot.polls >= 4);
         assert_eq!(snapshot.tasks_created - extra_tasks, 2);
         assert_eq!(snapshot.tasks_completed - extra_tasks, 1);
@@ -465,7 +479,9 @@ mod tests {
 
         // Future optimizations of the executor could theoretically lead to notifications
         // being eliminated in some cases.
-        assert!(snapshot.wakeups_notification >= 1);
+        if expect_notification {
+            assert!(snapshot.wakeups_notification >= 1);
+        }
         assert!(snapshot.ticks_awake >= 1);
         assert!(snapshot.ticks_asleep >= 1);
     }

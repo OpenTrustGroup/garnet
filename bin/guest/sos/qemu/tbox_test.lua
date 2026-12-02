@@ -37,7 +37,11 @@ sos_config:setVgicPaddr(0x8000000, 0x80a0000)
 -- the test utilities ride a disk, so it would fit, but that margin belongs to
 -- an archive every venue adds to and this flag costs nothing: ramfs has no
 -- such limit.
-sos_config:setCmdline("console=hvc0 rootfstype=ramfs INITTAB=/etc/inittab.guest_test")
+--
+-- rdinit= runs /bin/guest_test_rdinit before the rootfs's /init: it moves the
+-- root onto a bind mount, so that crosvm's device jails can pivot_root away
+-- from it, which the initial ramfs itself refuses.
+sos_config:setCmdline("console=hvc0 rootfstype=ramfs rdinit=/bin/guest_test_rdinit INITTAB=/etc/inittab.guest_test")
 
 -- The out-of-process virtio-vsock device, whose HostVsockEndpoint can open a
 -- connection to the guest as well as accept one. The host guest tests drive this

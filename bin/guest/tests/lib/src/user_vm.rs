@@ -12,6 +12,7 @@
 //! SOS vmm's nested environment, so stopping the SOS guest also ends any user
 //! VM still running in it.
 
+use crate::enclosed_guest::EnclosedGuest;
 use crate::guest_console::GuestConsole;
 use anyhow::{anyhow, Context, Error};
 use fuchsia_async as fasync;
@@ -106,6 +107,52 @@ pub async fn wait_for_no_user_vm(timeout: Duration) -> Result<(), Error> {
     }
 }
 
+/// What `crosvm run` needs to run a user VM under nebula's HSM: the acrn
+/// backend, 96 MiB from the guest memory pool, an ITS for MSI-X and no INTx
+/// (the HSM raises no level interrupts), no virtio-rng (the tests use only the
+/// devices they name), and the REE kernel's need for `8250.nr_uarts`, without
+/// which it registers no 8250 driver; `panic=-1` ends a user VM that panics.
+const CROSVM_ACRN_ARGS: &[&str] = &[
+    "run",
+    "--hypervisor",
+    "acrn",
+    "--mem",
+    "96",
+    "--irqchip",
+    "kernel[allow-vgic-its]",
+    "--disable-virtio-intx",
+    "--no-rng",
+    "--params",
+    "8250.nr_uarts=1",
+    "--params",
+    "panic=-1",
+];
+
+/// The shell command that runs crosvm, from `guest`'s test utilities, as the
+/// device model of a user VM under nebula's HSM, with `args` (devices, then
+/// the kernel) after the arguments every such run takes.
+///
+/// crosvm puts a terminal on its stdin into raw mode, where ^C would go to
+/// the user VM's serial port. Reading the console through a pipe instead, it
+/// gets the console's lines as before, and the shell's ^C interrupts it, as
+/// [`end_user_vm`] expects.
+///
+/// dd fills the pipe, not cat (Jira OT-366). busybox's cat copies with
+/// sendfile(), and Linux 6.6's splice_file_to_pipe() (fs/splice.c) holds the
+/// pipe's mutex while the terminal's read, through copy_splice_read(), waits
+/// for the next line (the terminal is not O_NONBLOCK). pipe_read()
+/// (fs/pipe.c) takes that mutex first, so epoll reported the pipe readable
+/// while crosvm's 8250, which reads its input a byte at a time, slept in
+/// read() until the next line: it got one byte per line typed and fell ever
+/// further behind, and crosvm's exit blocked the same way in pipe_release().
+/// dd copies with read() and write(), which hold no pipe lock while they
+/// wait.
+pub fn crosvm_run_command(guest: &impl EnclosedGuest, args: &[&str]) -> String {
+    let mut argv: Vec<&str> = CROSVM_ACRN_ARGS.to_vec();
+    argv.extend_from_slice(args);
+    format!("dd 2>/dev/null | {}", guest.test_util_command("crosvm", &argv).join(" "))
+}
+
 /// How long a device model gets, once interrupted, to exit and so close
 /// `/dev/acrn_hsm`, which destroys its user VM.
 const DEVICE_MODEL_EXIT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -150,5 +197,39 @@ pub async fn end_user_vm(console: &mut GuestConsole) -> Result<(), Error> {
             }
             Err(_) => {}
         }
+    }
+}
+
+/// Writes each line of `transcript` to the kernel debug log as
+/// "`prefix`: line".
+///
+/// A test's account of what its guest printed goes there, as CI keeps the
+/// kernel debug log with the serial console, and the test harness does not
+/// pass a passing test's stdout on.
+pub fn log_transcript(prefix: &str, transcript: &str) {
+    for line in transcript.lines() {
+        debug_write(&format!("{}: {}\n", prefix, line.trim_end()));
+    }
+}
+
+/// Waits up to `timeout` for `marker` on `console` and logs what the console
+/// printed up to it, under `log_prefix` (see [`log_transcript`]); nothing is
+/// logged if the marker never comes.
+pub async fn wait_and_log(
+    console: &mut GuestConsole,
+    marker: &str,
+    timeout: Duration,
+    log_prefix: &str,
+) -> Result<String, Error> {
+    let printed = console.wait_for_marker_with_timeout(marker, timeout).await;
+    log_transcript(log_prefix, printed.as_deref().unwrap_or(""));
+    printed
+}
+
+/// `fuchsia_syslog::debug_write`, which this library does not depend on.
+fn debug_write(line: &str) {
+    // SAFETY: the buffer is `line`'s bytes, which outlive the call.
+    unsafe {
+        zx::sys::zx_debug_write(line.as_ptr(), line.len());
     }
 }

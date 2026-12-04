@@ -5,7 +5,8 @@
 // found in the LICENSE file.
 
 //! What the tests that run in the tbox Linux guest share: starting the
-//! guest, reaching its shell and stopping it again.
+//! guest, reaching its shell and stopping it again, and what the crosvm
+//! tests give crosvm for a user VM.
 
 use crate::enclosed_guest::{GuestBackendKind, GuestInstance, LinuxGuest};
 use crate::guest_console::GuestConsole;
@@ -64,3 +65,11 @@ pub async fn console_at_shell(instance: &mut GuestInstance) -> Result<GuestConso
     console.wait_for_shell(SHELL_TIMEOUT).await.context("guest never reached its shell")?;
     Ok(console)
 }
+
+/// The REE kernel the crosvm tests boot their user VMs from, on the guest's
+/// test-utility disk.
+pub const UOS_KERNEL: &str = "/test_utils/uos_Image";
+
+/// crosvm's 8250 as the user VM kernel's earlycon and console, fed by
+/// crosvm's stdin.
+pub const UART_CONSOLE: &str = "type=stdout,hardware=serial,num=1,earlycon,console,stdin";

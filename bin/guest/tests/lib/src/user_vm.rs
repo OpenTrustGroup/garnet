@@ -4,13 +4,16 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Finds the user VMs a test started through `/dev/acrn_hsm`.
+//! Ends the user VMs a test started through `/dev/acrn_hsm`.
 //!
 //! A user VM is nebula's `uos` vmm, created by a device model in the SOS
-//! guest. It runs in the SOS vmm's nested environment, so stopping the SOS
-//! guest also ends any user VM still running in it.
+//! guest. The device model's exit closes `/dev/acrn_hsm`, which destroys the
+//! VM, as crosvm's and ACRN's device models end one. The `uos` vmm runs in the
+//! SOS vmm's nested environment, so stopping the SOS guest also ends any user
+//! VM still running in it.
 
-use anyhow::{anyhow, Error};
+use crate::guest_console::GuestConsole;
+use anyhow::{anyhow, Context, Error};
 use fuchsia_async as fasync;
 use fuchsia_zircon as zx;
 use std::os::raw::{c_int, c_void};
@@ -100,5 +103,52 @@ pub async fn wait_for_no_user_vm(timeout: Duration) -> Result<(), Error> {
             return Err(anyhow!("{} user VM(s) still running after {:?}", running, timeout));
         }
         fasync::Timer::new(Instant::now() + USER_VM_POLL_INTERVAL).await;
+    }
+}
+
+/// How long a device model gets, once interrupted, to exit and so close
+/// `/dev/acrn_hsm`, which destroys its user VM.
+const DEVICE_MODEL_EXIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often the shell is asked again whether the device model has exited.
+const SHELL_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Ends the user VM that the device model running in the foreground of
+/// `console` started: interrupts the device model, whose exit closes
+/// `/dev/acrn_hsm` and so destroys the VM, and waits until the guest's shell
+/// answers.
+///
+/// The shell is asked to print a marker no earlier probe could have printed.
+/// `GuestConsole::wait_for_shell` would not do: its marker is the same every
+/// time, so one left in the console's buffer by a repeated boot-time probe
+/// would match at once, while the device model -- and the VM -- were still
+/// alive.
+///
+/// A test that starts a user VM calls this before stopping the guest, so the
+/// next one in the same boot can start one again.
+pub async fn end_user_vm(console: &mut GuestConsole) -> Result<(), Error> {
+    console.send_command("\x03").await.context("interrupting the device model")?;
+
+    let nonce = zx::Time::get_monotonic().into_nanos();
+    // printf joins the halves, so the shell's echo of the probe never
+    // contains the marker; only the shell running it does.
+    let probe = format!("printf '=== USER_VM_ENDED %s ===\\n' {}", nonce);
+    let marker = format!("=== USER_VM_ENDED {} ===", nonce);
+    let deadline = Instant::now() + DEVICE_MODEL_EXIT_TIMEOUT;
+    loop {
+        console.send_command(&probe).await.context("asking the shell")?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        match console
+            .wait_for_marker_with_timeout(&marker, std::cmp::min(left, SHELL_PROBE_INTERVAL))
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(err) if Instant::now() >= deadline => {
+                return Err(
+                    err.context("the device model never exited, so its user VM was not destroyed")
+                )
+            }
+            Err(_) => {}
+        }
     }
 }

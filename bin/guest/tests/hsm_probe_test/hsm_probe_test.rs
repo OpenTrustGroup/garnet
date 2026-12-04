@@ -10,80 +10,93 @@
 //! reports that the stub in its user VM wrote, read and wrote again through
 //! `/dev/acrn_hsm` and got the values the probe served.
 //!
-//! The probe holds its user VM rather than destroying it (see
-//! `//garnet/bin/guest/tests/hsm_probe`), so the test stops the tbox guest
-//! afterwards, which takes the user VM's vmm with it.
+//! The probe holds its user VM until interrupted. The test then ends it with
+//! `guest_test::end_user_vm`, which interrupts the probe, whose exit destroys
+//! the VM, before it stops the tbox guest; so the next test in the same boot
+//! can start a user VM again.
 //!
-//! `hsm_probe_user_vm_ends_with_the_guest` checks that: twice, it leaves the
-//! probe's VM running, sees its `uos` vmm, stops the tbox guest, and checks
-//! that the vmm is gone, since it runs in the SOS vmm's nested environment;
-//! the second probe reuses the first one's vmid. CI runs each test on its own
-//! (`--exact`), as both start the tbox guest.
+//! `hsm_probe_user_vm_ends_with_the_guest` covers a test that fails before
+//! it ends its user VM: twice, it leaves the probe's VM running, sees its
+//! `uos` vmm, stops the tbox guest, and checks that the vmm is gone, since it
+//! runs in the SOS vmm's nested environment; the second probe reuses the
+//! first one's vmid. CI runs each test on its own (`--exact`), as both start
+//! the tbox guest.
 
 use anyhow::{anyhow, Context, Error};
-use fuchsia_async::{self as fasync, TimeoutExt};
+use fuchsia_async as fasync;
 use fuchsia_syslog as syslog;
+use guest_test::guest_session::{console_at_shell, start_linux_guest, with_linux_guest};
 use guest_test::{
-    user_vms_running, wait_for_no_user_vm, EnclosedGuest, GuestBackendKind, GuestInstance,
-    LinuxGuest,
+    end_user_vm, user_vms_running, wait_for_no_user_vm, EnclosedGuest, GuestBackendKind,
+    GuestConsole, GuestInstance, LinuxGuest,
 };
 use std::time::Duration;
 
 const UTIL: &str = "hsm_probe";
 const RESULT_MARKER: &str = "HSM_PROBE ";
+/// The verdict after [`RESULT_MARKER`] of a probe that got its values back.
+const PASS: &str = "PASS";
 
 /// How long a user VM left running gets to end once its guest has stopped.
 const USER_VM_END_TIMEOUT: Duration = Duration::from_secs(30);
 
-async fn hsm_probe(guest: &LinuxGuest, instance: &mut GuestInstance) -> Result<(), Error> {
-    let mut console = instance
-        .console()
-        .on_timeout(Duration::from_secs(120), || Err(anyhow!("timed out awaiting console")))
-        .await
-        .context("guest console served by the vmm")?;
-    console
-        .wait_for_shell(Duration::from_secs(180))
-        .await
-        .context("guest never reached its shell")?;
+/// How long the probe gets to print its result marker.
+const RESULT_TIMEOUT: Duration = Duration::from_secs(240);
+/// How long the rest of the result line gets after the marker.
+const RESULT_LINE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whether the probe's user VM is ended before the guest stops.
+#[derive(Clone, Copy, PartialEq)]
+enum UserVm {
+    End,
+    LeaveRunning,
+}
+
+async fn hsm_probe(
+    guest: &LinuxGuest,
+    instance: &mut GuestInstance,
+    user_vm: UserVm,
+) -> Result<(), Error> {
+    let mut console = console_at_shell(instance).await?;
     let command = guest.test_util_command(UTIL, &[]).join(" ");
     console.send_command(&command).await.context("send probe command over console")?;
 
+    let result = read_probe_result(&mut console).await?;
+    if result != PASS {
+        return Err(anyhow!("hsm_probe reported {}{}", RESULT_MARKER, result));
+    }
+    match user_vm {
+        UserVm::End => end_user_vm(&mut console).await.context("ending the probe's user VM"),
+        UserVm::LeaveRunning => Ok(()),
+    }
+}
+
+/// Waits for the probe's result line and returns its verdict, after logging
+/// everything the probe printed.
+///
+/// The guest console reaches this test alone, so its account of the round
+/// trip goes to the kernel debug log, which CI keeps with the serial
+/// console. Stdout would not do: the test harness keeps a passing test's.
+async fn read_probe_result(console: &mut GuestConsole) -> Result<String, Error> {
     let transcript = console
-        .wait_for_marker_with_timeout(RESULT_MARKER, Duration::from_secs(240))
+        .wait_for_marker_with_timeout(RESULT_MARKER, RESULT_TIMEOUT)
         .await
         .context("waiting for the probe's result")?;
-    let result = console
-        .wait_for_marker_with_timeout("\n", Duration::from_secs(10))
+    let result_line = console
+        .wait_for_marker_with_timeout("\n", RESULT_LINE_TIMEOUT)
         .await
         .context("reading the probe's result line")?;
-    // The guest console reaches this test alone, so its account of the round
-    // trip goes to the kernel debug log, which CI keeps with the serial
-    // console. Stdout would not do: the test harness keeps a passing test's.
+    let result = result_line.trim_end();
     for line in transcript.trim_end_matches(RESULT_MARKER).lines() {
         syslog::debug_write(&format!("hsm_probe_test: guest: {}\n", line.trim_end()));
     }
-    syslog::debug_write(&format!(
-        "hsm_probe_test: guest: {}{}\n",
-        RESULT_MARKER,
-        result.trim_end()
-    ));
-    if result.trim_end() != "PASS" {
-        return Err(anyhow!("hsm_probe reported {}{}", RESULT_MARKER, result.trim_end()));
-    }
-    Ok(())
+    syslog::debug_write(&format!("hsm_probe_test: guest: {}{}\n", RESULT_MARKER, result));
+    Ok(result.to_string())
 }
 
 async fn run_hsm_probe_scenario(backend: GuestBackendKind) -> Result<(), Error> {
-    let guest = LinuxGuest::new();
-    let mut instance = GuestInstance::start_with(backend, &guest)
-        .on_timeout(Duration::from_secs(90), || Err(anyhow!("timed out awaiting the guest")))
+    with_linux_guest(backend, |guest, instance| Box::pin(hsm_probe(guest, instance, UserVm::End)))
         .await?;
-
-    let result = hsm_probe(&guest, &mut instance).await.map_err(|err| anyhow!("{:?}", err));
-
-    // Stopping the SOS guest is also what tears the user VM down.
-    instance.stop().await.context("stopping the guest")?;
-    result?;
     log::info!("hsm_probe_test: user VM MMIO round trip through /dev/acrn_hsm passed");
     Ok(())
 }
@@ -94,31 +107,39 @@ async fn run_hsm_probe_scenario(backend: GuestBackendKind) -> Result<(), Error> 
 async fn run_guest_stop_scenario(backend: GuestBackendKind) -> Result<(), Error> {
     let guest = LinuxGuest::new();
     for round in 1..=2 {
-        let mut instance = GuestInstance::start_with(backend, &guest)
-            .on_timeout(Duration::from_secs(90), || Err(anyhow!("timed out awaiting the guest")))
-            .await
-            .with_context(|| format!("round {}", round))?;
-        let result = hsm_probe(&guest, &mut instance)
-            .await
-            .map_err(|err| anyhow!("{:?}", err));
-        // Seen here, so that its absence below means it ended, not that this
-        // check cannot find it.
-        let running = user_vms_running().context("looking for the user VM");
-        instance
-            .stop()
-            .await
-            .with_context(|| format!("round {}: stopping the guest with its user VM", round))?;
-        result.with_context(|| format!("round {}: the probe", round))?;
-        match running? {
-            0 => return Err(anyhow!("round {}: no uos process while the probe held its VM", round)),
-            n => log::info!("hsm_probe_test: round {}: {} user VM(s) as the guest stops", round, n),
-        }
-        wait_for_no_user_vm(USER_VM_END_TIMEOUT)
-            .await
-            .with_context(|| format!("round {}: the user VM outlived its guest", round))?;
+        stop_guest_with_user_vm(backend, &guest, round).await?;
     }
     log::info!("hsm_probe_test: a user VM ends with its guest, and its vmid is free again");
     Ok(())
+}
+
+/// One round of [`run_guest_stop_scenario`].
+async fn stop_guest_with_user_vm(
+    backend: GuestBackendKind,
+    guest: &LinuxGuest,
+    round: u32,
+) -> Result<(), Error> {
+    let mut instance =
+        start_linux_guest(backend, guest).await.with_context(|| format!("round {}", round))?;
+    let result = hsm_probe(guest, &mut instance, UserVm::LeaveRunning)
+        .await
+        .map_err(|err| anyhow!("{:?}", err));
+    // Seen here, so that its absence below means it ended, not that this
+    // check cannot find it.
+    let running = user_vms_running().context("looking for the user VM");
+    instance
+        .stop()
+        .await
+        .with_context(|| format!("round {}: stopping the guest with its user VM", round))?;
+    result.with_context(|| format!("round {}: the probe", round))?;
+    let running = running?;
+    if running == 0 {
+        return Err(anyhow!("round {}: no uos process while the probe held its VM", round));
+    }
+    log::info!("hsm_probe_test: round {}: {} user VM(s) as the guest stops", round, running);
+    wait_for_no_user_vm(USER_VM_END_TIMEOUT)
+        .await
+        .with_context(|| format!("round {}: the user VM outlived its guest", round))
 }
 
 #[test]

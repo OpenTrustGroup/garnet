@@ -468,7 +468,9 @@ impl GuestInstance {
     /// cpu, which is one reason nothing here starts it.
     ///
     /// A user VM still running in the guest ends with it: its `uos` vmm runs
-    /// in the SOS vmm's nested environment.
+    /// in the SOS vmm's nested environment. A test that starts a user VM
+    /// should still end it with [`crate::end_user_vm`] before this, so that a
+    /// device model that does not exit is reported as its failure.
     pub async fn stop(self) -> Result<(), Error> {
         match &self.backend {
             Backend::OpenDdk { manager, vmid, .. } => {

@@ -27,10 +27,8 @@
 //! `READ_VALUE`, so the last write proves that a read result reached the vCPU
 //! and came back.
 //!
-//! The probe does not destroy the VM. Nebula tells the TEE about every UOS it
-//! starts, and under QEMU the TEE's VM-destroyed call does not return, so a
-//! destroy would hang the SOS vCPU that makes it. The probe holds the VM
-//! instead, and the host test tears it down by stopping the SOS guest.
+//! The probe holds the VM until it is interrupted (or, with `--exit`, until it
+//! is done); closing `/dev/acrn_hsm` as it exits destroys the VM.
 
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::AsRawFd;
@@ -454,7 +452,7 @@ fn main() {
     if exit_when_done {
         return;
     }
-    println!("hsm_probe: holding vm {}; stop the SOS guest to tear it down", UOS_VMID);
+    println!("hsm_probe: holding vm {}; interrupt to destroy it", UOS_VMID);
     loop {
         thread::park();
     }

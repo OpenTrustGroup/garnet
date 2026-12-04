@@ -96,3 +96,27 @@ pub async fn wait_for_uos_init(
         .await
         .context("waiting for the user VM kernel to start init")
 }
+
+/// crosvm's 8250 as the user VM kernel's earlycon only, with no input.
+pub const UART_EARLYCON: &str = "type=stdout,hardware=serial,num=1,earlycon";
+
+/// A virtio-pci console, the user VM kernel's console and its shell's, fed by
+/// crosvm's stdin.
+pub const VIRTIO_CONSOLE: &str = "type=stdout,hardware=virtio-console,num=1,console,stdin";
+
+/// What uos_init prints on hvc0 before it starts the shell there.
+pub const HVC0_READY: &str = "UOS_HVC0_READY";
+
+/// How long uos_init gets, once started, to print [`HVC0_READY`].
+pub const HVC0_READY_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Waits for uos_init's [`HVC0_READY`], logging what came before it under
+/// `log_prefix`; returns what the console printed.
+pub async fn wait_for_uos_hvc0(
+    console: &mut GuestConsole,
+    log_prefix: &str,
+) -> Result<String, Error> {
+    wait_and_log(console, HVC0_READY, HVC0_READY_TIMEOUT, log_prefix)
+        .await
+        .context("waiting for the user VM's init on hvc0")
+}

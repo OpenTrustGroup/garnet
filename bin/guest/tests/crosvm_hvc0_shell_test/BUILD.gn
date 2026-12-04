@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Copyright 2026 Open Trust Group. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Target integration test that boots the tbox Linux guest through the guest
+# test harness and has crosvm boot a user VM with a virtio-pci console
+# through /dev/acrn_hsm, passing when a command typed at hvc0 is run by the
+# user VM's shell and the console's MSI-X vectors are ITS interrupts.
+# Packaged under /system/test/rust so fx ci-run executes it in QEMU.
+
+import("//build/package.gni")
+import("//build/rust/rustc_binary.gni")
+
+rustc_binary("crosvm_hvc0_shell_test") {
+  testonly = true
+  output_dir = target_out_dir
+  edition = "2021"
+  source_root = "crosvm_hvc0_shell_test.rs"
+  sources = [ "crosvm_hvc0_shell_test.rs" ]
+
+  deps = [
+    "//garnet/bin/guest/tests/lib:guest_test",
+    "//garnet/lib/rust/crates/fuchsia_async:fuchsia_async",
+    "//garnet/lib/rust/crates/shim/fuchsia_syslog",
+    "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:log",
+  ]
+
+  rustflags = [
+    "--test",
+    "-Zpanic_abort_tests",
+  ]
+}
+
+package("crosvm_hvc0_shell_test_package") {
+  testonly = true
+
+  # This tree's package() still spells the flag system_image; upstream renamed
+  # it to deprecated_system_image.
+  system_image = true
+
+  deps = [ ":crosvm_hvc0_shell_test" ]
+
+  tests = [
+    {
+      name = rebase_path(
+              get_label_info(":crosvm_hvc0_shell_test", "target_out_dir") +
+                  "/crosvm_hvc0_shell_test",
+              root_build_dir)
+      dest = "rust/crosvm_hvc0_shell_test"
+    },
+  ]
+}

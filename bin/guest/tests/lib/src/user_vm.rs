@@ -4,7 +4,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Ends the user VMs a test started through `/dev/acrn_hsm`.
+//! Runs, types at and ends the user VMs a test starts through
+//! `/dev/acrn_hsm`, and logs what they print.
 //!
 //! A user VM is nebula's `uos` vmm, created by a device model in the SOS
 //! guest. The device model's exit closes `/dev/acrn_hsm`, which destroys the
@@ -151,6 +152,47 @@ pub fn crosvm_run_command(guest: &impl EnclosedGuest, args: &[&str]) -> String {
     let mut argv: Vec<&str> = CROSVM_ACRN_ARGS.to_vec();
     argv.extend_from_slice(args);
     format!("dd 2>/dev/null | {}", guest.test_util_command("crosvm", &argv).join(" "))
+}
+
+/// How long a user VM's shell gets to answer the first command typed at it.
+const SHELL_ANSWER_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// How long each typing of that command waits for the answer before the
+/// command is typed again.
+const RETYPE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// A command to type at a user VM's shell, the answer that shows the shell
+/// ran it, and the contexts the two ways it can fail are reported under.
+pub struct ShellCommand<'a> {
+    pub command: &'a str,
+    pub answer: &'a str,
+    /// The context of a failure to type the command.
+    pub typing_context: &'static str,
+    /// The context of no answer in time.
+    pub waiting_context: &'static str,
+}
+
+/// Types `shell_command` at the user VM's shell on `console` until the
+/// console prints its answer, and returns what the console printed up to
+/// the answer.
+///
+/// The shell may not be reading yet when the user VM's init prints its
+/// marker, so the command is retyped at an interval until a deadline.
+pub async fn retype_until_answered(
+    console: &mut GuestConsole,
+    shell_command: &ShellCommand<'_>,
+) -> Result<String, Error> {
+    let deadline = Instant::now() + SHELL_ANSWER_TIMEOUT;
+    loop {
+        console.send_command(shell_command.command).await.context(shell_command.typing_context)?;
+        match console.wait_for_marker_with_timeout(shell_command.answer, RETYPE_INTERVAL).await {
+            Ok(transcript) => return Ok(transcript),
+            Err(err) if Instant::now() >= deadline => {
+                return Err(err.context(shell_command.waiting_context))
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 /// How long a device model gets, once interrupted, to exit and so close

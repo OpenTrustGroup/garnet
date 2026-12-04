@@ -10,6 +10,7 @@
 
 use crate::enclosed_guest::{GuestBackendKind, GuestInstance, LinuxGuest};
 use crate::guest_console::GuestConsole;
+use crate::user_vm::wait_and_log;
 use anyhow::{anyhow, Context, Error};
 use fuchsia_async::TimeoutExt;
 use std::future::Future;
@@ -73,3 +74,25 @@ pub const UOS_KERNEL: &str = "/test_utils/uos_Image";
 /// crosvm's 8250 as the user VM kernel's earlycon and console, fed by
 /// crosvm's stdin.
 pub const UART_CONSOLE: &str = "type=stdout,hardware=serial,num=1,earlycon,console,stdin";
+
+/// The user VM's initramfs, whose /init is uos_init, on the guest's
+/// test-utility disk.
+pub const UOS_INITRD: &str = "/test_utils/uos_initramfs.cpio.gz";
+
+/// The user VM kernel's line as it hands over to the initramfs's /init.
+pub const INIT_STARTED: &str = "Run /init as init process";
+
+/// How long the user VM kernel gets to boot as far as [`INIT_STARTED`].
+pub const INIT_STARTED_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Waits for the user VM kernel to start /init, logging the kernel's lines
+/// under `log_prefix` first, so that they are kept whatever init does; returns
+/// what the console printed.
+pub async fn wait_for_uos_init(
+    console: &mut GuestConsole,
+    log_prefix: &str,
+) -> Result<String, Error> {
+    wait_and_log(console, INIT_STARTED, INIT_STARTED_TIMEOUT, log_prefix)
+        .await
+        .context("waiting for the user VM kernel to start init")
+}

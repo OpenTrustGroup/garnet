@@ -20,6 +20,7 @@ rustc_library("guest_test") {
     "src/old_wire.rs",
     "src/openddk_manager.rs",
     "src/openddk_vsock.rs",
+    "src/user_vm.rs",
   ]
 
   deps = [
@@ -31,4 +32,15 @@ rustc_library("guest_test") {
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:log",
   ]
+
+  # user_vm.rs finds the user VMs' processes with task-utils' job-tree walker.
+  non_rust_deps = [ ":task_utils" ]
+}
+
+# task-utils is a source_set; rustc_library's non_rust_deps link .a archives,
+# not loose objects, so complete_static_lib bundles it into one (as
+# fuchsia_launch's loader_helper does).
+static_library("task_utils") {
+  complete_static_lib = true
+  deps = [ "//zircon/system/ulib/task-utils:compiler" ]
 }

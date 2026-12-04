@@ -37,12 +37,14 @@ mod old_wire;
 // guest; see //garnet/bin/guest/tests/openddk_manager_test.
 pub mod openddk_manager;
 pub mod openddk_vsock;
+mod user_vm;
 
 pub use enclosed_guest::{
     EnclosedGuest, GuestBackendKind, GuestInstance, GuestKernel, LinuxGuest, ZirconGuest,
     ALL_BACKENDS,
 };
 pub use guest_console::GuestConsole;
+pub use user_vm::{user_vms_running, wait_for_no_user_vm};
 
 /// Runs `scenario` once against every manager in [`ALL_BACKENDS`], and fails
 /// with what went wrong on each one that did.

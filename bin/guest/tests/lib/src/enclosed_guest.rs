@@ -466,6 +466,9 @@ impl GuestInstance {
     /// the TEE was told about; for any other the TEE answers immediately and the
     /// vmm finishes its destructor. Stopping the SOS guest would still strand a
     /// cpu, which is one reason nothing here starts it.
+    ///
+    /// A user VM still running in the guest ends with it: its `uos` vmm runs
+    /// in the SOS vmm's nested environment.
     pub async fn stop(self) -> Result<(), Error> {
         match &self.backend {
             Backend::OpenDdk { manager, vmid, .. } => {

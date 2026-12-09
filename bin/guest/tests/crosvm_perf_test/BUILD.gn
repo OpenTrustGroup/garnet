@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Copyright 2026 Open Trust Group. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Target benchmarks for the crosvm MVP's exit report (Jira OT-283): the raw
+# ioreq round trip through /dev/acrn_hsm, the MMIO round trip of a user VM
+# under crosvm, and that user VM's virtio-blk throughput. Each boots the tbox
+# Linux guest as the SOS. Packaged under /system/test/rust so fx ci-run
+# executes it in QEMU; each benchmark is selected by its test name.
+
+import("//build/package.gni")
+import("//build/rust/rustc_binary.gni")
+
+rustc_binary("crosvm_perf_test") {
+  testonly = true
+  output_dir = target_out_dir
+  edition = "2021"
+  source_root = "crosvm_perf_test.rs"
+  sources = [ "crosvm_perf_test.rs" ]
+
+  deps = [
+    "//garnet/bin/guest/tests/lib:guest_test",
+    "//garnet/lib/rust/crates/fuchsia_async:fuchsia_async",
+    "//garnet/lib/rust/crates/shim/fuchsia_syslog",
+    "//third_party/rust_crates:anyhow",
+  ]
+
+  rustflags = [
+    "--test",
+    "-Zpanic_abort_tests",
+  ]
+}
+
+package("crosvm_perf_test_package") {
+  testonly = true
+
+  # This tree's package() still spells the flag system_image; upstream renamed
+  # it to deprecated_system_image.
+  system_image = true
+
+  deps = [ ":crosvm_perf_test" ]
+
+  tests = [
+    {
+      name = rebase_path(
+              get_label_info(":crosvm_perf_test", "target_out_dir") +
+                  "/crosvm_perf_test",
+              root_build_dir)
+      dest = "rust/crosvm_perf_test"
+    },
+  ]
+}

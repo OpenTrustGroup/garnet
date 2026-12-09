@@ -13,6 +13,7 @@
         "crosvm_earlycon_test_package": "//garnet/bin/guest/tests/crosvm_earlycon_test:crosvm_earlycon_test_package",
         "crosvm_serial_shell_test_package": "//garnet/bin/guest/tests/crosvm_serial_shell_test:crosvm_serial_shell_test_package",
         "crosvm_hvc0_shell_test_package": "//garnet/bin/guest/tests/crosvm_hvc0_shell_test:crosvm_hvc0_shell_test_package",
-        "crosvm_blk_rootfs_test_package": "//garnet/bin/guest/tests/crosvm_blk_rootfs_test:crosvm_blk_rootfs_test_package"
+        "crosvm_blk_rootfs_test_package": "//garnet/bin/guest/tests/crosvm_blk_rootfs_test:crosvm_blk_rootfs_test_package",
+        "crosvm_perf_test_package": "//garnet/bin/guest/tests/crosvm_perf_test:crosvm_perf_test_package"
     }
 }

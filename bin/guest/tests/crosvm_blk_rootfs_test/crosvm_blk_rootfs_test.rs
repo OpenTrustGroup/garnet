@@ -39,30 +39,24 @@
 //! the UOS, before it stops the tbox guest; so the next test in the same
 //! boot can start a user VM again.
 
-use anyhow::{anyhow, bail, Context, Error};
-use fuchsia_async::{self as fasync, TimeoutExt};
+use anyhow::{bail, Context, Error};
+use fuchsia_async as fasync;
 use fuchsia_syslog as syslog;
-use guest_test::{
-    crosvm_run_command, end_user_vm, GuestBackendKind, GuestConsole, GuestInstance, LinuxGuest,
+use guest_test::guest_session::{console_at_shell, with_linux_guest};
+use guest_test::user_vm::{
+    make_disk_image, wait_for_uos_hvc0, wait_for_uos_init, UART_EARLYCON, UOS_INITRD, UOS_KERNEL,
+    VIRTIO_CONSOLE,
 };
-use std::time::{Duration, Instant};
+use guest_test::{
+    crosvm_run_command, end_user_vm, log_transcript, retype_until_answered, wait_and_log,
+    GuestBackendKind, GuestConsole, GuestInstance, LinuxGuest, ShellCommand,
+};
+use std::time::Duration;
 
-const KERNEL: &str = "/test_utils/uos_Image";
-const INITRD: &str = "/test_utils/uos_initramfs.cpio.gz";
 // A blank image in tbox's writable /tmp; 16 MiB holds the initramfs's tree.
 const DISK: &str = "/tmp/uos_root.img";
-const MAKE_DISK: &str =
-    "dd if=/dev/zero of=/tmp/uos_root.img bs=1M count=16 2>/dev/null; echo UOS_DISK_$((3*7))";
-const DISK_MADE: &str = "UOS_DISK_21";
-// The kernel's line as it hands over to the initramfs's /init.
-const INIT_STARTED: &str = "Run /init as init process";
-// Printed by uos_init once it runs from the disk, then on hvc0.
+// Printed by uos_init once it runs from the disk.
 const ROOT_READY: &str = "UOS_ROOT_VDA";
-const HVC0_READY: &str = "UOS_HVC0_READY";
-// crosvm's 8250 for the kernel's earlycon, with no input, a virtio-pci
-// console fed by crosvm's stdin, and the disk.
-const UART: &str = "type=stdout,hardware=serial,num=1,earlycon";
-const VIRTIO_CONSOLE: &str = "type=stdout,hardware=virtio-console,num=1,console,stdin";
 // crosvm's line for each queue notify register it makes a doorbell.
 const DOORBELL: &str = "acrn: doorbell 0x";
 // crosvm's line for a doorbell write it drained from the HSM's list and
@@ -87,40 +81,25 @@ const ANSWER: &str = "UOS_BLK_42";
 const MOUNTS_COMMAND: &str = "grep ' / ' /proc/mounts; echo UOS_MOUNTS_$((2+2))";
 const MOUNTS_DONE: &str = "UOS_MOUNTS_4";
 const ROOT_MOUNT: &str = "/dev/vda / ext";
-// The shell may not be reading yet when /init prints its marker, so the
-// command is retyped until it is answered.
-const RETRY: Duration = Duration::from_secs(15);
 
-fn log_transcript(transcript: &str) {
-    // The test harness drops a passing test's stdout, so the transcript goes
-    // to the kernel debug log, which CI keeps with the serial console.
-    for line in transcript.lines() {
-        syslog::debug_write(&format!("crosvm_blk_rootfs_test: guest: {}\n", line.trim_end()));
-    }
-}
+// What the user VM's lines are logged under.
+const LOG_PREFIX: &str = "crosvm_blk_rootfs_test: guest";
+
+const ROOT_READY_TIMEOUT: Duration = Duration::from_secs(180);
+const MOUNTS_TIMEOUT: Duration = Duration::from_secs(60);
 
 async fn crosvm_blk_rootfs(guest: &LinuxGuest, instance: &mut GuestInstance) -> Result<(), Error> {
-    let mut console = instance
-        .console()
-        .on_timeout(Duration::from_secs(120), || Err(anyhow!("timed out awaiting console")))
-        .await
-        .context("guest console served by the vmm")?;
-    console
-        .wait_for_shell(Duration::from_secs(180))
-        .await
-        .context("guest never reached its shell")?;
-    console.send_command(MAKE_DISK).await.context("make the disk image")?;
-    console
-        .wait_for_marker_with_timeout(DISK_MADE, Duration::from_secs(60))
-        .await
-        .context("waiting for the disk image")?;
+    let mut console = console_at_shell(instance).await?;
+    make_disk_image(&mut console, DISK).await?;
 
+    // crosvm's 8250 for the kernel's earlycon, a virtio-pci console for the
+    // kernel and the shell, and the disk.
     let block = format!("path={}", DISK);
     let command = crosvm_run_command(
         guest,
         &[
             "--serial",
-            UART,
+            UART_EARLYCON,
             "--serial",
             VIRTIO_CONSOLE,
             "--block",
@@ -128,8 +107,8 @@ async fn crosvm_blk_rootfs(guest: &LinuxGuest, instance: &mut GuestInstance) -> 
             "--params",
             "uos.root=/dev/vda",
             "--initrd",
-            INITRD,
-            KERNEL,
+            UOS_INITRD,
+            UOS_KERNEL,
         ],
     );
     console.send_command(&command).await.context("send crosvm run over console")?;
@@ -143,82 +122,75 @@ async fn crosvm_blk_rootfs(guest: &LinuxGuest, instance: &mut GuestInstance) -> 
 
 /// The checks made while crosvm runs the user VM.
 async fn check_user_vm(console: &mut GuestConsole) -> Result<(), Error> {
-    // The kernel's own log first, so that it is kept whatever init does.
-    let kernel = console
-        .wait_for_marker_with_timeout(INIT_STARTED, Duration::from_secs(600))
-        .await;
-    log_transcript(kernel.as_deref().unwrap_or(""));
-    let kernel = kernel.context("waiting for the user VM kernel to start init")?;
-    let root = console.wait_for_marker_with_timeout(ROOT_READY, Duration::from_secs(180)).await;
-    log_transcript(root.as_deref().unwrap_or(""));
-    let root = root.context("waiting for the user VM's root on /dev/vda")?;
-    let boot = console.wait_for_marker_with_timeout(HVC0_READY, Duration::from_secs(120)).await;
-    log_transcript(boot.as_deref().unwrap_or(""));
-    let boot = boot.context("waiting for the user VM's init on hvc0")?;
-
-    let boot_log = format!("{}{}{}", kernel, root, boot);
+    let boot_log = wait_for_boot(console).await?;
     let doorbells = boot_log.matches(DOORBELL).count();
     if doorbells == 0 {
         bail!("crosvm made no doorbell for a queue notify");
     }
 
-    let mut seen = String::new();
-    let deadline = Instant::now() + Duration::from_secs(180);
-    loop {
-        console.send_command(COMMAND).await.context("type a command at hvc0")?;
-        match console.wait_for_marker_with_timeout(ANSWER, RETRY).await {
-            Ok(transcript) => {
-                log_transcript(&transcript);
-                seen.push_str(&transcript);
-                break;
-            }
-            Err(err) if Instant::now() >= deadline => {
-                return Err(err).context("waiting for the file read back from the disk");
-            }
-            Err(_) => {}
-        }
-    }
-
-    console.send_command(MOUNTS_COMMAND).await.context("ask for the root mount")?;
-    let mounts = console
-        .wait_for_marker_with_timeout(MOUNTS_DONE, Duration::from_secs(60))
-        .await
-        .context("waiting for /proc/mounts")?;
-    log_transcript(&mounts);
-    seen.push_str(&mounts);
+    let blk_check = ShellCommand {
+        command: COMMAND,
+        answer: ANSWER,
+        typing_context: "type a command at hvc0",
+        waiting_context: "waiting for the file read back from the disk",
+    };
+    let read_back = retype_until_answered(console, &blk_check).await?;
+    log_transcript(LOG_PREFIX, &read_back);
+    let mounts = read_mounts(console).await?;
     if !mounts.contains(ROOT_MOUNT) {
         bail!("the user VM's root is not /dev/vda");
     }
     // From the boot to the disk's write, sync and read back, every notify
     // went through the HSM's ioeventfds or crosvm's drain.
-    let crosvm_log = format!("{}{}", boot_log, seen);
-    if let Some(line) = crosvm_log
-        .lines()
-        .find(|l| NOT_DOORBELL.iter().any(|m| l.contains(m)))
-    {
+    let crosvm_log = format!("{}{}{}", boot_log, read_back, mounts);
+    if let Some(line) = find_notify_not_through_doorbell(&crosvm_log) {
         bail!("a queue notify was not a doorbell write: {}", line.trim_end());
     }
     let drained = crosvm_log.lines().filter(|l| l.contains(DRAINED)).count();
-    syslog::debug_write(&format!(
-        "crosvm_blk_rootfs_test: guest: {} from /dev/vda, {} doorbells, \
-         every notify through an HSM ioeventfd or drained ({} drained)\n",
-        ANSWER, doorbells, drained
-    ));
+    log_transcript(
+        LOG_PREFIX,
+        &format!(
+            "{} from /dev/vda, {} doorbells, \
+             every notify through an HSM ioeventfd or drained ({} drained)",
+            ANSWER, doorbells, drained
+        ),
+    );
     Ok(())
 }
 
+/// Waits for the user VM's kernel to start init, for init to run from the
+/// disk and for its shell on hvc0, and returns what the console printed.
+async fn wait_for_boot(console: &mut GuestConsole) -> Result<String, Error> {
+    let kernel = wait_for_uos_init(console, LOG_PREFIX).await?;
+    let root = wait_and_log(console, ROOT_READY, ROOT_READY_TIMEOUT, LOG_PREFIX)
+        .await
+        .context("waiting for the user VM's root on /dev/vda")?;
+    let boot = wait_for_uos_hvc0(console, LOG_PREFIX).await?;
+    Ok(format!("{}{}{}", kernel, root, boot))
+}
+
+/// Asks the user VM for its root mount and returns the answer, logged.
+async fn read_mounts(console: &mut GuestConsole) -> Result<String, Error> {
+    console.send_command(MOUNTS_COMMAND).await.context("ask for the root mount")?;
+    let mounts = console
+        .wait_for_marker_with_timeout(MOUNTS_DONE, MOUNTS_TIMEOUT)
+        .await
+        .context("waiting for /proc/mounts")?;
+    log_transcript(LOG_PREFIX, &mounts);
+    Ok(mounts)
+}
+
+/// The first line of crosvm's log that tells of a notify that went neither
+/// through an HSM ioeventfd nor through crosvm's drain.
+fn find_notify_not_through_doorbell(crosvm_log: &str) -> Option<&str> {
+    crosvm_log.lines().find(|l| NOT_DOORBELL.iter().any(|m| l.contains(m)))
+}
+
 async fn run_crosvm_blk_rootfs(backend: GuestBackendKind) -> Result<(), Error> {
-    let guest = LinuxGuest::new();
-    let mut instance = GuestInstance::start_with(backend, &guest)
-        .on_timeout(Duration::from_secs(90), || Err(anyhow!("timed out awaiting the guest")))
-        .await?;
-
-    let result = crosvm_blk_rootfs(&guest, &mut instance).await.map_err(|err| anyhow!("{:?}", err));
-
-    // The user VM was ended above, whether or not its checks passed;
+    // crosvm_blk_rootfs ends its user VM whether or not the checks pass;
     // stopping the SOS guest also ends any uos vmm left behind.
-    instance.stop().await.context("stopping the guest")?;
-    result?;
+    with_linux_guest(backend, |guest, instance| Box::pin(crosvm_blk_rootfs(guest, instance)))
+        .await?;
     log::info!("crosvm_blk_rootfs_test: the user VM's root on virtio-blk kept a file");
     Ok(())
 }

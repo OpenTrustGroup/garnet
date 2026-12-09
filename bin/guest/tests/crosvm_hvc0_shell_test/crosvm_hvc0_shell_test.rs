@@ -26,9 +26,9 @@
 use anyhow::{bail, Context, Error};
 use fuchsia_async as fasync;
 use fuchsia_syslog as syslog;
-use guest_test::guest_session::{
-    console_at_shell, wait_for_uos_hvc0, wait_for_uos_init, with_linux_guest, UART_EARLYCON,
-    UOS_INITRD, UOS_KERNEL, VIRTIO_CONSOLE,
+use guest_test::guest_session::{console_at_shell, with_linux_guest};
+use guest_test::user_vm::{
+    wait_for_uos_hvc0, wait_for_uos_init, UART_EARLYCON, UOS_INITRD, UOS_KERNEL, VIRTIO_CONSOLE,
 };
 use guest_test::{
     crosvm_run_command, end_user_vm, log_transcript, retype_until_answered, GuestBackendKind,

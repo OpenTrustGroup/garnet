@@ -5,7 +5,8 @@
 // found in the LICENSE file.
 
 //! Runs, types at and ends the user VMs a test starts through
-//! `/dev/acrn_hsm`, and logs what they print.
+//! `/dev/acrn_hsm`, logs what they print, and names what the crosvm tests
+//! give crosvm for them.
 //!
 //! A user VM is nebula's `uos` vmm, created by a device model in the SOS
 //! guest. The device model's exit closes `/dev/acrn_hsm`, which destroys the
@@ -274,4 +275,77 @@ fn debug_write(line: &str) {
     unsafe {
         zx::sys::zx_debug_write(line.as_ptr(), line.len());
     }
+}
+
+/// The REE kernel the crosvm tests boot their user VMs from, on the guest's
+/// test-utility disk.
+pub const UOS_KERNEL: &str = "/test_utils/uos_Image";
+
+/// crosvm's 8250 as the user VM kernel's earlycon and console, fed by
+/// crosvm's stdin.
+pub const UART_CONSOLE: &str = "type=stdout,hardware=serial,num=1,earlycon,console,stdin";
+
+/// The user VM's initramfs, whose /init is uos_init, on the guest's
+/// test-utility disk.
+pub const UOS_INITRD: &str = "/test_utils/uos_initramfs.cpio.gz";
+
+/// The user VM kernel's line as it hands over to the initramfs's /init.
+pub const INIT_STARTED: &str = "Run /init as init process";
+
+/// How long the user VM kernel gets to boot as far as [`INIT_STARTED`].
+pub const INIT_STARTED_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Waits for the user VM kernel to start /init, logging the kernel's lines
+/// under `log_prefix` first, so that they are kept whatever init does; returns
+/// what the console printed.
+pub async fn wait_for_uos_init(
+    console: &mut GuestConsole,
+    log_prefix: &str,
+) -> Result<String, Error> {
+    wait_and_log(console, INIT_STARTED, INIT_STARTED_TIMEOUT, log_prefix)
+        .await
+        .context("waiting for the user VM kernel to start init")
+}
+
+/// crosvm's 8250 as the user VM kernel's earlycon only, with no input.
+pub const UART_EARLYCON: &str = "type=stdout,hardware=serial,num=1,earlycon";
+
+/// A virtio-pci console, the user VM kernel's console and its shell's, fed by
+/// crosvm's stdin.
+pub const VIRTIO_CONSOLE: &str = "type=stdout,hardware=virtio-console,num=1,console,stdin";
+
+/// What uos_init prints on hvc0 before it starts the shell there.
+pub const HVC0_READY: &str = "UOS_HVC0_READY";
+
+/// How long uos_init gets, once started, to print [`HVC0_READY`].
+pub const HVC0_READY_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Waits for uos_init's [`HVC0_READY`], logging what came before it under
+/// `log_prefix`; returns what the console printed.
+pub async fn wait_for_uos_hvc0(
+    console: &mut GuestConsole,
+    log_prefix: &str,
+) -> Result<String, Error> {
+    wait_and_log(console, HVC0_READY, HVC0_READY_TIMEOUT, log_prefix)
+        .await
+        .context("waiting for the user VM's init on hvc0")
+}
+
+/// How long the guest gets to make a disk image.
+pub const DISK_IMAGE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What the shell prints once [`make_disk_image`]'s image is made.
+const DISK_MADE: &str = "UOS_DISK_21";
+
+/// Makes a blank 16 MiB disk image at `path` in the guest, for crosvm to
+/// give a user VM.
+pub async fn make_disk_image(console: &mut GuestConsole, path: &str) -> Result<(), Error> {
+    let command =
+        format!("dd if=/dev/zero of={} bs=1M count=16 2>/dev/null; echo UOS_DISK_$((3*7))", path);
+    console.send_command(&command).await.context("make the disk image")?;
+    console
+        .wait_for_marker_with_timeout(DISK_MADE, DISK_IMAGE_TIMEOUT)
+        .await
+        .context("waiting for the disk image")?;
+    Ok(())
 }

@@ -37,7 +37,7 @@ mod old_wire;
 // guest; see //garnet/bin/guest/tests/openddk_manager_test.
 pub mod openddk_manager;
 pub mod openddk_vsock;
-mod user_vm;
+pub mod user_vm;
 
 pub use enclosed_guest::{
     EnclosedGuest, GuestBackendKind, GuestInstance, GuestKernel, LinuxGuest, ZirconGuest,

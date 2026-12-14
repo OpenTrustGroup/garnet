@@ -599,6 +599,13 @@ pub type zx_excp_policy_code_t = u32;
 #[derive(Copy, Clone)]
 pub struct zx_exception_context_t {
     pub arch: zx_exception_header_arch_t,
+    // NORA's zircon (the 2018 headers) reports a synthetic exception's code
+    // and data after the architecture's state; Nebula's release kernel has
+    // neither.
+    #[cfg(zircon_nora)]
+    pub synth_code: zx_excp_policy_code_t,
+    #[cfg(zircon_nora)]
+    pub synth_data: u32,
 }
 
 #[repr(C)]

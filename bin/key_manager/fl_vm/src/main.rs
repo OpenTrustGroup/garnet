@@ -25,10 +25,12 @@
 //! the edge loads and acknowledges before the round closes.
 //!
 //! The model is behind the [`fl_model::Model`] trait and travels as an
-//! opaque blob; the default is a tiny LoRA adapter (see
-//! //garnet/lib/rust/crates/fl_model). Keys come only
-//! from the Key Manager, wrapped to this VM, and the bus only ever carries
-//! ciphertext.
+//! opaque blob; the default is a tiny LoRA adapter, and `--model llama` a
+//! llama.cpp model the guest's fl_llama fine-tunes (see
+//! //garnet/lib/rust/crates/fl_model). A plaintext is a short JSON header
+//! followed by the blob as it is ([`pack`]), so a model of megabytes is not
+//! spelled out as JSON numbers. Keys come only from the Key Manager, wrapped
+//! to this VM, and the bus only ever carries ciphertext.
 //!
 //! Each VM's identity is a disk the host attaches, /dev/vdb, holding that VM's
 //! own private key and the Key Manager's public key (see
@@ -80,14 +82,22 @@ const DEFAULT_ROUNDS: u32 = 3;
 /// VMs subscribe to, and zenoh's default queue blocks the whole session once
 /// it is full, so each subscription keeps only the newest samples instead.
 const SUBSCRIPTION_DEPTH: usize = 64;
-/// How often the aggregator publishes the global model again until the edge
+/// How many copies of the global model the edge's subscription keeps: they
+/// are the same model republished, of up to megabytes each, and the edge
+/// drains them only after training.
+const GLOBAL_DEPTH: usize = 8;
+/// How soon the aggregator publishes the global model again until the edge
 /// answers. A subscription keeps no history, so an edge that subscribes late
-/// gets the next copy.
+/// gets the next copy. The wait doubles after each copy up to REPUBLISH_MAX:
+/// an edge that took a copy may train for minutes, and a model of megabytes
+/// every two seconds would only fill the bus and the edge's queue.
 const REPUBLISH: Duration = Duration::from_secs(2);
+const REPUBLISH_MAX: Duration = Duration::from_secs(32);
 
-/// Ciphertext frames: version, round id, AES-GCM nonce, ciphertext.
-const FRAME_VERSION: u8 = 1;
-const AAD_CONTEXT: &[u8] = b"otg-fl/v1";
+/// Ciphertext frames: version, round id, AES-GCM nonce, ciphertext. Version 2
+/// carries plaintexts made by [`pack`].
+const FRAME_VERSION: u8 = 2;
+const AAD_CONTEXT: &[u8] = b"otg-fl/v2";
 
 /// A string every plaintext update carries, so the host can check that none
 /// ever crossed the bus in the clear.
@@ -124,24 +134,47 @@ struct Args {
     identity: String,
 }
 
-/// An edge's trained parameters, before encryption.
+/// The header of an edge's trained parameters, before encryption; the
+/// parameters follow it ([`pack`]).
 #[derive(Serialize, Deserialize)]
 struct Update {
     canary: String,
     model: String,
     samples: u32,
-    params: Vec<u8>,
 }
 
-/// The global model as the aggregator sends it, before encryption. `last`
-/// marks the final model, sent after the last round's update.
+/// The header of the global model as the aggregator sends it, before
+/// encryption; the parameters follow it ([`pack`]). `last` marks the final
+/// model, sent after the last round's update.
 #[derive(Serialize, Deserialize)]
 struct Global {
     canary: String,
     model: String,
     round: u32,
     last: bool,
-    params: Vec<u8>,
+}
+
+/// A plaintext: the JSON header's length (u32, little-endian), the header,
+/// then the model's parameters as they are.
+fn pack<T: Serialize>(header: &T, params: &[u8]) -> Vec<u8> {
+    let json = serde_json::to_vec(header).expect("a header always serializes");
+    let len = u32::try_from(json.len()).expect("a header fits in u32");
+    [&len.to_le_bytes()[..], &json, params].concat()
+}
+
+/// Reverses [`pack`].
+fn unpack<T: serde::de::DeserializeOwned>(plaintext: &[u8]) -> Result<(T, Vec<u8>), String> {
+    let len = plaintext.get(..4).ok_or("a plaintext shorter than its length")?;
+    let len = u32::from_le_bytes(len.try_into().unwrap()) as usize;
+    let json = plaintext.get(4..4 + len).ok_or("a header longer than its plaintext")?;
+    let header = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+    Ok((header, plaintext[4 + len..].to_vec()))
+}
+
+/// Runs a model step, which may take seconds (fl_llama trains in a separate
+/// process), without holding up the runtime's other tasks, zenoh's among them.
+fn model_step<T>(step: impl FnOnce() -> T) -> T {
+    tokio::task::block_in_place(step)
 }
 
 /// This VM's identity disk: a JSON object padded with zero bytes.
@@ -280,7 +313,7 @@ fn open(
         .map_err(|_| "does not decrypt".to_string())
 }
 
-/// Waits for the first frame from `recv` that opens and parses, and returns it
+/// Waits up to `wait` for the first frame from `recv` that opens and parses, and returns it
 /// with the sender its key expression names. The bus is untrusted and anyone
 /// may publish on it, so a frame that does not open or parse is reported and
 /// skipped rather than ending the round; only the deadline does that.
@@ -289,6 +322,7 @@ fn open(
 async fn next_frame<T, E, Fut>(
     role: &str,
     kind: &str,
+    wait: Duration,
     key: &RoundKey,
     round_id: &RoundId,
     mut recv: impl FnMut() -> Fut,
@@ -299,7 +333,7 @@ where
     E: std::fmt::Display,
     Fut: std::future::Future<Output = Result<zenoh::sample::Sample, E>>,
 {
-    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let sample = match tokio::time::timeout(remaining, recv()).await {
@@ -337,23 +371,38 @@ fn parse_round_id(text: &str) -> Option<RoundId> {
     Some(RoundId(id))
 }
 
-/// Waits for `until` while publishing `frame` as the global model every
-/// [`REPUBLISH`], so an edge that subscribes after a copy went by gets the
-/// next one.
+/// Waits for `until` while publishing `frame` as the global model, again after
+/// [`REPUBLISH`], then after twice as long each time up to [`REPUBLISH_MAX`],
+/// so an edge that subscribes after a copy went by gets the next one.
 async fn while_publishing<T>(
     session: &zenoh::Session,
     frame: Vec<u8>,
     until: impl std::future::Future<Output = T>,
 ) -> T {
     tokio::pin!(until);
+    let mut wait = REPUBLISH;
     loop {
-        session
-            .put(GLOBAL_KEY_EXPR, frame.clone())
-            .await
-            .unwrap_or_else(|e| fail(format!("publish the global model: {}", e)));
+        // A model of megabytes is many fragments, which the default (drop
+        // when the link is busy) loses on a slow link; each copy waits for
+        // room instead, as the edge's update does. zenoh's put waits inside
+        // the call, not in its future, so it runs on a thread of its own, and
+        // `until` keeps its deadline while a copy waits: a stalled link ends
+        // the round there.
+        let (sender, copy) = (session.clone(), frame.clone());
+        let put = tokio::task::spawn_blocking(move || {
+            sender.put(GLOBAL_KEY_EXPR, copy).congestion_control(CongestionControl::Block).wait()
+        });
         tokio::select! {
             result = &mut until => return result,
-            _ = tokio::time::sleep(REPUBLISH) => {}
+            sent = put => match sent {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => fail(format!("publish the global model: {}", e)),
+                Err(e) => fail(format!("publish the global model: {}", e)),
+            },
+        }
+        tokio::select! {
+            result = &mut until => return result,
+            _ = tokio::time::sleep(wait) => wait = (wait * 2).min(REPUBLISH_MAX),
         }
     }
 }
@@ -367,15 +416,8 @@ fn seal_global(
     last: bool,
     params: &[u8],
 ) -> Vec<u8> {
-    let global = Global {
-        canary: CANARY.to_string(),
-        model: model.name().to_string(),
-        round,
-        last,
-        params: params.to_vec(),
-    };
-    let plaintext = serde_json::to_vec(&global).expect("a model always serializes");
-    seal(key, round_id, "global", me, &plaintext)
+    let global = Global { canary: CANARY.to_string(), model: model.name().to_string(), round, last };
+    seal(key, round_id, "global", me, &pack(&global, params))
 }
 
 async fn aggregator(
@@ -409,6 +451,9 @@ async fn aggregator(
         .unwrap_or_else(|e| fail(format!("declare the round queryable: {}", e)));
 
     let mut global = model.initial().unwrap_or_else(|e| fail(format!("initial model: {}", e)));
+    // What the edge sends only after a model step may take the model's own
+    // budget: a llama.cpp step under TCG takes minutes.
+    let step_wait = model.step_budget().unwrap_or(TIMEOUT);
     for round in 1..=rounds {
         let round_id =
             match call(&session, &client, Operation::OpenRound { purpose: PURPOSE.into() }).await {
@@ -421,27 +466,27 @@ async fn aggregator(
 
         let frame = seal_global(&key, &round_id, &me, &*model, round, false, &global);
         let name = model.name();
-        let (sender, update) = while_publishing(
+        let (sender, (samples, params)) = while_publishing(
             &session,
             frame,
             next_frame(
                 "aggregator",
                 "delta",
+                step_wait,
                 &key,
                 &round_id,
                 || deltas.recv_async(),
                 last_segment,
                 |plaintext| {
-                    let update: Update =
-                        serde_json::from_slice(plaintext).map_err(|e| e.to_string())?;
+                    let (update, params): (Update, Vec<u8>) = unpack(plaintext)?;
                     if update.model != name {
                         return Err(format!("an update of model {}", update.model));
                     }
                     if update.samples == 0 {
                         return Err("an update of no samples".to_string());
                     }
-                    model.check(&update.params)?;
-                    Ok(update)
+                    model.check(&params)?;
+                    Ok((update.samples, params))
                 },
             ),
         )
@@ -450,10 +495,9 @@ async fn aggregator(
             "aggregator: round {}: decrypted the update from {} ({} samples)",
             round,
             sender,
-            update.samples
+            samples
         );
-        global = model
-            .aggregate(&global, &[(update.params, update.samples)])
+        global = model_step(|| model.aggregate(&global, &[(params, samples)]))
             .unwrap_or_else(|e| fail(format!("aggregate: {}", e)));
 
         if round == rounds {
@@ -472,6 +516,7 @@ async fn aggregator(
                 next_frame(
                     "aggregator",
                     "done",
+                    step_wait,
                     &key,
                     &round_id,
                     || done.recv_async(),
@@ -524,6 +569,16 @@ async fn next_round(session: &zenoh::Session, last: Option<RoundId>) -> RoundId 
     }
 }
 
+/// Prints `model`'s held-out loss on `global`, if it has held-out data. The
+/// line does not read as a loss line ("round N loss", "final loss"): the host
+/// test requires those to fall, and a held-out loss need not.
+fn report_heldout(model: &dyn Model, global: &[u8], when: &str) {
+    if let Some(result) = model_step(|| model.evaluate_heldout(global)) {
+        let loss = result.unwrap_or_else(|e| fail(format!("evaluate held-out: {}", e)));
+        say!("edge: held-out loss {} {:e}", when, loss);
+    }
+}
+
 async fn edge(
     session: zenoh::Session,
     me: String,
@@ -533,7 +588,7 @@ async fn edge(
 ) {
     let globals = session
         .declare_subscriber(GLOBAL_KEY_EXPR)
-        .with(RingChannel::new(SUBSCRIPTION_DEPTH))
+        .with(RingChannel::new(GLOBAL_DEPTH))
         .await
         .unwrap_or_else(|e| fail(format!("subscribe to the global model: {}", e)));
     let name = model.name();
@@ -541,7 +596,7 @@ async fn edge(
     // Takes the global model of `round`, the final one if `last`.
     let parse_global = |round: u32, last: bool| {
         move |plaintext: &[u8]| {
-            let global: Global = serde_json::from_slice(plaintext).map_err(|e| e.to_string())?;
+            let (global, params): (Global, Vec<u8>) = unpack(plaintext)?;
             if global.model != name {
                 return Err(format!("a global model of model {}", global.model));
             }
@@ -551,8 +606,8 @@ async fn edge(
                     global.round, global.last
                 ));
             }
-            checked.check(&global.params)?;
-            Ok(global)
+            checked.check(&params)?;
+            Ok(params)
         }
     };
 
@@ -566,6 +621,7 @@ async fn edge(
         let (_, global) = next_frame(
             "edge",
             "global",
+            TIMEOUT,
             &key,
             &round_id,
             || globals.recv_async(),
@@ -573,15 +629,23 @@ async fn edge(
             parse_global(round, false),
         )
         .await;
-        let loss =
-            model.evaluate(&global.params).unwrap_or_else(|e| fail(format!("evaluate: {}", e)));
+        let started = std::time::Instant::now();
+        let loss = model_step(|| model.evaluate(&global))
+            .unwrap_or_else(|e| fail(format!("evaluate: {}", e)));
         say!("edge: round {} loss {:e}", round, loss);
+        report_heldout(&*model, &global, &format!("before round {}", round));
+        let evaluated = started.elapsed();
 
         let (params, samples) =
-            model.train(&global.params).unwrap_or_else(|e| fail(format!("train: {}", e)));
-        let update =
-            Update { canary: CANARY.to_string(), model: name.to_string(), samples, params };
-        let plaintext = serde_json::to_vec(&update).expect("an update always serializes");
+            model_step(|| model.train(&global)).unwrap_or_else(|e| fail(format!("train: {}", e)));
+        say!(
+            "edge: round {}: evaluated in {:.1} s, trained in {:.1} s",
+            round,
+            evaluated.as_secs_f32(),
+            (started.elapsed() - evaluated).as_secs_f32()
+        );
+        let update = Update { canary: CANARY.to_string(), model: name.to_string(), samples };
+        let plaintext = pack(&update, &params);
         session
             .put(format!("{}/{}", DELTA_KEY_EXPR, me), seal(&key, &round_id, "delta", &me, &plaintext))
             // Sent once, so it waits for room rather than being dropped.
@@ -594,6 +658,7 @@ async fn edge(
             let (_, last_global) = next_frame(
                 "edge",
                 "global",
+                TIMEOUT,
                 &key,
                 &round_id,
                 || globals.recv_async(),
@@ -601,10 +666,10 @@ async fn edge(
                 parse_global(round, true),
             )
             .await;
-            let loss = model
-                .evaluate(&last_global.params)
+            let loss = model_step(|| model.evaluate(&last_global))
                 .unwrap_or_else(|e| fail(format!("evaluate: {}", e)));
             say!("edge: final loss {:e}", loss);
+            report_heldout(&*model, &last_global, "of the final model");
             session
                 .put(format!("{}/{}", DONE_KEY_EXPR, me), seal(&key, &round_id, "done", &me, b"ok"))
                 .congestion_control(CongestionControl::Block)

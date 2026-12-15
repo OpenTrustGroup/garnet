@@ -408,7 +408,7 @@ async fn aggregator(
         .await
         .unwrap_or_else(|e| fail(format!("declare the round queryable: {}", e)));
 
-    let mut global = model.initial();
+    let mut global = model.initial().unwrap_or_else(|e| fail(format!("initial model: {}", e)));
     for round in 1..=rounds {
         let round_id =
             match call(&session, &client, Operation::OpenRound { purpose: PURPOSE.into() }).await {
@@ -453,7 +453,7 @@ async fn aggregator(
             update.samples
         );
         global = model
-            .aggregate(&[(update.params, update.samples)])
+            .aggregate(&global, &[(update.params, update.samples)])
             .unwrap_or_else(|e| fail(format!("aggregate: {}", e)));
 
         if round == rounds {

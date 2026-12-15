@@ -136,9 +136,9 @@ impl Model for Lora8 {
 
     /// The usual LoRA start: small `A`, zero `B`, so the adapter starts as a
     /// no-op on the base layer.
-    fn initial(&self) -> Vec<u8> {
+    fn initial(&self) -> Result<Vec<u8>, String> {
         let a = Seeded(0x4c6f_5241_2d69_6e69).fill(RANK * DIM, 0.5);
-        Lora8::encode(&a, &[0.0; DIM * RANK])
+        Ok(Lora8::encode(&a, &[0.0; DIM * RANK]))
     }
 
     fn check(&self, blob: &[u8]) -> Result<(), String> {
@@ -186,7 +186,8 @@ impl Model for Lora8 {
     /// With one edge this is that edge's adapter. With several, averaging `A`
     /// and `B` separately only approximates averaging the updates `B·A`, a
     /// known limit of federated LoRA that a real deployment has to address.
-    fn aggregate(&self, updates: &[(Vec<u8>, u32)]) -> Result<Vec<u8>, String> {
+    /// The adapter is nothing but its values, so `global` adds nothing.
+    fn aggregate(&self, _global: &[u8], updates: &[(Vec<u8>, u32)]) -> Result<Vec<u8>, String> {
         let total: u32 = updates.iter().map(|(_, n)| n).sum();
         if total == 0 {
             return Err("no samples".to_string());
@@ -210,11 +211,11 @@ mod tests {
     #[test]
     fn three_rounds_learn() {
         let model = Lora8::new();
-        let mut global = model.initial();
+        let mut global = model.initial().unwrap();
         let mut losses = vec![model.evaluate(&global).unwrap()];
         for _ in 0..3 {
             let update = model.train(&global).unwrap();
-            global = model.aggregate(&[update]).unwrap();
+            global = model.aggregate(&global, &[update]).unwrap();
             losses.push(model.evaluate(&global).unwrap());
         }
         println!("losses {:?}", losses);

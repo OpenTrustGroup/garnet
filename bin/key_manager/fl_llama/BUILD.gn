@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Copyright 2026 Open Trust Group. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# One federated-learning step on a llama.cpp model (fine-tune or evaluate),
+# which //garnet/bin/key_manager/fl_vm runs inside the Linux guest for its
+# `llama` model: see fl_llama.cc. Built in the linux_arm64_modern guest
+# toolchain, which llama.cpp's C++17 needs, and packed onto the guest's
+# utility romfs by //garnet/bin/guest/sos:test_utils, which only venus-ci
+# builds.
+executable("fl_llama") {
+  sources = [ "fl_llama.cc" ]
+  deps = [ "//third_party/llama.cpp:llama" ]
+}

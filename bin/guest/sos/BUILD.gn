@@ -41,13 +41,15 @@ action("gen_qemu_tbox_test_dtb") {
 }
 
 # The guest-side test utilities, packed into a read-only romfs image the vmm
-# attaches to the guest as a block device.  They are built by the linux_arm64
-# guest toolchain, so each binary comes from that toolchain's output directory
-# rather than this one.
+# attaches to the guest as a block device.  They are built by the guest
+# toolchains, linux_arm64 and (for fl_llama, which is C++17) linux_arm64_modern,
+# so each binary comes from its toolchain's output directory rather than this
+# one.
 #
-# Only the venus-ci verification venue builds them.  The image is around 20 MB
-# and every other venue's guest would carry it without ever mounting it; this
-# gate is the same one the /features devicetree and Fxfs are behind.
+# Only the venus-ci verification venue builds them.  The image is around 50 MB
+# (llama.cpp's fl_llama and its model among the rest) and every other venue's
+# guest would carry it without ever mounting it; this gate is the same one the
+# /features devicetree and Fxfs are behind.
 if (zircon_project == "venus-ci") {
   test_utils_romfs_image = "$target_out_dir/test_utils.romfs"
 
@@ -57,8 +59,20 @@ if (zircon_project == "venus-ci") {
       "//garnet/bin/guest/tests/zenoh_vsock_peer(//build/toolchain:linux_arm64)"
   fl_vm_label = "//garnet/bin/key_manager/fl_vm(//build/toolchain:linux_arm64)"
 
+  # fl_vm's llama model: the llama.cpp step it runs, built by the guest
+  # toolchain with a modern compiler, the stories260K model it starts from,
+  # and the edge's local text with a held-out text to measure it on.
+  fl_llama_label = "//garnet/bin/key_manager/fl_llama(//build/toolchain:linux_arm64_modern)"
+  fl_llama_inputs = [
+    get_label_info(fl_llama_label, "root_out_dir") + "/fl_llama",
+    "//third_party/llama.cpp/otg/models/stories260K.gguf",
+    "//garnet/bin/key_manager/fl_llama/data/fl_llama_edge.txt",
+    "//garnet/bin/key_manager/fl_llama/data/fl_llama_heldout.txt",
+  ]
+
   romfs_image("test_utils") {
     deps = [
+      fl_llama_label,
       fl_vm_label,
       virtio_vsock_test_util_label,
       zenoh_vsock_peer_label,
@@ -70,6 +84,7 @@ if (zircon_project == "venus-ci") {
       get_label_info(zenoh_vsock_peer_label, "root_out_dir") +
           "/zenoh_vsock_peer",
     ]
+    inputs += fl_llama_inputs
     output = test_utils_romfs_image
   }
 

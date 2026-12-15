@@ -26,10 +26,15 @@
 //! also keeps publishing junk on the keys the VMs listen on, which they must
 //! skip: the bus is untrusted, and a stray message may not end the round.
 //!
-//! The edge trains a tiny LoRA adapter over several rounds and prints its loss
-//! on its local data before each round and for the final model; the test
-//! requires the loss to fall every round, so the model really learns from the
-//! encrypted exchange.
+//! The edge trains over several rounds and prints its loss on its local data
+//! before each round and for the final model; the test requires the loss to
+//! fall every round, so the model really learns from the encrypted exchange.
+//! Each test trains one of fl_vm's models: the tiny LoRA adapter `lora8`, or
+//! `llama`, stories260K fine-tuned by llama.cpp (fl_llama) in the guest, whose
+//! edge also reports its loss on held-out text. The two tests boot the same
+//! guests, so run them one at a time: name one with --exact, as each CI entry
+//! does, or pass --test-threads=1. The binary cannot serialize them itself:
+//! built with -Zpanic_abort_tests, it runs each test in a process of its own.
 //!
 //! Each guest is driven from its own thread on its own `fuchsia_async`
 //! executor, and the router runs on a tokio runtime, as in
@@ -88,6 +93,9 @@ const ROUNDS: usize = 3;
 /// what stopping both guests and printing the diagnostics after a hang are
 /// given, so a hang ends here rather than in a kill.
 const DEADLINE: Duration = Duration::from_secs(780);
+/// As DEADLINE, for the llama model, whose edge trains for minutes each round
+/// under TCG; it stays 120 s inside that CI entry's 1500 s.
+const LLAMA_DEADLINE: Duration = Duration::from_secs(1380);
 /// For stopping a guest once the test is over. The two guests stop on their
 /// own threads at once, inside what DEADLINE leaves of the CI entry.
 const STOP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -202,6 +210,7 @@ enum FromGuest {
 /// aggregator is kept off the ramdisks the edge is still reading.
 fn drive_guest(
     vm: Vm,
+    model: &'static str,
     deadline: Instant,
     to_router: std_mpsc::Sender<FromGuest>,
     gated: Option<std_mpsc::Receiver<()>>,
@@ -261,8 +270,9 @@ fn drive_guest(
             to_router.send(FromGuest::Ready).map_err(|_| anyhow!("the router went away"))?;
             start.recv_timeout(left(deadline)).map_err(|_| anyhow!("the router never started"))?;
             let rounds = ROUNDS.to_string();
-            let command =
-                guest.test_util_command("fl_vm", &["--role", vm.role(), "--rounds", &rounds]).join(" ");
+            let command = guest
+                .test_util_command("fl_vm", &["--role", vm.role(), "--model", model, "--rounds", &rounds])
+                .join(" ");
             console.send_command(&command).map_err(|e| anyhow!("send command: {:?}", e)).await?;
             step("fl_vm started");
             read_until_done(&mut console, vm, deadline).await
@@ -321,11 +331,14 @@ async fn read_until_done(
             }
         }
     }
-    Err(anyhow!("fl_vm did not finish within the test's {:?}: {:?}", DEADLINE, lines))
+    Err(anyhow!("fl_vm did not finish by the test's deadline: {:?}", lines))
 }
 
-#[test]
-fn edge_and_aggregator_complete_an_encrypted_round() {
+/// Runs fl_vm's whole training with `model` in both guests, and checks what
+/// holds for every model: the edge's loss falls every round, the aggregator
+/// decrypted every update, and only ciphertext crossed the bus. Returns the
+/// edge's losses (before each round, then of the final model) and its lines.
+fn run_rounds(model: &'static str, budget: Duration) -> (Vec<f32>, Vec<String>) {
     // The router says why it refused a link or a session only in its log.
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::new(
@@ -333,8 +346,9 @@ fn edge_and_aggregator_complete_an_encrypted_round() {
         ))
         .with_ansi(false)
         .with_writer(std::io::stdout)
-        .init();
-    let deadline = Instant::now() + DEADLINE;
+        .try_init()
+        .ok();
+    let deadline = Instant::now() + budget;
     let (to_router, from_guests) = std_mpsc::channel();
     let mut starts = Vec::new();
     let mut finishes = Vec::new();
@@ -354,7 +368,7 @@ fn edge_and_aggregator_complete_an_encrypted_round() {
             std::thread::Builder::new()
                 .name(format!("guest-{}", vm.role()))
                 .spawn(move || {
-                    drive_guest(vm, deadline, to_router, gate, release, start_rx, finish_rx)
+                    drive_guest(vm, model, deadline, to_router, gate, release, start_rx, finish_rx)
                 })
                 .expect("spawn a guest thread"),
         );
@@ -383,7 +397,7 @@ fn edge_and_aggregator_complete_an_encrypted_round() {
     };
 
     // The edge's loss before each round and for the final model: it must fall
-    // every time, and end well below where it started.
+    // every time.
     let losses: Vec<f32> = edge
         .iter()
         .filter_map(|l| {
@@ -394,9 +408,13 @@ fn edge_and_aggregator_complete_an_encrypted_round() {
             loss.parse().ok()
         })
         .collect();
+    // The test prints nothing when it passes, so the edge's figures go to the
+    // debug log, which reaches the serial console either way.
+    for line in edge.iter().filter(|l| l.contains(" loss ") || l.contains(" trained in ")) {
+        fuchsia_syslog::debug_write(&format!("fl_encrypted_round_test: {}: {}\n", model, line));
+    }
     assert_eq!(losses.len(), ROUNDS + 1, "loss lines: {:?}", losses);
     assert!(losses.windows(2).all(|w| w[1] < w[0]), "the loss did not fall: {:?}", losses);
-    assert!(losses[ROUNDS] < 0.1 * losses[0], "the model hardly learned: {:?}", losses);
     let updates = aggregator
         .iter()
         .filter(|l| {
@@ -409,16 +427,35 @@ fn edge_and_aggregator_complete_an_encrypted_round() {
     let global = tapped.iter().find(|(key, _)| key == GLOBAL_KEY);
     assert!(delta.is_some(), "no update crossed the bus: {:?}", keys(&tapped));
     assert!(global.is_some(), "no global model crossed the bus: {:?}", keys(&tapped));
-    for (key, payload) in &tapped {
-        assert!(
-            !payload.windows(CANARY.len()).any(|w| w == CANARY),
-            "plaintext crossed the bus on {}",
-            key
-        );
+    for (key, plaintext) in &tapped {
+        assert!(!plaintext, "plaintext crossed the bus on {}", key);
     }
+    (losses, edge)
 }
 
-fn keys(tapped: &[(String, Vec<u8>)]) -> Vec<&str> {
+#[test]
+fn edge_and_aggregator_complete_an_encrypted_round() {
+    let (losses, _) = run_rounds("lora8", DEADLINE);
+    // The adapter fits its local data almost exactly.
+    assert!(losses[ROUNDS] < 0.1 * losses[0], "the model hardly learned: {:?}", losses);
+}
+
+#[test]
+fn llama_model_learns_over_encrypted_rounds() {
+    let (losses, edge) = run_rounds("llama", LLAMA_DEADLINE);
+    // stories260K fine-tuned on the edge's stories: from 1.72 to 0.98 (nats per
+    // token) when this was written, and the same on every run, as fl_llama
+    // trains on one thread, through the windows in order.
+    assert!(losses[ROUNDS] < 0.75 * losses[0], "the model hardly learned: {:?}", losses);
+    // The edge also measured every global model on stories it never trains
+    // on. That loss need not fall every round (the model starts to overfit by
+    // the last one), so it is reported rather than required to fall.
+    let heldout: Vec<&String> =
+        edge.iter().filter(|l| l.starts_with("fl-vm: edge: held-out loss ")).collect();
+    assert_eq!(heldout.len(), ROUNDS + 1, "held-out lines: {:?}", heldout);
+}
+
+fn keys(tapped: &[(String, bool)]) -> Vec<&str> {
     tapped.iter().map(|(key, _)| key.as_str()).collect()
 }
 
@@ -429,7 +466,7 @@ fn run_router(
     deadline: Instant,
     from_guests: std_mpsc::Receiver<FromGuest>,
     starts: Vec<std_mpsc::Sender<()>>,
-) -> Result<(Vec<String>, Vec<String>, Vec<(String, Vec<u8>)>), String> {
+) -> Result<(Vec<String>, Vec<String>, Vec<(String, bool)>), String> {
     // Neither guest is started until both have a shell. The aggregator boots
     // only after the edge, and fl_vm's own timeouts cover its round, not the
     // other guest's boot.
@@ -467,10 +504,14 @@ fn run_router(
         let _tap = tokio::time::timeout(
             step_timeout(deadline),
             session.declare_subscriber(ROUND_TAP).callback(move |sample| {
-                tap.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push((
-                    sample.key_expr().as_str().to_string(),
-                    sample.payload().to_bytes().to_vec(),
-                ));
+                // Look for the canary now and keep only the answer: a llama
+                // round sends the 1.2 MB model many times, and keeping every
+                // copy would exhaust the emulated target's memory.
+                let payload = sample.payload().to_bytes();
+                let plaintext = payload.windows(CANARY.len()).any(|w| w == CANARY);
+                tap.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push((sample.key_expr().as_str().to_string(), plaintext));
             }),
         )
         .await

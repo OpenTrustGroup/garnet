@@ -25,6 +25,7 @@ rustc_binary("fl_encrypted_round_test") {
     "//garnet/lib/rust/crates/fidl:fidl",
     "//garnet/lib/rust/crates/fuchsia_async:fuchsia_async",
     "//garnet/lib/rust/crates/key_manager",
+    "//garnet/lib/rust/crates/shim/fuchsia_syslog",
     "//garnet/lib/rust/crates/shim/tokio_vsock",
     "//garnet/lib/rust/crates/shim/zircon/fuchsia_zircon",
     "//third_party/rust-crates/mirrors/zenoh:zenoh",

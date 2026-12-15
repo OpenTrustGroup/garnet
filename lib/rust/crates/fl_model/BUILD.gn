@@ -12,6 +12,7 @@ rustc_library("fl_model") {
   edition = "2021"
   with_unit_tests = true
   sources = [
+    "src/gguf.rs",
     "src/lib.rs",
     "src/lora.rs",
   ]

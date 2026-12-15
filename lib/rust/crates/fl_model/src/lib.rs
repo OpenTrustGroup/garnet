@@ -11,6 +11,7 @@
 //! instance a LoRA adapter trained by llama.cpp, plugs in by implementing
 //! [`Model`] and adding one arm to [`by_name`].
 
+pub mod gguf;
 pub mod lora;
 
 /// What one federated-learning round needs from a model.

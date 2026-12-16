@@ -20,8 +20,9 @@ shared_library("utrace") {
       "nbl_utrace.c",
       "utrace_impl.cpp",
       "utrace_impl.h",
-      "//garnet/lib/utrace/fidl/utrace_link.fidl",
   ]
+  # (not a source: the gn NORA-dev builds with takes only what it compiles)
+  inputs = [ "//garnet/lib/utrace/fidl/utrace_link.fidl" ]
 
   output_name = "utrace"
   deps = [

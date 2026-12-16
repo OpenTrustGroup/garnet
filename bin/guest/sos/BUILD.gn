@@ -113,7 +113,7 @@ package("sos") {
 
   # The utilities travel with the vmm rather than in the guest's rootfs, so the
   # rootfs stays the one the product ships and the vmm reaches the image at
-  # /pkg/data -- its own package -- when tbox_test.lua names it.
+  # /pkg/data -- its own package -- when test_guest.lua names it.
   # The test guest's devicetree (tbox_test.lua) too is venus-ci's only.
   if (zircon_project == "venus-ci") {
     deps += [

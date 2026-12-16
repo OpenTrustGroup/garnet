@@ -5,6 +5,14 @@
             "file": "garnet/bin/guest_manager/data/guest_manager_ci.pb.txt"
         },
         {
+            "bootfs_path": "data/test_guest.lua",
+            "file": "garnet/bin/guest/sos/qemu/test_guest.lua"
+        },
+        {
+            "bootfs_path": "data/sos_test.lua",
+            "file": "garnet/bin/guest/sos/qemu/sos_test.lua"
+        },
+        {
             "bootfs_path": "data/tbox_test.lua",
             "file": "garnet/bin/guest/sos/qemu/tbox_test.lua"
         },

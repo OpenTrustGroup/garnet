@@ -18,13 +18,14 @@
 //! The table comes from
 //! `//garnet/bin/guest_manager/data/guest_manager_ci.pb.txt`, installed as
 //! `/system/data/guest_manager_ci.pb.txt`, which the CI image ships and the
-//! manager prefers. It carries one guest.
+//! manager prefers. It carries three, one per slot; this test asks about the
+//! SOS slot's.
 
 use anyhow::{anyhow, Error};
 use fuchsia_async as fasync;
 use guest_test::openddk_manager::OpenDdkGuestManager;
 
-/// The tbox guest, which the CI guest table puts in the SOS slot.
+/// The sos guest, which the CI guest table puts in the SOS slot.
 const CONFIGURED_VMID: i8 = -1;
 
 /// A vmid the CI table does not carry. It is negative because a vmid is a

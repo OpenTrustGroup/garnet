@@ -31,21 +31,27 @@ use std::time::{Duration, Instant};
 /// them.
 const OPENDDK_GUEST_CID: u32 = 10;
 
-/// The guest table entry the Linux guest tests use: `tbox`, which the CI image
-/// leaves stopped, so each test launches the guest it needs and destroys it
-/// again.
+/// The guest table entry the single-guest Linux tests use: `sos`, which the CI
+/// image leaves stopped, so each test launches the guest it needs and destroys
+/// it again.
 ///
 /// The hypervisor knows exactly three guests -- it maps a user vmid onto
 /// `Guest::VMID_SOS`, `VMID_ALPS` or `VMID_TBOX` and indexes arrays of
-/// `MAX_VM_NUM` by the result. tbox runs in the SOS slot, user vmid -1: a
-/// guest there can host user VMs as an SOS does (the crosvm tests), and
-/// nothing else in the CI image takes that slot.
+/// `MAX_VM_NUM` by the result. `sos` runs in the SOS slot, user vmid -1, and
+/// plays the SOS: it is the guest that hosts user VMs (the crosvm and HSM
+/// tests), whose own vmid is then the ALPS slot's.
 const OPENDDK_LINUX_VMID: i8 = -1;
 
-/// The second guest table entry the Linux guest tests use: `tbox2`, which runs
-/// the same test configuration as `tbox` in a reserved memory region of its own,
-/// so a test that needs two guests at once can hold both.
+/// The federated-learning aggregator's guest table entry, `tbox2`, in the ALPS
+/// slot (user vmid 0): the common test configuration in a reserved memory region
+/// of its own, so a test that needs two guests at once can hold it beside
+/// either of the others.
 const OPENDDK_LINUX_VMID_2: i8 = 0;
+
+/// The federated-learning edge's guest table entry, `tbox`, in the TBox slot
+/// (user vmid 1): the common test configuration with the edge's identity, and no
+/// VHM, as it hosts no user VM.
+const OPENDDK_FL_EDGE_VMID: i8 = 1;
 
 /// A vmid no guest table entry carries, for a guest the open-ddk manager cannot
 /// launch. The three the hypervisor knows are -1, 0 and 1.
@@ -162,6 +168,13 @@ impl LinuxGuest {
     /// endpoint.
     pub fn second() -> LinuxGuest {
         LinuxGuest { vmid: OPENDDK_LINUX_VMID_2 }
+    }
+
+    /// The federated-learning edge, `tbox`, in the TBox slot: the guest a
+    /// federated-learning test runs the edge in beside [`LinuxGuest::second`],
+    /// the aggregator.
+    pub fn edge() -> LinuxGuest {
+        LinuxGuest { vmid: OPENDDK_FL_EDGE_VMID }
     }
 }
 

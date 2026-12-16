@@ -32,7 +32,7 @@
 //! by registering a host listener and carrying a connection over it.
 //!
 //! The vmm's other vsock device, the in-process one, is not covered end to end
-//! here. There is one Linux guest to run against -- the tbox guest, which this
+//! here. There is one Linux guest to run against -- the sos guest, which this
 //! test launches -- and its table entry names one of the two devices. It names
 //! the out-of-process device, because that is the path this tree added;
 //! the in-process device keeps the unit coverage it has always had in

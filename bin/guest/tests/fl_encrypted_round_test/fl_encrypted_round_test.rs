@@ -114,7 +114,8 @@ const STACK_SIZE: usize = 16 * 1024 * 1024;
 #[derive(Clone, Copy)]
 struct Vm {
     role: &'static str,
-    /// Whether this VM runs in the second test guest, tbox2.
+    /// Whether this VM runs in the aggregator's guest, tbox2, rather than the
+    /// edge's, tbox.
     second: bool,
 }
 
@@ -123,7 +124,7 @@ impl Vm {
         if self.second {
             LinuxGuest::second()
         } else {
-            LinuxGuest::new()
+            LinuxGuest::edge()
         }
     }
 

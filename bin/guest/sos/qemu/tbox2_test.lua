@@ -4,8 +4,12 @@
 -- Use of this source code is governed by a BSD-style license that can be
 -- found in the LICENSE file.
 
--- The second test guest, tbox2: the tbox test configuration with the
--- aggregator's federated-learning identity attached instead of the edge's.
--- Everything else is shared, so it lives in tbox_test.lua alone.
-fl_vm = "aggregator"
-dofile("/system/data/tbox_test.lua")
+-- The federated-learning aggregator's test guest, tbox2, in the ALPS slot
+-- (guest_manager_ci.pb.txt): the common test configuration plus the
+-- aggregator's identity.
+dofile("/system/data/test_guest.lua")
+
+-- The aggregator's identity, on a disk of its own that the guest sees as
+-- /dev/vdb (after the test utilities' /dev/vda): its private key and the Key
+-- Manager's public key, from //garnet/bin/key_manager:dev_keys.
+sos_config:setBlockDevice("/pkg/data/identity/aggregator.img")

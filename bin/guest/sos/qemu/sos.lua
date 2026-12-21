@@ -3,6 +3,50 @@ print("we are in sos config lua")
 --  cpus
 sos_config:setCpus(4)
 
+-- vCPU scheduling, as the MT8668 board product's SOS (sos_mt8668.lua) has
+-- it, for QEMU's 4 cpus: its periods, the budgets of its cpus 0-3, its
+-- sched priorities and timeslices, vCPU priority and policy. Without them
+-- every SOS vCPU runs at the kernel's VM-call priority (24), above the
+-- VMM's threads, which then wait behind vCPUs spinning for them (kernel
+-- switch WITH_QEMU_VCPU_SCHED takes them on QEMU). No physical-cpus list:
+-- each vCPU joins its own cpu's group without one, and the affinity call
+-- it adds is one NORA's zircon refuses, which the VMM treats as fatal.
+--  periods
+Period = {5000,5000,5000,5000}
+for i = 1, #Period do
+    sos_config:setPeriods(Period[i])
+end
+
+--  budgets
+Budget = {2000,2000,2000,2000}
+for i = 1, #Budget do
+    sos_config:setBudgets(Budget[i])
+end
+
+-- sched-priority
+SchedPriority = {2,2,4}
+for i = 1, #SchedPriority do
+    sos_config:setSchedPriority(SchedPriority[i])
+end
+
+-- sched-timeslice
+SchedTimeslice = {200,200,100}
+for i = 1, #SchedTimeslice do
+    sos_config:setSchedTimeslice(SchedTimeslice[i])
+end
+
+-- vcpus-priority
+VcpusPriority = {0,0,0,0}
+for i = 1, #VcpusPriority do
+    sos_config:setVcpuPriority(VcpusPriority[i])
+end
+
+-- sched-policy
+SchedPolicy = {1,1,1,1}
+for i = 1, #SchedPolicy do
+    sos_config:setSchedPolicy(SchedPolicy[i])
+end
+
 --  vgic
 --  gicd_paddr
 --  gicr_paddr

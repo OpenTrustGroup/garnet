@@ -20,6 +20,24 @@ print("we are in test guest config lua")
 --  finishes binding under QEMU and leaves the guest stalled in its SMP bringup.
 sos_config:setCpus(1)
 
+--  scheduling
+--  Each time a vcpu leaves for the vmm, Nebula's kernel raises its thread to
+--  the vm-call priority (24), and only a per-cpu group scheduling policy
+--  lowers it again. The MT8668 board product's SOS configuration
+--  (sos_mt8668.lua) sets a 5000 us period and policy 1 for every cpu; the
+--  CI images have no SOS, so without these every cpu keeps the default
+--  policy, and a test guest's vcpu that keeps its cpu busy stays at 24,
+--  above the platform watchdog thread (18): on the board, the board is
+--  reset by its watchdog (nora-ci 125, target.crosvm.blk_rootfs; and the
+--  llama FL round). With policy 1 the vcpu runs at 16. The settings are
+--  per cpu group, for the board's 8 cpus: QEMU's board takes them with
+--  nebula/zircon NORA's WITH_QEMU_VCPU_SCHED, and a kernel without them
+--  refuses the requests, which the vmm ignores.
+for cpu = 1, 8 do
+    sos_config:setPeriods(5000)
+    sos_config:setSchedPolicy(1)
+end
+
 --  vgic
 --  gicd_paddr
 --  gicr_paddr

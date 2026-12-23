@@ -1334,8 +1334,16 @@ void GuestConfig::ConfigCheck() {
               << tipc_vq_notifier_irq_;
   }
   if (vhm_irq_) {
+#if NORA_VHM_IN_USERSPACE
+    // NORA's zircon: machina keeps VHM in userspace and kicks the guest with
+    // a virtual interrupt, as this kernel cannot set a passed-through one
+    // pending. The vhm-irq a configuration passes through for Nebula's
+    // kernel VHM stays virtual.
+    irqs.erase(std::remove(irqs.begin(), irqs.end(), vhm_irq_), irqs.end());
+#else
     auto irq = std::find(irqs.begin(), irqs.end(), vhm_irq_);
     FXL_CHECK(irq != irqs.end()) << "vhm-irq must set passthrough:" << vhm_irq_;
+#endif
 
     auto movable = std::find(irqs_movable.begin(), irqs_movable.end(), vhm_irq_);
     FXL_CHECK(movable == irqs_movable.end()) << "vhm-irq can not set movable:" << vhm_irq_;

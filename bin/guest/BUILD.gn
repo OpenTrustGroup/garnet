@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 import("//build/grt/config.gni")  # zircon_project
+import("//build/otg/config.gni")
 import("//build/package.gni")
 
 source_set("lib") {
@@ -43,6 +44,10 @@ source_set("lib") {
   configs += [ "//garnet/lib/venus_ci:venue" ]
 
   defines = [ "_ALL_SOURCE=1" ]
+  if (zircon_nora) {
+    # machina's VHM is in userspace on NORA's zircon (lib/machina/BUILD.gn)
+    defines += [ "NORA_VHM_IN_USERSPACE=1" ]
+  }
 }
 
 source_set("vmm_controller_teardown") {

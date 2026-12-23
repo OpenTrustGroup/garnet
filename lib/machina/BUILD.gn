@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/otg/config.gni")
 import("//build/package.gni")
 
 source_set("watchdog_policy") {
@@ -191,9 +192,17 @@ shared_library("machina") {
     "RPROC_NOTIFY_WITH_PHYS_IRQ",
     "WITH_CROSS_VM_DUMP",
 #    "VHE_MMIO_TRAP_DEBUG"
-    "VHM_IN_KERNEL=1",
-    "MSI_IN_KERNEL=1",
   ]
+  if (!zircon_nora) {
+    # Nebula's kernel emulates a user VM's VHM and maps its MSIs itself
+    # (zx_guest_vhm_setup, zx_guest_add_msi_mapping, ...). NORA's zircon has
+    # neither and answers ZX_ERR_NOT_SUPPORTED, so there machina keeps both in
+    # userspace, as before Nebula moved them into the kernel.
+    defines += [
+      "VHM_IN_KERNEL=1",
+      "MSI_IN_KERNEL=1",
+    ]
+  }
 
   deps = [
     "//garnet/lib/para_partition",

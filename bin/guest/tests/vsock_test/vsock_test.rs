@@ -182,7 +182,7 @@ async fn vsock_protocol(guest: &LinuxGuest, instance: &mut GuestInstance) -> Res
 /// and destroys it again, so the next test starts from a guest that has just
 /// booted rather than from whatever this one left behind.
 async fn run_vsock_scenario(backend: GuestBackendKind) -> Result<(), Error> {
-    let guest = LinuxGuest::new();
+    let guest = LinuxGuest::sos();
     let mut instance = GuestInstance::start_with(backend, &guest)
         .on_timeout(Duration::from_secs(90), || Err(anyhow!("timed out awaiting the guest")))
         .await?;

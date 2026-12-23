@@ -65,10 +65,6 @@ const GUEST_PORT: u32 = 7447;
 /// //garnet/bin/key_manager/src/main.rs.
 const KEY_MANAGER_PORT: u32 = key_manager::VSOCK_PORT;
 
-/// The two VMs and the test guests that play them; see
-/// //garnet/bin/guest_manager/data/guest_manager_ci.pb.txt.
-const EDGE: Vm = Vm { role: "edge", second: false };
-const AGGREGATOR: Vm = Vm { role: "aggregator", second: true };
 
 /// Everything the round publishes.
 const ROUND_TAP: &str = "otg/fl/**";
@@ -111,29 +107,37 @@ fn step_timeout(deadline: Instant) -> Duration {
 /// zenoh's Config overflows a default stack; see the session test.
 const STACK_SIZE: usize = 16 * 1024 * 1024;
 
-#[derive(Clone, Copy)]
-struct Vm {
-    role: &'static str,
-    /// Whether this VM runs in the aggregator's guest, tbox2, rather than the
-    /// edge's, tbox.
-    second: bool,
+/// The two VMs of a federated-learning round and the test guests that play
+/// them; see //garnet/bin/guest_manager/data/guest_manager_ci.pb.txt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Vm {
+    /// The edge, in the guest table's `tbox` entry (tbox_test.lua: the edge's
+    /// identity).
+    Edge,
+    /// The aggregator, in the guest table's `tbox2` entry (tbox2_test.lua: the
+    /// aggregator's identity).
+    Aggregator,
 }
 
 impl Vm {
+    /// The role `fl_vm` plays (its --role) and prints.
+    fn role(&self) -> &'static str {
+        match self {
+            Vm::Edge => "edge",
+            Vm::Aggregator => "aggregator",
+        }
+    }
+
     fn guest(&self) -> LinuxGuest {
-        if self.second {
-            LinuxGuest::second()
-        } else {
-            LinuxGuest::edge()
+        match self {
+            Vm::Edge => LinuxGuest::tbox(),
+            Vm::Aggregator => LinuxGuest::tbox2(),
         }
     }
 
     /// Whether `line` is the last one `fl_vm` prints in this role.
     fn is_done(&self, line: &str) -> bool {
-        match self.role {
-            "edge" => line == "fl-vm: edge: done",
-            _ => line == "fl-vm: aggregator: done",
-        }
+        line == format!("fl-vm: {}: done", self.role())
     }
 }
 
@@ -184,7 +188,7 @@ enum FromGuest {
     /// The guest reached its shell and waits to be told to start.
     Ready,
     /// The guest's part of the round finished; the console lines it printed.
-    Done(&'static str, Vec<String>),
+    Done(Vm, Vec<String>),
     Failed(String),
 }
 
@@ -209,7 +213,7 @@ fn drive_guest(
         if gated.recv_timeout(left(deadline)).is_err() {
             let _ = to_router.send(FromGuest::Failed(format!(
                 "{}: the other guest never booted",
-                vm.role
+                vm.role()
             )));
             return;
         }
@@ -217,12 +221,12 @@ fn drive_guest(
     let mut executor = fasync::LocalExecutor::new().expect("guest harness executor");
     executor.run_singlethreaded(async move {
         let fail = |what: String| {
-            let _ = to_router.send(FromGuest::Failed(format!("{}: {}", vm.role, what)));
+            let _ = to_router.send(FromGuest::Failed(format!("{}: {}", vm.role(), what)));
         };
         let guest = vm.guest();
         // Each step goes to stderr, which the test prints only if it fails.
         let started = std::time::Instant::now();
-        let step = |what: &str| eprintln!("{}: {} after {:?}", vm.role, what, started.elapsed());
+        let step = |what: &str| eprintln!("{}: {} after {:?}", vm.role(), what, started.elapsed());
         let launch = GuestInstance::start_with(GuestBackendKind::OpenDdk, &guest)
             .on_timeout(left(deadline), || Err(anyhow!("timed out")));
         let mut instance = match launch.await {
@@ -258,7 +262,7 @@ fn drive_guest(
             start.recv_timeout(left(deadline)).map_err(|_| anyhow!("the router never started"))?;
             let rounds = ROUNDS.to_string();
             let command =
-                guest.test_util_command("fl_vm", &["--role", vm.role, "--rounds", &rounds]).join(" ");
+                guest.test_util_command("fl_vm", &["--role", vm.role(), "--rounds", &rounds]).join(" ");
             console.send_command(&command).map_err(|e| anyhow!("send command: {:?}", e)).await?;
             step("fl_vm started");
             read_until_done(&mut console, vm, deadline).await
@@ -266,7 +270,7 @@ fn drive_guest(
         .await;
         match result {
             Ok(lines) => {
-                let _ = to_router.send(FromGuest::Done(vm.role, lines));
+                let _ = to_router.send(FromGuest::Done(vm, lines));
             }
             Err(err) => fail(format!("{:?}", err)),
         }
@@ -305,7 +309,7 @@ async fn read_until_done(
             if line.is_empty() {
                 continue;
             }
-            eprintln!("{}: {}", vm.role, line);
+            eprintln!("{}: {}", vm.role(), line);
             let failed = line.contains("fl-vm: FAILED") || line.contains("panicked");
             let done = vm.is_done(&line);
             lines.push(line);
@@ -339,16 +343,16 @@ fn edge_and_aggregator_complete_an_encrypted_round() {
     let (booted, gated) = std_mpsc::channel();
     let mut booted = Some(booted);
     let mut gated = Some(gated);
-    for vm in [EDGE, AGGREGATOR] {
+    for vm in [Vm::Edge, Vm::Aggregator] {
         let (start_tx, start_rx) = std_mpsc::channel();
         let (finish_tx, finish_rx) = std_mpsc::channel();
         starts.push(start_tx);
         finishes.push(finish_tx);
         let to_router = to_router.clone();
-        let (gate, release) = if vm.second { (gated.take(), None) } else { (None, booted.take()) };
+        let (gate, release) = if vm == Vm::Aggregator { (gated.take(), None) } else { (None, booted.take()) };
         guests.push(
             std::thread::Builder::new()
-                .name(format!("guest-{}", vm.role))
+                .name(format!("guest-{}", vm.role()))
                 .spawn(move || {
                     drive_guest(vm, deadline, to_router, gate, release, start_rx, finish_rx)
                 })
@@ -504,8 +508,8 @@ fn run_router(
         let mut aggregator = None;
         while edge.is_none() || aggregator.is_none() {
             match from_guests.recv_timeout(left(deadline)) {
-                Ok(FromGuest::Done(role, lines)) => {
-                    if role == EDGE.role {
+                Ok(FromGuest::Done(vm, lines)) => {
+                    if vm == Vm::Edge {
                         edge = Some(lines);
                     } else {
                         aggregator = Some(lines);

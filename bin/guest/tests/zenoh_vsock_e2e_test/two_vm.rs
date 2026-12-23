@@ -62,9 +62,11 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(900);
 /// overflows the default stack; see the single-guest harness.
 const STACK_SIZE: usize = 16 * 1024 * 1024;
 
-/// Which guest table entry a side runs in: `tbox` or `tbox2`. The two entries
-/// describe the same guest in two reserved memory regions, so a side differs
-/// only in the vmm that runs it and the vsock endpoint that reaches it.
+/// Which guest table entry a side runs in: `tbox` or `tbox2`
+/// (guest_manager_ci.pb.txt). The two entries describe the same guest in two
+/// reserved memory regions, so a side differs only in the vmm that runs it and
+/// the vsock endpoint that reaches it. Not `sos`: `tbox2` takes the `sos`
+/// guest's VHM interrupt (tbox2_test.lua), so the two never run at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
     First,
@@ -74,8 +76,8 @@ pub enum Slot {
 impl Slot {
     fn guest(&self) -> LinuxGuest {
         match self {
-            Slot::First => LinuxGuest::new(),
-            Slot::Second => LinuxGuest::second(),
+            Slot::First => LinuxGuest::tbox(),
+            Slot::Second => LinuxGuest::tbox2(),
         }
     }
 }

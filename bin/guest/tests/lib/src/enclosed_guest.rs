@@ -31,27 +31,25 @@ use std::time::{Duration, Instant};
 /// them.
 const OPENDDK_GUEST_CID: u32 = 10;
 
-/// The guest table entry the single-guest Linux tests use: `sos`, which the CI
-/// image leaves stopped, so each test launches the guest it needs and destroys
-/// it again.
+/// The guest table entries (guest_manager_ci.pb.txt) by name; LinuxGuest's
+/// constructors carry the same names.
 ///
 /// The hypervisor knows exactly three guests -- it maps a user vmid onto
 /// `Guest::VMID_SOS`, `VMID_ALPS` or `VMID_TBOX` and indexes arrays of
-/// `MAX_VM_NUM` by the result. `sos` runs in the SOS slot, user vmid -1, and
-/// plays the SOS: it is the guest that hosts user VMs (the crosvm and HSM
-/// tests), whose own vmid is then the ALPS slot's.
-const OPENDDK_LINUX_VMID: i8 = -1;
-
-/// The federated-learning aggregator's guest table entry, `tbox2`, in the ALPS
-/// slot (user vmid 0): the common test configuration in a reserved memory region
-/// of its own, so a test that needs two guests at once can hold it beside
-/// either of the others.
-const OPENDDK_LINUX_VMID_2: i8 = 0;
-
-/// The federated-learning edge's guest table entry, `tbox`, in the TBox slot
-/// (user vmid 1): the common test configuration with the edge's identity, and no
-/// VHM, as it hosts no user VM.
-const OPENDDK_FL_EDGE_VMID: i8 = 1;
+/// `MAX_VM_NUM` by the result -- and the table has one entry for each:
+///
+/// - `sos` (sos_test.lua), the SOS slot, user vmid -1: the guest the
+///   single-guest tests use, and the one that hosts user VMs, as an SOS does
+///   (the crosvm and HSM tests), whose own vmid is then the ALPS slot's.
+/// - `tbox` (tbox_test.lua), the TBox slot, user vmid 1.
+/// - `tbox2` (tbox2_test.lua), the ALPS slot, user vmid 0: a reserved memory
+///   region of its own, so a test can hold it beside either of the others.
+///
+/// The CI image leaves all three stopped: each test launches the guests it
+/// needs and destroys them again.
+const SOS_VMID: i8 = -1;
+const TBOX_VMID: i8 = 1;
+const TBOX2_VMID: i8 = 0;
 
 /// A vmid no guest table entry carries, for a guest the open-ddk manager cannot
 /// launch. The three the hypervisor knows are -1, 0 and 1.
@@ -103,7 +101,7 @@ pub trait EnclosedGuest {
     fn openddk_vmid(&self) -> i8 {
         match self.guest_kernel() {
             GuestKernel::Zircon => OPENDDK_NO_VMID,
-            GuestKernel::Linux => OPENDDK_LINUX_VMID,
+            GuestKernel::Linux => SOS_VMID,
         }
     }
 
@@ -157,24 +155,22 @@ pub struct LinuxGuest {
 }
 
 impl LinuxGuest {
-    pub fn new() -> LinuxGuest {
-        LinuxGuest { vmid: OPENDDK_LINUX_VMID }
+    /// The guest table's `sos` entry.
+    pub fn sos() -> LinuxGuest {
+        LinuxGuest { vmid: SOS_VMID }
     }
 
-    /// The second guest table entry, `tbox2`. The guest it launches is the same
-    /// in every respect a test can observe from inside it; what differs is the
-    /// vmm that runs it, which is why a test can hold this one and
-    /// [`LinuxGuest::new`] at the same time and reach each over its own vsock
-    /// endpoint.
-    pub fn second() -> LinuxGuest {
-        LinuxGuest { vmid: OPENDDK_LINUX_VMID_2 }
+    /// The guest table's `tbox` entry.
+    pub fn tbox() -> LinuxGuest {
+        LinuxGuest { vmid: TBOX_VMID }
     }
 
-    /// The federated-learning edge, `tbox`, in the TBox slot: the guest a
-    /// federated-learning test runs the edge in beside [`LinuxGuest::second`],
-    /// the aggregator.
-    pub fn edge() -> LinuxGuest {
-        LinuxGuest { vmid: OPENDDK_FL_EDGE_VMID }
+    /// The guest table's `tbox2` entry. The guest it launches is the same as
+    /// the others' in every respect a test can observe from inside it; what
+    /// differs is the vmm that runs it, which is why a test can hold it beside
+    /// another entry's guest and reach each over its own vsock endpoint.
+    pub fn tbox2() -> LinuxGuest {
+        LinuxGuest { vmid: TBOX2_VMID }
     }
 }
 

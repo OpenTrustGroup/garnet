@@ -115,7 +115,7 @@ pub fn run_cycle(backend: GuestBackendKind, bursts: &[usize]) {
         .spawn(move || {
             let mut executor = fasync::LocalExecutor::new().expect("guest harness executor");
             executor.run_singlethreaded(async move {
-                let guest = LinuxGuest::new();
+                let guest = LinuxGuest::sos();
                 let mut instance = match GuestInstance::start_with(backend, &guest).await {
                     Ok(instance) => instance,
                     Err(err) => {

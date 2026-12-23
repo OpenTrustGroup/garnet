@@ -426,7 +426,7 @@ fn linux_guest_vsock_perf() {
 /// numbers and destroys the guest again. The numbers then describe a guest that
 /// has just booted rather than one an earlier test has already loaded.
 async fn measure(backend: GuestBackendKind) {
-    let guest = LinuxGuest::new();
+    let guest = LinuxGuest::sos();
     let mut instance = GuestInstance::start_with(backend, &guest)
         .await
         .expect("GuestInstance::start_with (launching the guest) failed");

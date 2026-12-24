@@ -54,7 +54,9 @@ class LittleFs : public fs::Vfs {
 
   fbl::unique_ptr<MappedVmo> read_vmo_;
   fbl::unique_ptr<MappedVmo> write_vmo_;
+#ifndef LITTLEFS_FAST_READ
   vmoid_t read_vmoid_;
+#endif
   vmoid_t write_vmoid_;
 #ifdef LITTLEFS_FAST_READ
   // The venus-ci server's block cache and block sizes (littlefs_venus_ci.cpp):

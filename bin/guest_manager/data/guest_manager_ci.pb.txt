@@ -31,8 +31,9 @@ guest_configs {
 
 # The federated-learning VMs, for the tests that need two guests at once: the
 # edge in the TBox slot (user vmid 1), the aggregator in the ALPS slot (user
-# vmid 0). Neither hosts a user VM, so neither has a VHM interrupt. The name is
-# only a label; what makes each a guest of its own is the memory it runs in,
+# vmid 0). Neither hosts a user VM; the edge, which boots first, has a VHM
+# interrupt only so that its vmm sends the scheduling (tbox_test.lua). The name
+# is only a label; what makes each a guest of its own is the memory it runs in,
 # a reserved region the emulated machine publishes. The edge shares the SOS
 # slot guest's region, as no test runs those two at once; the aggregator has
 # the second. tbox_test.lua and tbox2_test.lua are the common test

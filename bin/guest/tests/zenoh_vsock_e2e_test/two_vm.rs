@@ -65,8 +65,9 @@ const STACK_SIZE: usize = 16 * 1024 * 1024;
 /// Which guest table entry a side runs in: `tbox` or `tbox2`
 /// (guest_manager_ci.pb.txt). The two entries describe the same guest in two
 /// reserved memory regions, so a side differs only in the vmm that runs it and
-/// the vsock endpoint that reaches it. Not `sos`: `tbox2` takes the `sos`
-/// guest's VHM interrupt (tbox2_test.lua), so the two never run at once.
+/// the vsock endpoint that reaches it. Not `sos`: `tbox` takes the `sos`
+/// guest's memory region and VHM interrupt (tbox_test.lua), so the two never
+/// run at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
     First,

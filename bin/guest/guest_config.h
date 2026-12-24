@@ -471,7 +471,11 @@ class GuestConfig {
   machina::IrqMonitorSpec irq_monitor_spec_;
   machina::DeviceTreeSpec dtb_spec_{0};
   uint32_t tipc_vq_notifier_irq_;
+#if OTG_VENUS_CI
+  uint32_t vhm_irq_ = 0;
+#else
   uint32_t vhm_irq_;
+#endif
   uint32_t gpu_irq_{0};
   uint32_t gpu_ping_irq_{0};
   std::vector<uint16_t> vsock_irqs_;

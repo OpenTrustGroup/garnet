@@ -4,6 +4,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <string.h>
+
+#include <new>
+
 #include <zircon/compiler.h>
 #include <zircon/syscalls.h>
 
@@ -41,6 +45,19 @@ TEST(GuestConfigParserTest, DefaultValues) {
   ASSERT_FALSE(config.balloon_demand_page());
   ASSERT_FALSE(config.block_wait());
 }
+
+#if OTG_VENUS_CI
+// A configuration that sets no vhm-irq has none, whatever was in the memory
+// before: the vmm reads it to decide whether the guest has a VHM.
+TEST(GuestConfigTest, NoVhmIrqUnlessSet) {
+  alignas(GuestConfig) static uint8_t storage[sizeof(GuestConfig)];
+  memset(storage, 0xa5, sizeof(storage));
+  // (no parentheses: those would zero it first; Vmm does not)
+  GuestConfig* config = new (storage) GuestConfig;
+  EXPECT_EQ(0u, config->vhm_irq());
+  config->~GuestConfig();
+}
+#endif
 
 TEST(GpuVcpuSelectionTest, EmptyListSelectsEveryVcpu) {
   const std::vector<uint32_t> vcpus;

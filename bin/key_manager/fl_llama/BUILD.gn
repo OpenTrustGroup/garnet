@@ -5,12 +5,39 @@
 # found in the LICENSE file.
 
 # One federated-learning step on a llama.cpp model (fine-tune or evaluate),
-# which //garnet/bin/key_manager/fl_vm runs inside the Linux guest for its
-# `llama` model: see fl_llama.cc. Built in the linux_arm64_modern guest
+# which //garnet/bin/key_manager/fl_vm takes in the Linux guest for its llama
+# models: see fl_llama_step.h. It is there twice: as the program fl_llama,
+# which `--model llama` runs, and as the library fl_llama_ffi, linked into
+# fl_vm, which `--model llama-ffi` calls. Built in the linux_arm64_modern guest
 # toolchain, which llama.cpp's C++17 needs, and packed onto the guest's
 # utility romfs by //garnet/bin/guest/sos:test_utils, which only venus-ci
 # builds.
+source_set("fl_llama_step") {
+  sources = [
+    "fl_llama_step.cc",
+    "fl_llama_step.h",
+  ]
+
+  # llama.cpp throws, and fl_llama_step() catches.
+  configs -= [
+    "//build/config:no_exceptions",
+    "//build/config:no_rtti",
+  ]
+  configs += [
+    "//build/config:exceptions",
+    "//build/config:rtti",
+  ]
+  deps = [ "//third_party/llama.cpp:llama" ]
+}
+
 executable("fl_llama") {
   sources = [ "fl_llama.cc" ]
-  deps = [ "//third_party/llama.cpp:llama" ]
+  deps = [ ":fl_llama_step" ]
+}
+
+# The step with all of llama.cpp in one archive, for fl_vm to link from its own
+# toolchain (linux_arm64).
+static_library("fl_llama_ffi") {
+  complete_static_lib = true
+  deps = [ ":fl_llama_step" ]
 }

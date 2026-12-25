@@ -16,6 +16,7 @@ rustc_binary("fl_vm") {
   edition = "2021"
   sources = [ "src/main.rs" ]
   deps = [
+    "//garnet/lib/rust/crates/fl_llama",
     "//garnet/lib/rust/crates/fl_model",
     "//garnet/lib/rust/crates/key_manager",
     "//third_party/rust-crates/mirrors/zenoh:zenoh",
@@ -28,7 +29,20 @@ rustc_binary("fl_vm") {
     "//third_party/rust_crates:tracing-subscriber",
   ]
 
+  # llama.cpp, for `--model llama-ffi`, from the modern toolchain, which its
+  # C++17 needs. Both toolchains build for the same guest with one sysroot, and
+  # rustc links with that same modern clang, which finds its own libc++
+  # (libc++.a there has libc++abi in it). -Bstatic: rustc leaves the linker
+  # looking for shared libraries, and libc++.a names pthread as a library it
+  # depends on; a libpthread.so found for it would make the program dynamic,
+  # which the guest cannot run.
+  non_rust_deps = [ "//garnet/bin/key_manager/fl_llama:fl_llama_ffi(//build/toolchain:linux_arm64_modern)" ]
+
   # As for zenoh_vsock_peer: the romfs is read a block at a time, and nothing
   # in the guest reads the symbol table.
-  rustflags = [ "-Cstrip=symbols" ]
+  rustflags = [
+    "-Cstrip=symbols",
+    "-Clink-arg=-Wl,-Bstatic",
+    "-Clink-arg=-lc++",
+  ]
 }

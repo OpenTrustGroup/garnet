@@ -27,7 +27,9 @@
 //! The model is behind the [`fl_model::Model`] trait and travels as an
 //! opaque blob; the default is a tiny LoRA adapter, and `--model llama` a
 //! llama.cpp model the guest's fl_llama fine-tunes (see
-//! //garnet/lib/rust/crates/fl_model). A plaintext is a short JSON header
+//! //garnet/lib/rust/crates/fl_model). `--model llama-ffi` is that same model
+//! fine-tuned by llama.cpp linked into this program (see
+//! //garnet/lib/rust/crates/fl_llama). A plaintext is a short JSON header
 //! followed by the blob as it is ([`pack`]), so a model of megabytes is not
 //! spelled out as JSON numbers. Keys come only from the Key Manager, wrapped
 //! to this VM, and the bus only ever carries ciphertext.
@@ -171,8 +173,17 @@ fn unpack<T: serde::de::DeserializeOwned>(plaintext: &[u8]) -> Result<(T, Vec<u8
     Ok((header, plaintext[4 + len..].to_vec()))
 }
 
-/// Runs a model step, which may take seconds (fl_llama trains in a separate
-/// process), without holding up the runtime's other tasks, zenoh's among them.
+/// The models `--model` takes: fl_model's, and `llama-ffi`, whose llama.cpp is
+/// linked into this program.
+fn model_by_name(name: &str) -> Option<Box<dyn Model>> {
+    match name {
+        fl_llama::NAME => Some(Box::new(fl_llama::in_guest())),
+        _ => fl_model::by_name(name),
+    }
+}
+
+/// Runs a model step, which may take seconds (llama.cpp trains in a separate
+/// process, or on a thread of its own here), without holding up the runtime's other tasks, zenoh's among them.
 fn model_step<T>(step: impl FnOnce() -> T) -> T {
     tokio::task::block_in_place(step)
 }
@@ -712,7 +723,7 @@ async fn main() {
         .unwrap_or_else(|e| fail(format!("open a session to the host: {}", e)));
     say!("{}: session open as zenoh id {}", args.role, session.zid());
 
-    let model = fl_model::by_name(&args.model)
+    let model = model_by_name(&args.model)
         .unwrap_or_else(|| fail(format!("unknown model {}", args.model)));
     if args.rounds == 0 {
         fail("--rounds must be at least 1");

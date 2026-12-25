@@ -29,9 +29,10 @@
 //! The edge trains over several rounds and prints its loss on its local data
 //! before each round and for the final model; the test requires the loss to
 //! fall every round, so the model really learns from the encrypted exchange.
-//! Each test trains one of fl_vm's models: the tiny LoRA adapter `lora8`, or
+//! Each test trains one of fl_vm's models: the tiny LoRA adapter `lora8`;
 //! `llama`, stories260K fine-tuned by llama.cpp (fl_llama) in the guest, whose
-//! edge also reports its loss on held-out text. The two tests boot the same
+//! edge also reports its loss on held-out text; or `llama-ffi`, the same with
+//! llama.cpp linked into fl_vm. The tests boot the same
 //! guests, so run them one at a time: name one with --exact, as each CI entry
 //! does, or pass --test-threads=1. The binary cannot serialize them itself:
 //! built with -Zpanic_abort_tests, it runs each test in a process of its own.
@@ -93,8 +94,8 @@ const ROUNDS: usize = 3;
 /// what stopping both guests and printing the diagnostics after a hang are
 /// given, so a hang ends here rather than in a kill.
 const DEADLINE: Duration = Duration::from_secs(780);
-/// As DEADLINE, for the llama model, whose edge trains for minutes each round
-/// under TCG; it stays 120 s inside that CI entry's 1500 s.
+/// As DEADLINE, for the llama models, whose edge trains for minutes each round
+/// under TCG; it stays 120 s inside their CI entries' 1500 s.
 const LLAMA_DEADLINE: Duration = Duration::from_secs(1380);
 /// For stopping a guest once the test is over. The two guests stop on their
 /// own threads at once, inside what DEADLINE leaves of the CI entry.
@@ -442,9 +443,20 @@ fn edge_and_aggregator_complete_an_encrypted_round() {
 
 #[test]
 fn llama_model_learns_over_encrypted_rounds() {
-    let (losses, edge) = run_rounds("llama", LLAMA_DEADLINE);
+    check_llama_rounds("llama");
+}
+
+#[test]
+fn llama_ffi_model_learns_over_encrypted_rounds() {
+    check_llama_rounds("llama-ffi");
+}
+
+/// Runs the rounds with one of the two llama models, which differ only in how
+/// fl_vm calls llama.cpp, and checks that it learned.
+fn check_llama_rounds(model: &'static str) {
+    let (losses, edge) = run_rounds(model, LLAMA_DEADLINE);
     // stories260K fine-tuned on the edge's stories: from 1.72 to 0.98 (nats per
-    // token) when this was written, and the same on every run, as fl_llama
+    // token) when this was written, and the same on every run, as it
     // trains on one thread, through the windows in order.
     assert!(losses[ROUNDS] < 0.75 * losses[0], "the model hardly learned: {:?}", losses);
     // The edge also measured every global model on stories it never trains

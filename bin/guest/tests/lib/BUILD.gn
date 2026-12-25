@@ -17,10 +17,10 @@ rustc_library("guest_test") {
   sources = [
     "src/enclosed_guest.rs",
     "src/guest_console.rs",
+    "src/guest_manager.rs",
+    "src/host_vsock.rs",
     "src/lib.rs",
     "src/old_wire.rs",
-    "src/openddk_manager.rs",
-    "src/openddk_vsock.rs",
   ]
 
   deps = [

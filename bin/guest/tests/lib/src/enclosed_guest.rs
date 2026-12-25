@@ -9,8 +9,8 @@
 //! guests through the `GuestManager` this tree serves.
 
 use crate::guest_console::GuestConsole;
-use crate::openddk_manager::{OpenDdkGuestController, OpenDdkGuestManager, OpenDdkGuestStatus};
-use crate::openddk_vsock::OpenDdkHostVsockEndpoint;
+use crate::guest_manager::{GuestController, GuestManager, GuestStatus};
+use crate::host_vsock::HostVsockEndpoint;
 use anyhow::{anyhow, Context, Error};
 use fidl::endpoints::{create_endpoints, create_proxy, ClientEnd};
 use fidl_fuchsia_virtualization::{HostVsockEndpointMarker, HostVsockEndpointProxy};
@@ -18,18 +18,18 @@ use fuchsia_async as fasync;
 use fuchsia_zircon as zx;
 use std::time::{Duration, Instant};
 
-/// The CID the open-ddk vmm gives the guest it starts.
+/// The CID the vmm gives the guest it starts.
 ///
 /// The vmm serves `//garnet/public/lib/virtualization/fidl`, whose default guest
 /// CID is this one, rather than the 3 that upstream's `fuchsia.virtualization`
-/// names. A guest reached over the open-ddk manager therefore answers here.
+/// names. A guest reached over the guest manager therefore answers here.
 ///
 /// Every guest calls itself this, whatever vmid it runs under: the host tells
 /// two guests apart by which vmm's `HostVsockEndpoint` it holds, not by a CID on
 /// the wire. [`GuestInstance::guest_cid`] therefore hands out a distinct value
 /// per vmid, as a key for the host side to demux by, and this is the first of
 /// them.
-const OPENDDK_GUEST_CID: u32 = 10;
+const DEFAULT_GUEST_CID: u32 = 10;
 
 /// The guest table entries (guest_manager_ci.pb.txt) by name; LinuxGuest's
 /// constructors carry the same names.
@@ -51,22 +51,22 @@ const SOS_VMID: i8 = -1;
 const TBOX_VMID: i8 = 1;
 const TBOX2_VMID: i8 = 0;
 
-/// A vmid no guest table entry carries, for a guest the open-ddk manager cannot
+/// A vmid no guest table entry carries, for a guest the guest manager cannot
 /// launch. The three the hypervisor knows are -1, 0 and 1.
-const OPENDDK_NO_VMID: i8 = -2;
+const NO_VMID: i8 = -2;
 
 /// The host-side CID for the guest at `vmid`.
 ///
-/// Every guest answers at `OPENDDK_GUEST_CID`, so this is not what either end
+/// Every guest answers at `DEFAULT_GUEST_CID`, so this is not what either end
 /// puts on the wire: it is the key the host demuxes by, one per vmm, which is
 /// what lets a test hold two guests at once. The three vmids -1, 0 and 1 map to
 /// three consecutive CIDs.
-fn openddk_guest_cid(vmid: i8) -> u32 {
-    OPENDDK_GUEST_CID + (vmid + 1) as u32
+fn guest_cid_for_vmid(vmid: i8) -> u32 {
+    DEFAULT_GUEST_CID + (vmid + 1) as u32
 }
 
 /// How long a guest is given to reach the state a test can attach to.
-const OPENDDK_RUNNING_TIMEOUT: Duration = Duration::from_secs(60);
+const RUNNING_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Which kernel a guest runs (mirrors F31 `GuestKernel`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,13 +83,13 @@ pub enum GuestKernel {
 /// Upstream's guest types also describe the guest to launch -- memory, kernel
 /// command line, kernel image, block devices -- because its manager takes that
 /// description from the client. This tree's manager owns it (see
-/// [`EnclosedGuest::openddk_vmid`]), so a guest type here names an entry in the
+/// [`EnclosedGuest::vmid`]), so a guest type here names an entry in the
 /// manager's table instead of building a configuration.
 pub trait EnclosedGuest {
     /// The kernel this guest runs.
     fn guest_kernel(&self) -> GuestKernel;
 
-    /// The vmid of the open-ddk manager's configuration entry this guest maps
+    /// The vmid of the guest manager's configuration entry this guest maps
     /// onto, from `//garnet/bin/guest_manager/data/guest_manager_ci.pb.txt`.
     /// That client names a guest by vmid, so the default is the entry booting
     /// the same kernel; a guest wanting another of that entry's settings
@@ -98,9 +98,9 @@ pub trait EnclosedGuest {
     /// Every entry in that table boots Linux, so a Zircon guest gets a vmid no
     /// entry uses and its `Launch` fails by name rather than booting somebody
     /// else's kernel.
-    fn openddk_vmid(&self) -> i8 {
+    fn vmid(&self) -> i8 {
         match self.guest_kernel() {
-            GuestKernel::Zircon => OPENDDK_NO_VMID,
+            GuestKernel::Zircon => NO_VMID,
             GuestKernel::Linux => SOS_VMID,
         }
     }
@@ -192,7 +192,7 @@ impl EnclosedGuest for LinuxGuest {
     fn guest_kernel(&self) -> GuestKernel {
         GuestKernel::Linux
     }
-    fn openddk_vmid(&self) -> i8 {
+    fn vmid(&self) -> i8 {
         self.vmid
     }
     fn shell_prompt(&self) -> &'static str {
@@ -208,9 +208,9 @@ impl EnclosedGuest for LinuxGuest {
 /// Which guest management stack a test drives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuestBackendKind {
-    /// `virtualization.GuestManager`, served by the open-ddk C++
-    /// `guest_manager` on the old wire.
-    OpenDdk,
+    /// `virtualization.GuestManager`, served by the C++ `guest_manager` on the
+    /// old wire.
+    GuestManager,
 }
 
 /// Every management stack a guest test covers, in the order it runs them.
@@ -220,7 +220,7 @@ pub enum GuestBackendKind {
 /// another. That is why a guest test runs against every entry here rather than
 /// picking one, even while this tree serves a single manager: listing a second
 /// one is then a one-line change.
-pub const ALL_BACKENDS: [GuestBackendKind; 1] = [GuestBackendKind::OpenDdk];
+pub const ALL_BACKENDS: [GuestBackendKind; 1] = [GuestBackendKind::GuestManager];
 
 /// The live connection to the manager that launched the guest, and the
 /// per-guest control channel it handed back.
@@ -229,7 +229,7 @@ pub const ALL_BACKENDS: [GuestBackendKind; 1] = [GuestBackendKind::OpenDdk];
 /// consumed library crate in this tree, and hand-writing the boxed-future trait
 /// would buy nothing over matching on a known backend.
 enum Backend {
-    OpenDdk { manager: OpenDdkGuestManager, controller: OpenDdkGuestController, vmid: i8 },
+    GuestManager { manager: GuestManager, controller: GuestController, vmid: i8 },
 }
 
 /// A running guest under test — the Rust mirror of an F31 `EnclosedGuest`
@@ -258,16 +258,16 @@ impl GuestInstance {
         guest_type: &G,
     ) -> Result<GuestInstance, Error> {
         let (backend, guest_cid) = match backend {
-            GuestBackendKind::OpenDdk => {
-                let backend = GuestInstance::launch_openddk(guest_type).await?;
-                let cid = openddk_guest_cid(guest_type.openddk_vmid());
+            GuestBackendKind::GuestManager => {
+                let backend = GuestInstance::launch(guest_type).await?;
+                let cid = guest_cid_for_vmid(guest_type.vmid());
                 (backend, cid)
             }
         };
         Ok(GuestInstance { backend, guest_cid, kernel: guest_type.guest_kernel() })
     }
 
-    /// Drives the ported open-ddk manager: `Launch(vmid)` starts the guest its
+    /// Drives the guest manager: `Launch(vmid)` starts the guest its
     /// configuration table describes and returns once the vmm is serving, then
     /// `Connect(vmid)` binds the per-guest `GuestController`.
     ///
@@ -275,19 +275,19 @@ impl GuestInstance {
     /// the manager's to choose here, so a guest type names a table entry rather
     /// than describing a guest. That is the interface, not a gap in the client:
     /// `Launch` takes only a vmid.
-    async fn launch_openddk<G: EnclosedGuest>(guest_type: &G) -> Result<Backend, Error> {
-        let manager = OpenDdkGuestManager::connect().context("connect to GuestManager")?;
-        let vmid = guest_type.openddk_vmid();
+    async fn launch<G: EnclosedGuest>(guest_type: &G) -> Result<Backend, Error> {
+        let manager = GuestManager::connect().context("connect to GuestManager")?;
+        let vmid = guest_type.vmid();
 
-        Self::wait_until_openddk_guest_running(&manager, vmid)
+        Self::wait_until_guest_running(&manager, vmid)
             .await
             .with_context(|| format!("vmid {} to be running", vmid))?;
         let controller = manager.connect_controller(vmid).await.context("Connect")?;
 
-        Ok(Backend::OpenDdk { manager, controller, vmid })
+        Ok(Backend::GuestManager { manager, controller, vmid })
     }
 
-    /// Waits until the open-ddk manager reports the guest `vmid` names as
+    /// Waits until the guest manager reports the guest `vmid` names as
     /// running, launching it if nothing has.
     ///
     /// The CI guest table starts nothing at boot, so ordinarily this is the call
@@ -298,24 +298,21 @@ impl GuestInstance {
     /// to. Every test is then handed a guest that has just booted, however the
     /// test before it ended -- including one that panicked before it could stop
     /// the guest it had.
-    async fn wait_until_openddk_guest_running(
-        manager: &OpenDdkGuestManager,
-        vmid: i8,
-    ) -> Result<(), Error> {
-        let deadline = Instant::now() + OPENDDK_RUNNING_TIMEOUT;
+    async fn wait_until_guest_running(manager: &GuestManager, vmid: i8) -> Result<(), Error> {
+        let deadline = Instant::now() + RUNNING_TIMEOUT;
         let mut launched = false;
         let mut stopped = false;
         loop {
             let status = manager.status(vmid).await.context("Show FIDL call")?;
             match status {
-                OpenDdkGuestStatus::Running if !launched && !stopped => {
+                GuestStatus::Running if !launched && !stopped => {
                     manager.force_shutdown(vmid).await.context("ForceShutdown")?;
                     stopped = true;
                 }
-                OpenDdkGuestStatus::Running => return Ok(()),
+                GuestStatus::Running => return Ok(()),
                 // Nothing has launched this guest, or it has stopped and the
                 // manager is waiting for a client to start it again.
-                OpenDdkGuestStatus::NotStarted | OpenDdkGuestStatus::Stopped if !launched => {
+                GuestStatus::NotStarted | GuestStatus::Stopped if !launched => {
                     manager.launch(vmid).await.context("Launch")?;
                     launched = true;
                 }
@@ -326,7 +323,7 @@ impl GuestInstance {
                     "vmid {} is {:?} {} seconds after the test asked for it",
                     vmid,
                     status,
-                    OPENDDK_RUNNING_TIMEOUT.as_secs()
+                    RUNNING_TIMEOUT.as_secs()
                 ));
             }
             fasync::Timer::new(Instant::now() + Duration::from_millis(100)).await;
@@ -349,7 +346,7 @@ impl GuestInstance {
     /// `GetConsole` returns a transport error rather than hanging.
     pub async fn console(&mut self) -> Result<GuestConsole, Error> {
         let socket = match &self.backend {
-            Backend::OpenDdk { controller, .. } => {
+            Backend::GuestManager { controller, .. } => {
                 controller.get_console().await.context("GetConsole FIDL call")?
             }
         };
@@ -381,14 +378,12 @@ impl GuestInstance {
     }
 
     /// The in-process vsock device's endpoint, which speaks the old wire and
-    /// has no `Connect` (see `openddk_vsock`). A guest gets that device by
+    /// has no `Connect` (see `host_vsock`). A guest gets that device by
     /// naming it in the manager's guest table.
-    pub async fn get_openddk_host_vsock_endpoint(
-        &self,
-    ) -> Result<OpenDdkHostVsockEndpoint, Error> {
+    pub async fn get_in_process_host_vsock_endpoint(&self) -> Result<HostVsockEndpoint, Error> {
         let (client, server) = zx::Channel::create()?;
         self.route_host_vsock_endpoint(server.into()).await?;
-        OpenDdkHostVsockEndpoint::new(client)
+        HostVsockEndpoint::new(client)
     }
 
     /// Asks the guest's control channel to route `server` to the vsock device's
@@ -398,7 +393,7 @@ impl GuestInstance {
     /// in-process one the old-wire endpoint.
     async fn route_host_vsock_endpoint(&self, server: fidl::Channel) -> Result<(), Error> {
         match &self.backend {
-            Backend::OpenDdk { controller, .. } => {
+            Backend::GuestManager { controller, .. } => {
                 // One-way on this interface, so a routing failure surfaces as
                 // the endpoint channel being closed rather than as an error
                 // here.
@@ -422,9 +417,9 @@ impl GuestInstance {
     pub async fn wait_until_stopped(&self) -> Result<(), Error> {
         loop {
             match &self.backend {
-                Backend::OpenDdk { manager, vmid, .. } => {
+                Backend::GuestManager { manager, vmid, .. } => {
                     if manager.status(*vmid).await.context("Show FIDL call")?
-                        == OpenDdkGuestStatus::Stopped
+                        == GuestStatus::Stopped
                     {
                         return Ok(());
                     }
@@ -450,11 +445,11 @@ impl GuestInstance {
     /// middle.
     pub async fn wait_for_relaunched_guest(&mut self) -> Result<GuestConsole, Error> {
         let vmid = match &self.backend {
-            Backend::OpenDdk { vmid, .. } => *vmid,
+            Backend::GuestManager { vmid, .. } => *vmid,
         };
         let controller = loop {
             let manager = match &self.backend {
-                Backend::OpenDdk { manager, .. } => manager,
+                Backend::GuestManager { manager, .. } => manager,
             };
             if let Ok(controller) = manager.connect_controller(vmid).await {
                 break controller;
@@ -463,7 +458,7 @@ impl GuestInstance {
         };
         let socket = controller.get_console().await.context("GetConsole FIDL call")?;
         match &mut self.backend {
-            Backend::OpenDdk { controller: bound, .. } => *bound = controller,
+            Backend::GuestManager { controller: bound, .. } => *bound = controller,
         }
         GuestConsole::new(socket)
     }
@@ -479,7 +474,7 @@ impl GuestInstance {
     /// cpu, which is one reason nothing here starts it.
     pub async fn stop(self) -> Result<(), Error> {
         match &self.backend {
-            Backend::OpenDdk { manager, vmid, .. } => {
+            Backend::GuestManager { manager, vmid, .. } => {
                 manager.force_shutdown(*vmid).await.context("ForceShutdown FIDL call")?;
             }
         }

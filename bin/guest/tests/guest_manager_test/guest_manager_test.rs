@@ -4,7 +4,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Target test for the guest test harness's open-ddk `GuestManager` client,
+//! Target test for the guest test harness's `GuestManager` client,
 //! covering everything the harness does before a guest exists: opening the
 //! service out of the component namespace, the old-wire request and reply
 //! encoding, the `GuestError` a call reports, and the `Show` table decoder.
@@ -23,7 +23,7 @@
 
 use anyhow::{anyhow, Error};
 use fuchsia_async as fasync;
-use guest_test::openddk_manager::OpenDdkGuestManager;
+use guest_test::guest_manager::GuestManager;
 
 /// The sos guest, which the CI guest table puts in the SOS slot.
 const CONFIGURED_VMID: i8 = -1;
@@ -46,7 +46,7 @@ const UNCONFIGURED_VMID: i8 = 127;
 /// read the wrong field of the right one, could not both find the guest that is
 /// there and miss the one that is not.
 async fn show_reports_the_configured_guest() -> Result<(), Error> {
-    let manager = OpenDdkGuestManager::connect()?;
+    let manager = GuestManager::connect()?;
 
     // Which status the guest is in depends on whether anything has launched it
     // by now, which is not this test's business; that the manager has an answer
@@ -69,7 +69,7 @@ async fn show_reports_the_configured_guest() -> Result<(), Error> {
 /// the guest table does not carry, which is the manager's error path rather than
 /// a guest's.
 async fn an_unconfigured_vmid_is_reported_as_such() -> Result<(), Error> {
-    let manager = OpenDdkGuestManager::connect()?;
+    let manager = GuestManager::connect()?;
 
     if manager.status(UNCONFIGURED_VMID).await.is_ok() {
         return Err(anyhow!("Show reported a guest with vmid {}", UNCONFIGURED_VMID));

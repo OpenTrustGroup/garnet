@@ -26,28 +26,26 @@ const CLOSE_ORDINAL: u32 = 2;
 const ACCEPT_ORDINAL: u32 = 1;
 
 /// A client for the in-process vsock device's `HostVsockEndpoint`.
-pub struct OpenDdkHostVsockEndpoint {
+pub struct HostVsockEndpoint {
     client: OldWireClient,
 }
 
-impl OpenDdkHostVsockEndpoint {
-    pub fn new(channel: zx::Channel) -> Result<OpenDdkHostVsockEndpoint, Error> {
-        Ok(OpenDdkHostVsockEndpoint { client: OldWireClient::new(channel)? })
+impl HostVsockEndpoint {
+    pub fn new(channel: zx::Channel) -> Result<HostVsockEndpoint, Error> {
+        Ok(HostVsockEndpoint { client: OldWireClient::new(channel)? })
     }
 
     /// Registers a listener on `port`, returning the acceptor the device will
     /// call for each connection the guest opens to it.
-    pub async fn listen(&self, port: u32) -> Result<OpenDdkHostVsockAcceptor, Error> {
+    pub async fn listen(&self, port: u32) -> Result<HostVsockAcceptor, Error> {
         let (client, server) = zx::Channel::create()?;
         // Listen(uint32 port, HostVsockAcceptor acceptor): the port occupies
         // the first 4 bytes of the body and the handle marker the next 4.
         let mut body = [0u8; 8];
         body[0..4].copy_from_slice(&port.to_le_bytes());
         body[4..8].copy_from_slice(&HANDLE_PRESENT.to_le_bytes());
-        self.client
-            .call_for_zx_status(LISTEN_ORDINAL, &body, &mut [client.into_handle()])
-            .await?;
-        OpenDdkHostVsockAcceptor::new(server, port)
+        self.client.call_for_zx_status(LISTEN_ORDINAL, &body, &mut [client.into_handle()]).await?;
+        HostVsockAcceptor::new(server, port)
     }
 
     /// Stops listening on `port` and unregisters its acceptor.
@@ -59,15 +57,15 @@ impl OpenDdkHostVsockEndpoint {
 }
 
 /// The server end of a `HostVsockAcceptor` registered by
-/// [`OpenDdkHostVsockEndpoint::listen`].
-pub struct OpenDdkHostVsockAcceptor {
+/// [`HostVsockEndpoint::listen`].
+pub struct HostVsockAcceptor {
     server: OldWireServer,
     port: u32,
 }
 
-impl OpenDdkHostVsockAcceptor {
-    fn new(channel: zx::Channel, port: u32) -> Result<OpenDdkHostVsockAcceptor, Error> {
-        Ok(OpenDdkHostVsockAcceptor { server: OldWireServer::new(channel)?, port })
+impl HostVsockAcceptor {
+    fn new(channel: zx::Channel, port: u32) -> Result<HostVsockAcceptor, Error> {
+        Ok(HostVsockAcceptor { server: OldWireServer::new(channel)?, port })
     }
 
     /// Answers one `Accept` with a fresh stream socket, and returns the host

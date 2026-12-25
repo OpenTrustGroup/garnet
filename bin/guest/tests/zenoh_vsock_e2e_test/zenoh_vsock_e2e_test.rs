@@ -23,10 +23,10 @@
 //! the same cycle.
 //!
 //! The run is repeated against every guest manager in the tree. Which manager
-//! launched the guest decides how the endpoint reaches this process — the modern
-//! one binds it from the vmm's `Guest` channel, while the open-ddk one forwards
-//! the request channel through the vmm on the old wire — so the whole path above
-//! is only proven for the manager it was measured on.
+//! launched the guest decides how the endpoint reaches this process — the
+//! modern one binds it from the vmm's `Guest` channel, while the C++
+//! guest_manager forwards the request channel through the vmm on the old wire —
+//! so the whole path above is only proven for the manager it was measured on.
 
 // The three test binaries here share one harness but use different parts of it:
 // only the stress test bursts, so its helpers are dead code in this one.

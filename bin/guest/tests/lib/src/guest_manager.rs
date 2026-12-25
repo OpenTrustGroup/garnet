@@ -5,7 +5,7 @@
 // found in the LICENSE file.
 
 //! Hand-written clients for the `virtualization.GuestManager` and
-//! `virtualization.GuestController` protocols served by the open-ddk C++ guest
+//! `virtualization.GuestController` protocols served by the C++ guest
 //! manager (`//garnet/bin/guest_manager`).
 //!
 //! The manager is built with the HLCPP bindings, so it speaks the old FIDL
@@ -75,7 +75,7 @@ async fn call_for_guest_error(
 
 /// The `virtualization.GuestStatus` a manager records for one of its guests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OpenDdkGuestStatus {
+pub enum GuestStatus {
     NotStarted,
     Starting,
     Running,
@@ -84,40 +84,40 @@ pub enum OpenDdkGuestStatus {
     VmmUnexpectedTermination,
 }
 
-impl OpenDdkGuestStatus {
+impl GuestStatus {
     // The enum has no explicit underlying type, so it is a uint32 on the wire.
-    fn from_wire(value: u32) -> Result<OpenDdkGuestStatus, Error> {
+    fn from_wire(value: u32) -> Result<GuestStatus, Error> {
         match value {
-            1 => Ok(OpenDdkGuestStatus::NotStarted),
-            2 => Ok(OpenDdkGuestStatus::Starting),
-            3 => Ok(OpenDdkGuestStatus::Running),
-            4 => Ok(OpenDdkGuestStatus::Stopping),
-            5 => Ok(OpenDdkGuestStatus::Stopped),
-            6 => Ok(OpenDdkGuestStatus::VmmUnexpectedTermination),
+            1 => Ok(GuestStatus::NotStarted),
+            2 => Ok(GuestStatus::Starting),
+            3 => Ok(GuestStatus::Running),
+            4 => Ok(GuestStatus::Stopping),
+            5 => Ok(GuestStatus::Stopped),
+            6 => Ok(GuestStatus::VmmUnexpectedTermination),
             other => Err(anyhow!("Show reported an unknown GuestStatus {}", other)),
         }
     }
 }
 
-/// A client for the open-ddk manager's `virtualization.GuestManager`.
+/// A client for the guest manager's `virtualization.GuestManager`.
 ///
 /// The manager owns the guest table, so a guest is named by the vmid its entry
 /// carries (see `//garnet/bin/guest_manager/data/guest_manager_qemu.pb.txt`,
 /// installed as `/system/data/guest_manager.pb.txt`) rather than described by
 /// the client.
-pub struct OpenDdkGuestManager {
+pub struct GuestManager {
     client: OldWireClient,
 }
 
-impl OpenDdkGuestManager {
+impl GuestManager {
     /// Connects to `virtualization.GuestManager` in the component's namespace.
     ///
     /// The open goes through 2018 fdio, which speaks the old wire appmgr's
     /// `/svc` serves; a modern DirectoryProxy would send a v2 Open ordinal the
     /// 2018 directory server cannot decode.
-    pub fn connect() -> Result<OpenDdkGuestManager, Error> {
+    pub fn connect() -> Result<GuestManager, Error> {
         let client = connect_to_service(MANAGER_SERVICE_PATH)?;
-        Ok(OpenDdkGuestManager { client: OldWireClient::new(client)? })
+        Ok(GuestManager { client: OldWireClient::new(client)? })
     }
 
     /// Launches the guest `vmid` names, returning once its vmm is up and
@@ -127,21 +127,16 @@ impl OpenDdkGuestManager {
     }
 
     /// Binds `server` to the running guest's `GuestController`.
-    pub async fn connect_controller(&self, vmid: i8) -> Result<OpenDdkGuestController, Error> {
+    pub async fn connect_controller(&self, vmid: i8) -> Result<GuestController, Error> {
         let (client, server) = zx::Channel::create()?;
         // Connect(int8 vmid, request<GuestController> req): the vmid occupies
         // the first 4 bytes of the body (1 byte plus padding to the handle's
         // alignment) and the handle marker the next 4.
         let mut body = vmid_body(vmid);
         body[4..8].copy_from_slice(&HANDLE_PRESENT.to_le_bytes());
-        call_for_guest_error(
-            &self.client,
-            CONNECT_ORDINAL,
-            &body,
-            &mut [server.into_handle()],
-        )
-        .await?;
-        OpenDdkGuestController::new(client)
+        call_for_guest_error(&self.client, CONNECT_ORDINAL, &body, &mut [server.into_handle()])
+            .await?;
+        GuestController::new(client)
     }
 
     /// Stops the guest `vmid` names, returning once the vmm has terminated. The
@@ -161,7 +156,7 @@ impl OpenDdkGuestManager {
     /// at the end of the reply's inline body. Each element's strings are written
     /// after all of the elements, which is what lets a fixed offset within one
     /// be read without decoding anything that precedes it.
-    pub async fn status(&self, vmid: i8) -> Result<OpenDdkGuestStatus, Error> {
+    pub async fn status(&self, vmid: i8) -> Result<GuestStatus, Error> {
         let buf = self.client.call(SHOW_ORDINAL, &[], &mut []).await?;
         let bytes = buf.bytes();
         if bytes.len() < HEADER_SIZE + 16 {
@@ -170,21 +165,14 @@ impl OpenDdkGuestManager {
         let count = read_u64_le(bytes, HEADER_SIZE) as usize;
         let elements = HEADER_SIZE + 16;
         if bytes.len() < elements + count * GUEST_INFO_SIZE {
-            return Err(anyhow!(
-                "Show reported {} guests in {} bytes",
-                count,
-                bytes.len()
-            ));
+            return Err(anyhow!("Show reported {} guests in {} bytes", count, bytes.len()));
         }
         for index in 0..count {
             let element = elements + index * GUEST_INFO_SIZE;
             if read_u64_le(bytes, element + GUEST_INFO_VMID_OFFSET) as i64 != vmid as i64 {
                 continue;
             }
-            return OpenDdkGuestStatus::from_wire(read_u32_le(
-                bytes,
-                element + GUEST_INFO_STATUS_OFFSET,
-            ));
+            return GuestStatus::from_wire(read_u32_le(bytes, element + GUEST_INFO_STATUS_OFFSET));
         }
         Err(anyhow!("Show reported no guest with vmid {}", vmid))
     }
@@ -200,13 +188,13 @@ fn vmid_body(vmid: i8) -> [u8; 8] {
 
 /// A client for the manager's `virtualization.GuestController`, the per-guest
 /// control channel `Connect` binds.
-pub struct OpenDdkGuestController {
+pub struct GuestController {
     client: OldWireClient,
 }
 
-impl OpenDdkGuestController {
-    fn new(channel: zx::Channel) -> Result<OpenDdkGuestController, Error> {
-        Ok(OpenDdkGuestController { client: OldWireClient::new(channel)? })
+impl GuestController {
+    fn new(channel: zx::Channel) -> Result<GuestController, Error> {
+        Ok(GuestController { client: OldWireClient::new(channel)? })
     }
 
     /// Returns a socket connected to the guest's console.
@@ -234,8 +222,6 @@ impl OpenDdkGuestController {
     pub async fn get_host_vsock_endpoint(&self, server: zx::Channel) -> Result<(), Error> {
         let mut body = [0u8; 8];
         body[0..4].copy_from_slice(&HANDLE_PRESENT.to_le_bytes());
-        self.client
-            .send(GET_HOST_VSOCK_ENDPOINT_ORDINAL, &body, &mut [server.into_handle()])
-            .await
+        self.client.send(GET_HOST_VSOCK_ENDPOINT_ORDINAL, &body, &mut [server.into_handle()]).await
     }
 }

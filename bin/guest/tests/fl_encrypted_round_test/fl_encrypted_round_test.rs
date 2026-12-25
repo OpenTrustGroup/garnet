@@ -237,7 +237,7 @@ fn drive_guest(
         // Each step goes to stderr, which the test prints only if it fails.
         let started = std::time::Instant::now();
         let step = |what: &str| eprintln!("{}: {} after {:?}", vm.role(), what, started.elapsed());
-        let launch = GuestInstance::start_with(GuestBackendKind::OpenDdk, &guest)
+        let launch = GuestInstance::start_with(GuestBackendKind::GuestManager, &guest)
             .on_timeout(left(deadline), || Err(anyhow!("timed out")));
         let mut instance = match launch.await {
             Ok(instance) => instance,

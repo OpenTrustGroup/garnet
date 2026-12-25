@@ -4,7 +4,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# Target test for the guest test harness's open-ddk GuestManager client: the
+# Target test for the guest test harness's GuestManager client: the
 # service open, the old-wire encoding and the Show table decoder, driven against
 # the guest_manager the system runs, without launching or stopping a guest.
 # Packaged under /system/test/rust so fx ci-run executes it in QEMU.
@@ -12,12 +12,12 @@
 import("//build/package.gni")
 import("//build/rust/rustc_binary.gni")
 
-rustc_binary("openddk_manager_test") {
+rustc_binary("guest_manager_test") {
   testonly = true
   output_dir = target_out_dir
   edition = "2021"
-  source_root = "openddk_manager_test.rs"
-  sources = [ "openddk_manager_test.rs" ]
+  source_root = "guest_manager_test.rs"
+  sources = [ "guest_manager_test.rs" ]
 
   deps = [
     "//garnet/bin/guest/tests/lib:guest_test",
@@ -31,22 +31,22 @@ rustc_binary("openddk_manager_test") {
   ]
 }
 
-package("openddk_manager_test_package") {
+package("guest_manager_test_package") {
   testonly = true
 
   # This tree's package() still spells the flag system_image; upstream renamed
   # it to deprecated_system_image.
   system_image = true
 
-  deps = [ ":openddk_manager_test" ]
+  deps = [ ":guest_manager_test" ]
 
   tests = [
     {
-      name = rebase_path(
-              get_label_info(":openddk_manager_test", "target_out_dir") +
-                  "/openddk_manager_test",
-              root_build_dir)
-      dest = "rust/openddk_manager_test"
+      name =
+          rebase_path(get_label_info(":guest_manager_test", "target_out_dir") +
+                          "/guest_manager_test",
+                      root_build_dir)
+      dest = "rust/guest_manager_test"
     },
   ]
 }

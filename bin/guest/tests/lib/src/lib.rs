@@ -17,9 +17,9 @@
 //!
 //! Launch backends: a guest test writes its scenario as a function of a
 //! [`GuestBackendKind`] and hands it to [`run_on_every_backend`], which runs it
-//! against every manager the tree serves. This tree serves one, the open-ddk
-//! C++ `guest_manager`, which owns the guest configurations, so the harness
-//! names a guest rather than describing one; see [`ALL_BACKENDS`].
+//! against every manager the tree serves. This tree serves one, the C++
+//! `guest_manager`, which owns the guest configurations, so the harness names a
+//! guest rather than describing one; see [`ALL_BACKENDS`].
 //!
 //! Known gap: without CFv2 realm isolation (upstream uses RealmBuilder to get a
 //! fresh manager per test), the sequentially-run test binaries share the manager
@@ -29,15 +29,15 @@
 //! `GuestManager.ForceShutdown`), and a guest an earlier test left behind is
 //! destroyed rather than attached to, so a test that crashed without tearing its
 //! guest down costs the next test a shutdown rather than a failure (see
-//! `wait_until_openddk_guest_running`).
+//! `wait_until_guest_running`).
 
 mod enclosed_guest;
 mod guest_console;
-mod old_wire;
 // Public so that a test can drive the manager client on its own, without a
-// guest; see //garnet/bin/guest/tests/openddk_manager_test.
-pub mod openddk_manager;
-pub mod openddk_vsock;
+// guest; see //garnet/bin/guest/tests/guest_manager_test.
+pub mod guest_manager;
+pub mod host_vsock;
+mod old_wire;
 
 pub use enclosed_guest::{
     EnclosedGuest, GuestBackendKind, GuestInstance, GuestKernel, LinuxGuest, ZirconGuest,

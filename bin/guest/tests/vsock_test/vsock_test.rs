@@ -17,14 +17,14 @@
 //! the command.
 //!
 //! On the modern control path the harness describes the guest, so the vsock
-//! device is enabled through the launch `GuestConfig`. On the open-ddk path the
-//! manager owns the guest configurations, so those launch parameters are
-//! ignored: the vsock device is the one the guest's table entry names (see
+//! device is enabled through the launch `GuestConfig`. On the guest_manager
+//! path the manager owns the guest configurations, so those launch parameters
+//! are ignored: the vsock device is the one the guest's table entry names (see
 //! `setVsockDevice` in `//garnet/bin/guest/guest_config.h`), and the kernel,
 //! ramdisk and the test util come from the entry's own bootloader description
 //! and the REE rootfs it boots.
 //!
-//! The open-ddk half is the coverage for
+//! The guest_manager half is the coverage for
 //! `virtualization.GuestController.GetHostVsockEndpoint`. On that path the
 //! manager forwards the request channel to the vmm, which forwards it to
 //! whichever device it built, so the endpoint the host binds has crossed two

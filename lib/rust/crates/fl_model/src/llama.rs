@@ -4,14 +4,18 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! `llama`: a llama.cpp model, fine-tuned whole by the guest's `fl_llama`.
+//! `llama`: a llama.cpp model, fine-tuned whole in the guest.
 //!
 //! The model starts as stories260K (//third_party/llama.cpp/otg/models), a
 //! Llama 2 architecture model of 292,800 parameters; its parameters travel as
-//! the GGUF file llama.cpp writes. Training and evaluation run `fl_llama`
+//! the GGUF file llama.cpp writes. A [`Step`] trains or evaluates it. The one
+//! here, [`Tool`], runs the program `fl_llama`
 //! (//garnet/bin/key_manager/fl_llama), which prints one line:
 //!
 //!   fl-llama: loss <mean cross-entropy per token> samples <windows>
+//!
+//! //garnet/lib/rust/crates/fl_llama has the other, which calls llama.cpp in
+//! this process, for the model `llama-ffi`.
 //!
 //! Aggregation is FedAvg over the files' tensors ([`crate::gguf`]). Upstream
 //! llama.cpp can train whole models only, not LoRA adapters, so each round
@@ -37,22 +41,47 @@ const TEST_UTILS: &str = "/test_utils";
 /// One epoch over the local text per round, at a learning rate that makes up
 /// for it: a round under TCG is a few minutes, and three rounds take the
 /// local loss from 1.72 to 0.98 (on held-out stories it stays near 1.55).
-const EPOCHS: &str = "1";
-const LEARNING_RATE: &str = "3e-4";
+const EPOCHS: u32 = 1;
+const LEARNING_RATE: f32 = 3e-4;
 
-/// How long one fl_llama run may take before it is killed: a training run
-/// under TCG takes about 140 s, an evaluation about 40 s. A round's three runs
-/// together stay inside the aggregator's wait for the update (STEP_BUDGET),
-/// so a run that hangs is reported by the edge.
-const TOOL_TIMEOUT: Duration = Duration::from_secs(280);
+/// How long one step may take before it is stopped: training under TCG takes
+/// about 140 s, an evaluation about 40 s. A round's three steps together stay
+/// inside the aggregator's wait for the update (STEP_BUDGET), so a step that
+/// hangs is reported by the edge.
+const STEP_TIMEOUT: Duration = Duration::from_secs(280);
 
 /// What the aggregator waits for an edge's model steps: see step_budget().
 const STEP_BUDGET: Duration = Duration::from_secs(900);
 
-/// The files the model needs, and where it keeps the files it hands
-/// `fl_llama`.
+/// One step to take on a model file.
+pub struct Request<'a> {
+    pub model: &'a Path,
+    pub data: &'a Path,
+    /// None evaluates the model on the text, changing nothing.
+    pub train: Option<Training<'a>>,
+    /// The step must fail once it has taken this long.
+    pub timeout: Duration,
+}
+
+pub struct Training<'a> {
+    /// Where the trained model goes.
+    pub out: &'a Path,
+    pub epochs: u32,
+    pub learning_rate: f32,
+}
+
+/// What trains and evaluates a llama.cpp model.
+pub trait Step {
+    /// Takes the step and returns the loss and the number of windows of text
+    /// it went through. `work` is a directory for files of its own, which it
+    /// removes.
+    fn run(&self, request: &Request, work: &Path) -> Result<(f32, u32), String>;
+}
+
+/// The model's step and files, and where it keeps the files it hands the step.
 pub struct Llama {
-    tool: PathBuf,
+    name: &'static str,
+    step: Box<dyn Step>,
     base_model: PathBuf,
     data: PathBuf,
     heldout: PathBuf,
@@ -64,11 +93,19 @@ pub struct Llama {
 }
 
 impl Llama {
-    /// The model as the federated-learning guests run it, from /test_utils.
+    /// The model as the federated-learning guests run it, from /test_utils,
+    /// with `fl_llama` for its steps.
     pub fn in_guest() -> Self {
+        let tool = Tool { path: Path::new(TEST_UTILS).join("fl_llama") };
+        Llama::in_guest_with(NAME, Box::new(tool))
+    }
+
+    /// As in_guest(), under another name and with another step.
+    pub fn in_guest_with(name: &'static str, step: Box<dyn Step>) -> Self {
         let utils = Path::new(TEST_UTILS);
         Llama::with_paths(
-            utils.join("fl_llama"),
+            name,
+            step,
             utils.join("stories260K.gguf"),
             utils.join("fl_llama_edge.txt"),
             utils.join("fl_llama_heldout.txt"),
@@ -76,19 +113,21 @@ impl Llama {
         )
     }
 
-    /// The model with its tool, base model, local and held-out text, and a
-    /// directory of its own for the files it hands the tool.
+    /// The model with its step, base model, local and held-out text, and a
+    /// directory of its own for the files it hands the step.
     pub fn with_paths(
-        tool: PathBuf,
+        name: &'static str,
+        step: Box<dyn Step>,
         base_model: PathBuf,
         data: PathBuf,
         heldout: PathBuf,
         work: PathBuf,
     ) -> Self {
-        Llama { tool, base_model, data, heldout, work, timeout: TOOL_TIMEOUT, shape: OnceLock::new() }
+        let shape = OnceLock::new();
+        Llama { name, step, base_model, data, heldout, work, timeout: STEP_TIMEOUT, shape }
     }
 
-    /// The model with a time limit of its own for each fl_llama run.
+    /// The model with a time limit of its own for each step.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -105,7 +144,7 @@ impl Llama {
             .map_err(|e| e.clone())
     }
 
-    /// Writes `global` where the tool can read it.
+    /// Writes `global` where the step can read it.
     fn stage(&self, global: &[u8]) -> Result<PathBuf, String> {
         fs::create_dir_all(&self.work)
             .map_err(|e| format!("create {}: {}", self.work.display(), e))?;
@@ -114,14 +153,29 @@ impl Llama {
         Ok(path)
     }
 
-    /// Runs the tool with `args` and returns the loss and sample count it
-    /// prints. A run that outlasts the time limit is killed. Its output goes
-    /// to files in the work directory, which no pipe can fill.
-    fn run(&self, args: &[&Path]) -> Result<(f32, u32), String> {
-        fs::create_dir_all(&self.work)
-            .map_err(|e| format!("create {}: {}", self.work.display(), e))?;
-        let out_path = self.work.join("tool.out");
-        let err_path = self.work.join("tool.err");
+    fn evaluate_on(&self, global: &[u8], data: &Path) -> Result<f32, String> {
+        let model = self.stage(global)?;
+        let request = Request { model: &model, data, train: None, timeout: self.timeout };
+        let result = self.step.run(&request, &self.work);
+        let _ = fs::remove_file(&model);
+        result.map(|(loss, _)| loss)
+    }
+}
+
+/// The step as a program, `fl_llama`: what goes wrong in llama.cpp ends the
+/// program and not this process.
+pub struct Tool {
+    pub path: PathBuf,
+}
+
+impl Step for Tool {
+    /// Runs the program and returns the loss and sample count it prints. A
+    /// run that outlasts the time limit is killed. Its output goes to files in
+    /// the work directory, which no pipe can fill.
+    fn run(&self, request: &Request, work: &Path) -> Result<(f32, u32), String> {
+        fs::create_dir_all(work).map_err(|e| format!("create {}: {}", work.display(), e))?;
+        let out_path = work.join("tool.out");
+        let err_path = work.join("tool.err");
         let file = |path: &Path| {
             fs::File::create(path).map_err(|e| format!("create {}: {}", path.display(), e))
         };
@@ -132,12 +186,27 @@ impl Llama {
         let spawned = file(&out_path)
             .and_then(|out| Ok((out, file(&err_path)?)))
             .and_then(|(out, err)| {
-                Command::new(&self.tool)
-                    .args(args)
+                let mut command = Command::new(&self.path);
+                command
+                    .arg(if request.train.is_some() { "train" } else { "eval" })
+                    .arg("--model")
+                    .arg(request.model)
+                    .arg("--data")
+                    .arg(request.data);
+                if let Some(train) = &request.train {
+                    command
+                        .arg("--out")
+                        .arg(train.out)
+                        .arg("--epochs")
+                        .arg(train.epochs.to_string())
+                        .arg("--lr")
+                        .arg(train.learning_rate.to_string());
+                }
+                command
                     .stdout(Stdio::from(out))
                     .stderr(Stdio::from(err))
                     .spawn()
-                    .map_err(|e| format!("run {}: {}", self.tool.display(), e))
+                    .map_err(|e| format!("run {}: {}", self.path.display(), e))
             });
         let mut child = match spawned {
             Ok(child) => child,
@@ -150,7 +219,7 @@ impl Llama {
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
-                Ok(None) if started.elapsed() < self.timeout => {
+                Ok(None) if started.elapsed() < request.timeout => {
                     std::thread::sleep(Duration::from_millis(100))
                 }
                 Ok(None) => {
@@ -158,12 +227,12 @@ impl Llama {
                     let _ = child.wait();
                     break Err(format!(
                         "{} ran over {:?}: {}",
-                        self.tool.display(),
-                        self.timeout,
+                        self.path.display(),
+                        request.timeout,
                         tail(&fs::read_to_string(&err_path).unwrap_or_default())
                     ));
                 }
-                Err(e) => break Err(format!("wait for {}: {}", self.tool.display(), e)),
+                Err(e) => break Err(format!("wait for {}: {}", self.path.display(), e)),
             }
         };
         let stdout = fs::read_to_string(&out_path).unwrap_or_default();
@@ -171,16 +240,9 @@ impl Llama {
         remove_output();
         let status = status?;
         if !status.success() {
-            return Err(format!("{} {}: {}", self.tool.display(), status, tail(&stderr)));
+            return Err(format!("{} {}: {}", self.path.display(), status, tail(&stderr)));
         }
         parse_result(&stdout)
-    }
-
-    fn evaluate_on(&self, global: &[u8], data: &Path) -> Result<f32, String> {
-        let model = self.stage(global)?;
-        let result = self.run(&[Path::new("eval"), Path::new("--model"), &model, Path::new("--data"), data]);
-        let _ = fs::remove_file(&model);
-        result.map(|(loss, _)| loss)
     }
 }
 
@@ -219,7 +281,7 @@ fn parse_result(stdout: &str) -> Result<(f32, u32), String> {
 
 impl Model for Llama {
     fn name(&self) -> &'static str {
-        NAME
+        self.name
     }
 
     fn initial(&self) -> Result<Vec<u8>, String> {
@@ -260,20 +322,17 @@ impl Model for Llama {
     fn train(&self, global: &[u8]) -> Result<(Vec<u8>, u32), String> {
         let model = self.stage(global)?;
         let trained = self.work.join("trained.gguf");
+        let training =
+            Training { out: &trained, epochs: EPOCHS, learning_rate: LEARNING_RATE };
+        let request = Request {
+            model: &model,
+            data: &self.data,
+            train: Some(training),
+            timeout: self.timeout,
+        };
         let result = self
-            .run(&[
-                Path::new("train"),
-                Path::new("--model"),
-                &model,
-                Path::new("--data"),
-                &self.data,
-                Path::new("--out"),
-                &trained,
-                Path::new("--epochs"),
-                Path::new(EPOCHS),
-                Path::new("--lr"),
-                Path::new(LEARNING_RATE),
-            ])
+            .step
+            .run(&request, &self.work)
             .and_then(|(_, samples)| {
                 let blob = fs::read(&trained)
                     .map_err(|e| format!("read {}: {}", trained.display(), e))?;
@@ -292,8 +351,8 @@ impl Model for Llama {
         gguf::average(global, updates)
     }
 
-    /// A round's fl_llama runs take about 220 s under TCG, each of them
-    /// killed after TOOL_TIMEOUT, so three of them fit with room.
+    /// A round's steps take about 220 s under TCG, each of them stopped after
+    /// STEP_TIMEOUT, so three of them fit with room.
     fn step_budget(&self) -> Option<Duration> {
         Some(STEP_BUDGET)
     }
@@ -364,7 +423,8 @@ esac
         fs::write(&tool, FAKE_TOOL).unwrap();
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
         let llama = Llama::with_paths(
-            tool,
+            NAME,
+            Box::new(Tool { path: tool }),
             dir.join("base.gguf"),
             dir.join(data),
             dir.join("heldout.txt"),

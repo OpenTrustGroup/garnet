@@ -9,11 +9,10 @@
 
 #include <string>
 #include <vector>
-
 #if OTG_VENUS_CI
 #include "third_party/rapidjson/rapidjson/document.h"
-
 #endif
+
 namespace component {
 
 class SandboxMetadata {

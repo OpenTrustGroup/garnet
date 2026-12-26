@@ -32,7 +32,7 @@ class LittleFs : public fs::Vfs {
                             zx::channel mount_channel);
 
 #ifdef LITTLEFS_FAST_READ
-  // block_size 0 formats with the default (littlefs_venus_ci.cpp).
+  // block_size 0 formats with the default.
   zx_status_t Format(uint32_t block_size = 0);
 #else
   zx_status_t Format();
@@ -52,15 +52,15 @@ class LittleFs : public fs::Vfs {
   fbl::unique_ptr<Bcache> bc_;
   fbl::RefPtr<VnodeDir> root_dir_;
 
+#ifndef LITTLEFS_FAST_READ
   fbl::unique_ptr<MappedVmo> read_vmo_;
   fbl::unique_ptr<MappedVmo> write_vmo_;
-#ifndef LITTLEFS_FAST_READ
   vmoid_t read_vmoid_;
-#endif
   vmoid_t write_vmoid_;
-#ifdef LITTLEFS_FAST_READ
-  // The venus-ci server's block cache and block sizes (littlefs_venus_ci.cpp):
-  // venus-hee's members above are kept as they were, and its read_vmo_ unused.
+#else
+  fbl::unique_ptr<MappedVmo> write_vmo_;
+  vmoid_t write_vmoid_;
+  // LITTLEFS_FAST_READ only: see littlefs.cpp.
   static constexpr uint32_t kCacheBlocks = 2048;      // 8 MiB of 4 KiB blocks
   static constexpr uint32_t kReadaheadBlocks = 256;   // 1 MiB
   static constexpr lfs_block_t kNoBlock = UINT32_MAX;

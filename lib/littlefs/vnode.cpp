@@ -176,7 +176,6 @@ bool VnodeDir::IsEmpty() {
 #endif
   return entries_.is_empty();
 }
-
 #if OTG_VENUS_CI
 zx_status_t VnodeDir::EnsurePopulatedLocked() {
   if (populated_)
@@ -186,16 +185,16 @@ zx_status_t VnodeDir::EnsurePopulatedLocked() {
     populated_ = true;
   return status;
 }
-
 #endif
+
 zx_status_t VnodeDir::Open(uint32_t flags, fbl::RefPtr<Vnode>* out_redirect) {
   FXL_VLOG(1) << "Dir Open, path=" << path_.data() << ", flags=0x" << std::hex
               << flags;
   fbl::AutoLock lock(&mutex_);
+
 #if OTG_VENUS_CI
   return EnsurePopulatedLocked();
 #else
-
   if (entries_.is_empty())
     return PopulateLittleFsDirsLocked();
 

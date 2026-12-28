@@ -116,8 +116,6 @@ for i = 1, #VsockIrqs do
 end
 
 -- No vTEE notifier IRQ and no tipc queue notifier IRQ: this guest has no TEE to
--- reach. That is also what lets a test destroy it. The vmm creates a TEE VM
--- only for a guest that has a vTEE, and the secure VM_DESTROYED call that does
--- not return under QEMU is only made for a VM the TEE was told about.
+-- reach.
 
 print("test guest config ending... lua")

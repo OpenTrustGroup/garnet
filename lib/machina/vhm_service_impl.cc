@@ -251,7 +251,9 @@ uint64_t VhmServiceImpl::destroy_vm(uint64_t vmid) {
   for (uint32_t vcpu = 0; vcpu < ACRN_IO_REQUEST_MAX; ++vcpu) {
     context->signal_ioreq_termination(vcpu);
   }
+#if !OTG_VENUS_CI  // the kernel tells the TEE
   guest_->TeeVmDestroy((int32_t)vmid);
+#endif
   context->Shutdown();
 
   // UOS is force-killed above, so ~VirtioEINT() does not run. Drop this VM's
@@ -296,12 +298,14 @@ uint64_t VhmServiceImpl::start_vm(uint64_t vmid) {
       return -1;
     }
 
+#if !OTG_VENUS_CI  // the kernel tells the TEE
     status = guest_->TeeVmCreate((int32_t)vmid);
     if (status != ZX_OK) {
       FXL_LOG(ERROR) << "Tee vm create failed " << status;
       return status;
     }
 
+#endif
     status = context->start_vm();
     if (status != ZX_OK) {
       FXL_LOG(ERROR) << "VM - " << vmid

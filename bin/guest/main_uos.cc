@@ -2414,7 +2414,9 @@ int main(int argc, char** argv) {
   pci_bus.reset();
   mmio_bus.reset();
   guest.ShutdownAsyncLoops();
+#if !OTG_VENUS_CI  // the kernel tells the TEE
   guest.TeeVmDestroy(guest.vmid());
+#endif
   if (vmlog_sink_) {
     vmlog_sink_->Shutdown();
   }

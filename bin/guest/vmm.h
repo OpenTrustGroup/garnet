@@ -72,7 +72,6 @@ class Vmm : public GuestController {
 #if OTG_VENUS_CI
   // venus-ci's part of the vmm (see //garnet/lib/venus_ci).
   zx_status_t InitializeConfiguredBlockDevices();
-  zx_status_t TeeVmCreateIfVtee(int32_t vmid);
   zx_status_t InitializeOutOfProcessVsock();
   bool ForwardHostVsockEndpoint(
       fidl::InterfaceRequest<virtualization::HostVsockEndpoint>* request);

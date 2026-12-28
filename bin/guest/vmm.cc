@@ -1581,7 +1581,9 @@ Vmm::~Vmm() {
   console_.reset();
   vsock_.reset();
   guest_.ShutdownAsyncLoops();
+#if !OTG_VENUS_CI  // the kernel tells the TEE
   guest_.TeeVmDestroy(guest_.vmid());
+#endif
   if (features_.virtio_vsock_enabled()) {
     if (vsock_) {
       vsock_->Stop();
@@ -2274,15 +2276,13 @@ zx_status_t Vmm::Initialize(virtualization::Config vmm_cfg,
                 << (int32_t)vmm_cfg.vmid;
 
   guest_.SetUserVmid(vmm_cfg.vmid);
-#if OTG_VENUS_CI
-  status = TeeVmCreateIfVtee(vmm_cfg.vmid);
-#else
+#if !OTG_VENUS_CI  // the kernel tells the TEE
   status = guest_.TeeVmCreate(vmm_cfg.vmid);
-#endif
   if (status != ZX_OK) {
     FXL_LOG(ERROR) << "Tee vm create failed " << status;
     return status;
   }
+#endif
 
   if (!cfg_.reg_access().empty()) {
     status = machina::RegisterRegAccessHandlers(guest_, cfg_.reg_access(),
@@ -3219,20 +3219,6 @@ zx_status_t Vmm::InitializeConfiguredBlockDevices() {
   }
 
   return ZX_OK;
-}
-
-// Only a guest that reaches the TEE is announced to it. A guest configured
-// without a vTEE notifier IRQ has no way to call into the TEE, so telling the
-// TEE about it buys nothing and costs the matching VM_DESTROYED secure call
-// when the guest is torn down -- which under QEMU does not return once the
-// guest's vcpus have run, and strands the vmm. The TEE ignores a destroy for
-// a VM it was never told about, so a guest skipped here can be stopped.
-zx_status_t Vmm::TeeVmCreateIfVtee(int32_t vmid) {
-  if (cfg_.vtee_notifier_irq() == 0) {
-    FXL_LOG(INFO) << "No vTEE configured, skipping tee vm create";
-    return ZX_OK;
-  }
-  return guest_.TeeVmCreate(vmid);
 }
 
 // Sets up the out-of-process virtio-vsock device, if the guest picks it with

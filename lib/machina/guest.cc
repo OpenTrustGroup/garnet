@@ -45,6 +45,12 @@
 
 #include <nbl_fwk/nmt_tee.h>
 
+//0:use the default license's values (hyp_license.json), for an image
+//  without nbl_license_srv.
+//1:ask nbl_license_srv for the license features.
+//Set the same value in vhm_service_impl.cc.
+#define LICENSE_FROM_NBL_LICENSE_SRV 0
+
 #define CVMD_CMD_ENABLE 5
 #define CVMD_CMD_DISABLE  6
 
@@ -960,7 +966,11 @@ zx_status_t Guest::HandleGuestCall(zx_vcpu_state_t* state) {
       break;
     }
     case HC_GUEST_START_KTRACE: {
+#if LICENSE_FROM_NBL_LICENSE_SRV == 1
       int rc = nbl_act_feature(NMT_ACT_FEAT_TRACE_TOOL);
+#else
+      int rc = 1;  // trace_tool of the default license is true
+#endif
       if (rc <= 0) {
         FXL_LOG(ERROR) << "License feature [trace_tool] not available, rc="
                        << rc;

@@ -47,6 +47,15 @@
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof(a[0]))
 
+//0:use the default license's values (hyp_license.json), for an image
+//  without nbl_license_srv.
+//1:ask nbl_license_srv for the license features.
+//Set the same value in guest.cc.
+#define LICENSE_FROM_NBL_LICENSE_SRV 0
+
+// max_vm of the default license: the most VMs, the SOS included.
+#define DEFAULT_LICENSE_MAX_VM 4
+
 static constexpr char kResourcePath[] = "/dev/misc/sysinfo";
 static constexpr zx_signals_t kSignalVhmShutdown = ZX_USER_SIGNAL_0;
 static constexpr uint64_t kVmReadyTimeoutSeconds = 5;
@@ -169,10 +178,14 @@ uint64_t VhmServiceImpl::create_vm(uint64_t create_vm_paddr) {
     return -1;
   }
 
+#if LICENSE_FROM_NBL_LICENSE_SRV == 1
   int rc = nbl_act_feature(NMT_ACT_FEAT_MAX_VM);
   if (rc < 0) {
     FXL_LOG(ERROR) << "Failed to query license [max_vm], rc=" << rc;
   }
+#else
+  int rc = DEFAULT_LICENSE_MAX_VM;
+#endif
 
   /* vm_map_.size() + 1: number of uos + single sos */
   if ((rc >= 0) && (vm_map_.size() + 1 >= rc)) {
